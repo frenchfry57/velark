@@ -195,7 +195,7 @@ impl ReassemblyBudget {
         usize::from(count).checked_mul(per_part)
     }
 
-    fn acquire(&self, count: u16) -> Result<Reservation, BudgetExhausted> {
+    pub(crate) fn acquire(&self, count: u16) -> Result<Reservation, BudgetExhausted> {
         let bytes = Self::cost(count).ok_or(BudgetExhausted)?;
         // Only the counter is shared. Each assembly owns its payload buffers.
         self.0
@@ -219,7 +219,7 @@ impl std::fmt::Display for BudgetExhausted {
 }
 impl std::error::Error for BudgetExhausted {}
 
-struct Reservation {
+pub(crate) struct Reservation {
     budget: ReassemblyBudget,
     bytes: usize,
 }
