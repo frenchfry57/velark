@@ -3,6 +3,8 @@ use crate::tls::{self, Error, Identity};
 use quinn::{Endpoint, TransportConfig, rustls::pki_types::CertificateDer};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+/// Application close code for a peer that is not authorized.
+pub(crate) const REJECTED: quinn::VarInt = quinn::VarInt::from_u32(1);
 const HANDSHAKE: Duration = Duration::from_secs(5);
 
 /// Transport defaults for short-lived interactive data.
@@ -50,8 +52,8 @@ impl Bound {
         let allowed = peer_leaf(&conn)
             .is_some_and(|leaf| self.peers.as_ref().is_none_or(|peers| peers.permits(&leaf)));
         if !protocol_ok || !allowed || conn.max_datagram_size().is_none() {
-            conn.close(1u32.into(), b"session rejected");
-            return Err("session rejected".into());
+            conn.close(REJECTED, b"session rejected");
+            return Err(SessionRejected.into());
         }
         Ok(conn)
     }
@@ -86,10 +88,25 @@ impl Client {
         Ok(client)
     }
 
+    /// Whether an exact peer allowlist applies to every connection.
+    pub fn is_pinned(&self) -> bool {
+        self.0.peers.is_some()
+    }
+
     pub async fn connect(&self, addr: SocketAddr, name: &str) -> Result<quinn::Connection, Error> {
         self.0.handshake(self.0.endpoint.connect(addr, name)?).await
     }
 }
+
+/// TLS completed, but the peer or its negotiated parameters are not acceptable.
+#[derive(Debug)]
+pub struct SessionRejected;
+impl std::fmt::Display for SessionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session rejected")
+    }
+}
+impl std::error::Error for SessionRejected {}
 
 /// The default ceiling includes handshakes and draining sessions.
 pub const DEFAULT_CONNECTION_LIMIT: usize = 256;
