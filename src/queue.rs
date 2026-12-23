@@ -1,4 +1,4 @@
-use crate::wire::{MAX_PAYLOAD, Mode};
+use crate::wire::{HEADER, MAX_PAYLOAD, Mode};
 use std::time::Instant;
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Priority {
@@ -43,6 +43,7 @@ pub enum Admission {
     Replaced,
 }
 pub struct Queue {
+    fair: Option<Fair>,
     reserve: Option<(usize, usize)>,
     slots: usize,
     budget: usize,
@@ -52,6 +53,7 @@ pub struct Queue {
 impl Queue {
     pub fn new(slots: usize, budget: usize) -> Self {
         Self {
+            fair: None,
             reserve: None,
             slots,
             budget,
@@ -158,6 +160,108 @@ impl Queue {
         before - self.depth()
     }
 }
+/// Byte shares for the four [Priority] classes, listed in declaration order.
+///
+/// Install them with [Queue::set_shares]. `docs/scheduling.md` states the bounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Shares {
+    weights: [u16; 4],
+    burst: u16,
+}
+impl Shares {
+    /// Weights are relative. `[4, 2, 3, 1]` gives video three tenths of the bytes
+    /// while every class has work. Zero is rejected, so every class makes progress.
+    pub fn new(weights: [u16; 4]) -> Option<Self> {
+        (!weights.contains(&0)).then_some(Self {
+            weights,
+            burst: (MAX_PAYLOAD + HEADER) as u16,
+        })
+    }
+    /// How many bytes [Priority::Interactive] may run ahead of its share while
+    /// still being sent first. Defaults to one full frame. Zero removes the
+    /// precedence and leaves only the weight.
+    pub fn interactive_burst(mut self, bytes: u16) -> Self {
+        self.burst = bytes;
+        self
+    }
+}
+// Start-time fair queuing over the classes. Each class tags how far its sent bytes
+// reach in weighted virtual time, and the lowest start tag goes next.
+struct Fair {
+    shares: Shares,
+    // Virtual time per byte. Scaling by the product of all weights keeps it exact.
+    step: [u128; 4],
+    finish: [u128; 4],
+    // Raising an idle class's tag to this stops it from banking credit.
+    clock: u128,
+}
+#[derive(Clone, Copy)]
+struct Charge {
+    class: usize,
+    clock: u128,
+    finish: u128,
+}
+impl Fair {
+    fn new(shares: Shares) -> Self {
+        let product: u128 = shares.weights.iter().map(|&w| u128::from(w)).product();
+        Self {
+            shares,
+            step: shares.weights.map(|w| product / u128::from(w)),
+            finish: [0; 4],
+            clock: 0,
+        }
+    }
+    // Reads state only, so a refused or repeated choice costs nothing.
+    fn pick<'a>(
+        &self,
+        items: &'a std::collections::VecDeque<Pending>,
+    ) -> Option<(usize, &'a Pending, Charge)> {
+        let mut heads: [Option<(usize, &Pending)>; 4] = [None; 4];
+        for (i, p) in items.iter().enumerate() {
+            let head = &mut heads[p.priority as usize];
+            if head.is_none_or(|(_, h)| p.deadline < h.deadline) {
+                *head = Some((i, p));
+            }
+        }
+        let start = self.finish.map(|f| f.max(self.clock));
+        // Ties go to the higher priority class.
+        let (first, clock) = (0..4)
+            .filter(|&c| heads[c].is_some())
+            .map(|c| (c, start[c]))
+            .min_by_key(|&(_, s)| s)?;
+        let interactive = Priority::Interactive as usize;
+        let ahead = u128::from(self.shares.burst) * self.step[interactive];
+        let class = if heads[interactive].is_some() && start[interactive] <= clock + ahead {
+            interactive
+        } else {
+            first
+        };
+        let (index, item) = heads[class]?;
+        let finish = start[class] + (item.data.len() + HEADER) as u128 * self.step[class];
+        Some((
+            index,
+            item,
+            Charge {
+                class,
+                clock,
+                finish,
+            },
+        ))
+    }
+}
+impl Queue {
+    /// Opt in to weighted byte shares, or pass None to return to strict priority.
+    ///
+    /// Shares change what [Policy::Priority] does on this queue, including [Queue::pop].
+    /// [Policy::Deadline] ignores them. Passing different shares restarts the
+    /// accounting, so call this on configuration changes, not per packet.
+    pub fn set_shares(&mut self, shares: Option<Shares>) {
+        if self.fair.as_ref().map(|f| f.shares) != shares {
+            self.fair = shares.map(Fair::new);
+        }
+    }
+}
+/// The order [Queue::take] serves in.
 #[derive(Clone, Copy, Debug)]
 pub enum Policy {
     Priority,
@@ -185,6 +289,17 @@ impl Pacer {
             last: now,
         })
     }
+    /// Change the refill rate. Time up to `now` is first credited at the old rate,
+    /// still capped at the burst, so a change grants no extra credit. Waits computed
+    /// earlier are stale. Returns false and changes nothing for a zero rate.
+    pub fn set_rate(&mut self, bytes_per_second: u64, now: Instant) -> bool {
+        if bytes_per_second == 0 {
+            return false;
+        }
+        self.allow(0, now);
+        self.rate = bytes_per_second;
+        true
+    }
     pub fn allow(&mut self, bytes: u32, now: Instant) -> bool {
         let refill = now
             .saturating_duration_since(self.last)
@@ -210,13 +325,17 @@ impl Queue {
         pacer: Option<&mut Pacer>,
     ) -> Result<Option<Pending>, Paced> {
         self.expire(now);
-        let Some((index, item)) = self.candidate(policy) else {
+        let Some((index, item, charge)) = self.candidate(policy) else {
             return Ok(None);
         };
         if let Some(p) = pacer
-            && !p.allow((item.data.len() + crate::wire::HEADER) as u32, now)
+            && !p.allow((item.data.len() + HEADER) as u32, now)
         {
             return Err(Paced);
+        }
+        if let (Some(fair), Some(c)) = (&mut self.fair, charge) {
+            fair.clock = c.clock;
+            fair.finish[c.class] = c.finish;
         }
         let item = self.items.remove(index);
         if let Some(p) = &item {
@@ -227,7 +346,7 @@ impl Queue {
 }
 impl Pacer {
     pub fn for_datagrams(rate: u64, burst: u32, now: Instant) -> Option<Self> {
-        if (burst as usize) < MAX_PAYLOAD + crate::wire::HEADER {
+        if (burst as usize) < MAX_PAYLOAD + HEADER {
             return None;
         }
         Self::new(rate, burst, now)
@@ -244,12 +363,19 @@ impl Pacer {
     }
 }
 impl Queue {
-    fn candidate(&self, policy: Policy) -> Option<(usize, &Pending)> {
+    // The charge is present only when shares apply, and take alone records it.
+    fn candidate(&self, policy: Policy) -> Option<(usize, &Pending, Option<Charge>)> {
         let it = self.items.iter().enumerate();
-        match policy {
-            Policy::Priority => it.min_by_key(|(_, p)| (p.priority, p.deadline)),
+        let strict = match policy {
+            Policy::Priority => {
+                if let Some(fair) = &self.fair {
+                    return fair.pick(&self.items).map(|(i, p, c)| (i, p, Some(c)));
+                }
+                it.min_by_key(|(_, p)| (p.priority, p.deadline))
+            }
             Policy::Deadline => it.min_by_key(|(_, p)| (p.deadline, p.priority)),
-        }
+        };
+        strict.map(|(i, p)| (i, p, None))
     }
     pub fn wake_after(
         &mut self,
@@ -258,7 +384,7 @@ impl Queue {
         pacer: &mut Pacer,
     ) -> Option<std::time::Duration> {
         self.expire(now);
-        let (_, p) = self.candidate(policy)?;
+        let (_, p, _) = self.candidate(policy)?;
         let expiry = self
             .items
             .iter()
@@ -266,7 +392,7 @@ impl Queue {
             .min()?
             .saturating_duration_since(now);
         let wait = pacer
-            .wait_for((p.data.len() + crate::wire::HEADER) as u32, now)
+            .wait_for((p.data.len() + HEADER) as u32, now)
             .unwrap_or(expiry);
         Some(wait.min(expiry))
     }
