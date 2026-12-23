@@ -405,16 +405,14 @@ fn wake_after_agrees_with_take_in_random_states() {
         let mut mirror = Pacer::for_datagrams(rate, capacity, now).unwrap();
         for _ in 0..200 {
             now += Duration::from_micros(rng.below(30_000));
-            match rng.below(10) {
-                0..=5 => {
-                    let p = random_packet(&mut rng, now);
-                    assert_eq!(q.push(p.clone(), now), shadow.push(p, now));
-                }
-                6 => {
-                    let channel = rng.below(12) as u8;
-                    assert_eq!(q.cancel(channel), shadow.cancel(channel));
-                }
-                _ => {}
+            // Arrivals outpace sends, so several classes usually compete.
+            for _ in 0..rng.below(4) {
+                let p = random_packet(&mut rng, now);
+                assert_eq!(q.push(p.clone(), now), shadow.push(p, now));
+            }
+            if rng.below(10) == 0 {
+                let channel = rng.below(12) as u8;
+                assert_eq!(q.cancel(channel), shadow.cancel(channel));
             }
             let wait = q.wake_after(now, Policy::Priority, &mut pacer);
             let Some(wait) = wait else {
@@ -477,6 +475,29 @@ fn wake_after_agrees_with_take_in_random_states() {
         sent > 5000 && waited > 1000 && expired > 10,
         "{sent} {waited} {expired}"
     );
+}
+
+#[test]
+fn refused_sends_charge_nothing() {
+    let now = Instant::now();
+    let order = |refusals: usize| {
+        let mut q = weighted([1, 1, 1, 1]);
+        for size in [1000, 900, 800] {
+            q.push(class(2, size, later(now)), now);
+            q.push(class(3, size - 1, later(now)), now);
+        }
+        let mut pacer = Pacer::for_datagrams(1, 1106, now).unwrap();
+        assert!(pacer.allow(1106, now));
+        for _ in 0..refusals {
+            assert!(q.take(now, Policy::Priority, Some(&mut pacer)).is_err());
+        }
+        (0..6)
+            .map(|_| pop(&mut q, now))
+            .collect::<Vec<(usize, u64)>>()
+    };
+    for refusals in [1, 2, 7] {
+        assert_eq!(order(refusals), order(0), "{refusals} refusals");
+    }
 }
 
 #[test]
