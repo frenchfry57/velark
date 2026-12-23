@@ -61,6 +61,8 @@ impl Channels {
 }
 /// Reliable, ordered control records.
 pub mod control;
+/// Redundant per-tick game input with acknowledgement and tick pacing.
+pub mod input;
 /// Bounded media fragmentation, assembly and sample clocks.
 pub mod media;
 /// Delivery counters and path measurements.
