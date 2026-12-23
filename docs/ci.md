@@ -19,6 +19,6 @@ The other checks use the current stable release. A new Rust release can add lint
 
 ## Limits
 
-The workflow gets a read-only repository token and uses no secrets. Its one third-party action, `actions/checkout`, is pinned to a commit. It caches nothing, so each job builds its dependencies again.
+The workflow gets a read-only repository token and uses no secrets. Its one action, `actions/checkout`, is pinned to a commit. It caches nothing, so each job builds its dependencies again.
 
 macOS and Windows run the tests only, on the runner images GitHub provides. The checks do not cover other targets, real networks or performance.
