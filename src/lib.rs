@@ -58,6 +58,8 @@ impl Channels {
         self.0[channel as usize].accept(sequence)
     }
 }
+/// Peer clock offset estimation with an explicit error bound.
+pub mod clock;
 /// Reliable, ordered control records.
 pub mod control;
 /// Bounded media fragmentation, assembly and sample clocks.
