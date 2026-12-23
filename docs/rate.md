@@ -69,7 +69,7 @@ if wanted.abs_diff(pacer_rate) > pacer_rate / 10 {
 
 **Burst warning.** Every new `Pacer` starts with a full bucket. Rebuilding on each observation without spending it lets `BURST` extra bytes through every time, on top of the rate. Keep the burst small, spend the initial credit as above and rebuild only on a meaningful change. Spending it also discards whatever credit the old pacer had saved. A sleep computed by `wake_after` with the old pacer is stale, so compute it again.
 
-[PR #6](https://github.com/frenchfry57/velark/pull/6) proposes `Pacer::set_rate` as the replacement for this rebuild.
+A proposed `Pacer::set_rate` would replace this rebuild.
 
 The target counts application bytes. `Pacer` also counts the six-byte Velark header, which the headroom covers for large frames. Budget separately if you send many tiny ones.
 
