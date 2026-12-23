@@ -185,6 +185,17 @@ impl Pacer {
             last: now,
         })
     }
+    /// Change the refill rate. Time up to `now` is first credited at the old rate,
+    /// still capped at the burst, so a change grants no extra credit. Waits computed
+    /// earlier are stale. Returns false and changes nothing for a zero rate.
+    pub fn set_rate(&mut self, bytes_per_second: u64, now: Instant) -> bool {
+        if bytes_per_second == 0 {
+            return false;
+        }
+        self.allow(0, now);
+        self.rate = bytes_per_second;
+        true
+    }
     pub fn allow(&mut self, bytes: u32, now: Instant) -> bool {
         let refill = now
             .saturating_duration_since(self.last)
