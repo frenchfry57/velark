@@ -42,3 +42,9 @@ Concurrent accepts share a single admission check. Handshakes and draining conne
 Use `Receiver::guarded` with a per-peer channel map and `Ingress` limits to charge incoming traffic before parsing. Packet and byte bursts are independent. A byte burst smaller than a frame permanently excludes that frame size. Include the six-byte header in the allowance. Each rejected packet yields `None`, with a saturating count exposed by `rate_drops`. Bound how many events a task processes before yielding.
 
 This gate follows QUIC authentication. It limits application decoding work. It cannot prevent congestion on the access link or replace network-side admission controls. The ordinary receive APIs remain available without rate limits.
+
+## Reconnection
+
+`recovery::Supervisor` requires a pinned client and repeats the full mutual TLS and allowlist checks for every connection. It stops on identity or authorization failures and never relaxes trust. Attempts, delays and total time are bounded. `recovery::Host` closes an older session only after the same certificate completes a new handshake and sends a valid snapshot.
+
+After a local close, receivers discard datagrams and control records that Quinn had already buffered. Earlier versions could still return them. Application tasks must check the session fence under their state lock. Read the [recovery limits](docs/recovery.md#limits).

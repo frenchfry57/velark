@@ -80,8 +80,13 @@ pub enum Event {
     Malformed(Invalid),
 }
 impl Receiver {
+    async fn read(&self) -> Result<bytes::Bytes, quinn::ConnectionError> {
+        let raw = self.conn.read_datagram().await?;
+        still_open(&self.conn)?;
+        Ok(raw)
+    }
     pub async fn recv(&mut self) -> Result<Event, quinn::ConnectionError> {
-        let event = match self.decoder.decode(self.conn.read_datagram().await?) {
+        let event = match self.decoder.decode(self.read().await?) {
             Ok(Some(m)) => Event::Data(m),
             Ok(None) => Event::Stale,
             Err(e) => Event::Malformed(e),
@@ -188,7 +193,7 @@ impl Receiver {
         &mut self,
         map: &crate::profile::Map,
     ) -> Result<Event, quinn::ConnectionError> {
-        let raw = self.conn.read_datagram().await?;
+        let raw = self.read().await?;
         Ok(self.decode_checked(raw, map))
     }
     fn decode_checked(&mut self, raw: bytes::Bytes, map: &crate::profile::Map) -> Event {
@@ -302,7 +307,7 @@ impl GuardedReceiver {
     /// Consume exactly one datagram. None means local rate rejection.
     /// A rejected packet cannot advance the latest sequence.
     pub async fn recv(&mut self) -> Result<Option<Event>, quinn::ConnectionError> {
-        let raw = self.rx.conn.read_datagram().await?;
+        let raw = self.rx.read().await?;
         if !self.limits.admit(raw.len(), std::time::Instant::now()) {
             return Ok(None);
         }
@@ -317,5 +322,14 @@ impl GuardedReceiver {
     }
     pub fn set_channel(&mut self, channel: u8, profile: Option<crate::profile::Profile>) {
         self.policy.set(channel, profile);
+    }
+}
+
+/// Quinn drains buffered data after a close. That suits a peer that finished
+/// sending, but nothing may surface once this side has ended the session.
+pub(crate) fn still_open(conn: &quinn::Connection) -> Result<(), quinn::ConnectionError> {
+    match conn.close_reason() {
+        Some(reason @ quinn::ConnectionError::LocallyClosed) => Err(reason),
+        _ => Ok(()),
     }
 }

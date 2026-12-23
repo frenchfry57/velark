@@ -448,3 +448,29 @@ async fn data_received_before_revocation_stays_readable() {
     assert_eq!(&s.read_datagram().await.unwrap()[..], b"early");
     assert!(s.read_datagram().await.is_err());
 }
+
+#[test]
+fn reconnecting_stops_after_revocation_but_not_after_shutdown() {
+    let closed = |code| {
+        quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: code,
+            reason: Default::default(),
+        })
+    };
+    use velark::recovery::is_transient;
+    assert!(!is_transient(&closed(CLOSE_REJECTED)));
+    assert!(!is_transient(&closed(CLOSE_REVOKED)));
+    assert!(is_transient(&closed(CLOSE_SHUTDOWN)));
+}
+
+/// `recovery::Supervisor` refuses clients without an allowlist.
+#[tokio::test]
+async fn fixed_and_revocable_clients_count_as_pinned() {
+    let n = net(both);
+    assert!(n.a.is_pinned());
+    let (roots, peers) = (vec![n.server_leaf.clone()], PeerAllowlist::default());
+    let fixed = Client::bind_pinned(local(), identity(), roots.clone(), peers).unwrap();
+    assert!(fixed.is_pinned());
+    let open = Client::bind(local(), identity(), roots).unwrap();
+    assert!(!open.is_pinned());
+}

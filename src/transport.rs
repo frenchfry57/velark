@@ -14,12 +14,13 @@ use std::{
 
 const HANDSHAKE: Duration = Duration::from_secs(5);
 
+// Codes 2 through 4 belong to `recovery`.
 /// Close code sent when a handshake completes but the session is not admitted.
 pub const CLOSE_REJECTED: quinn::VarInt = quinn::VarInt::from_u32(1);
 /// Close code sent to an established session whose leaf was removed at runtime.
-pub const CLOSE_REVOKED: quinn::VarInt = quinn::VarInt::from_u32(2);
+pub const CLOSE_REVOKED: quinn::VarInt = quinn::VarInt::from_u32(5);
 /// Close code sent by [Client::shutdown] and [Listener::shutdown].
-pub const CLOSE_SHUTDOWN: quinn::VarInt = quinn::VarInt::from_u32(3);
+pub const CLOSE_SHUTDOWN: quinn::VarInt = quinn::VarInt::from_u32(6);
 
 /// Why the peer closed a session, as far as its application close code says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +145,7 @@ impl Live {
         let mut registry = self.0.lock().map_err(|_| "peer registry unavailable")?;
         registry.sweep();
         if !registry.peers.permits(&leaf) {
-            return Err("session rejected".into());
+            return Err(SessionRejected.into());
         }
         if registry.sessions.len() >= limit {
             return Err("session tracking limit reached".into());
@@ -228,12 +229,12 @@ impl Bound {
                 match &self.peers {
                     Peers::Any => Ok(()),
                     Peers::Fixed(peers) if peers.permits(&leaf) => Ok(()),
-                    Peers::Fixed(_) => Err("session rejected".into()),
+                    Peers::Fixed(_) => Err(SessionRejected.into()),
                     // Registration comes last so only admitted sessions are tracked.
                     Peers::Live(live) => live.admit(&conn, leaf, limit),
                 }
             }
-            _ => Err("session rejected".into()),
+            _ => Err(SessionRejected.into()),
         };
         if let Err(error) = admitted {
             conn.close(CLOSE_REJECTED, b"session rejected");
@@ -360,6 +361,11 @@ impl Client {
         self
     }
 
+    /// Whether an exact peer allowlist, fixed or revocable, applies to every connection.
+    pub fn is_pinned(&self) -> bool {
+        !matches!(self.bound.peers, Peers::Any)
+    }
+
     pub async fn connect(&self, addr: SocketAddr, name: &str) -> Result<quinn::Connection, Error> {
         if self.bound.is_shut() {
             return Err(ShutDown.into());
@@ -376,6 +382,16 @@ impl Client {
             .await
     }
 }
+
+/// TLS completed, but the peer or its negotiated parameters are not acceptable.
+#[derive(Debug)]
+pub struct SessionRejected;
+impl std::fmt::Display for SessionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session rejected")
+    }
+}
+impl std::error::Error for SessionRejected {}
 
 /// The default ceiling includes handshakes and draining sessions.
 pub const DEFAULT_CONNECTION_LIMIT: usize = 256;

@@ -1,0 +1,736 @@
+//! Loss benchmark. Deterministic: simulated time, fixed seeds, fixed keys.
+//!
+//! `cargo test --release -p velark-native --lib report -- --ignored --nocapture`
+//! Set `SIM_SECONDS` for a quicker or longer run (default 120 per seed).
+use super::net::*;
+use crate::channel::ChannelConfig;
+use crate::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+const VOICE: u8 = 1;
+const VIDEO: u8 = 2;
+const INPUT: u8 = 3;
+const EVENT: u8 = 4;
+const VOICE_DEADLINE: Duration = Duration::from_millis(150);
+const VIDEO_DEADLINE: Duration = Duration::from_millis(200);
+/// Traffic before this is sent but not scored, so start-up is excluded.
+const WARMUP: Duration = Duration::from_secs(5);
+
+fn channels() -> Vec<ChannelConfig> {
+    vec![
+        ChannelConfig::latest(INPUT).priority(0),
+        ChannelConfig::unordered(VOICE)
+            .priority(1)
+            .max_age(VOICE_DEADLINE.into()),
+        ChannelConfig::reliable(EVENT).priority(2),
+        ChannelConfig::unordered(VIDEO)
+            .priority(3)
+            .max_age(VIDEO_DEADLINE.into()),
+    ]
+}
+
+#[derive(Default)]
+struct Flow {
+    sent: u64,
+    late: u64,
+    lost: u64,
+    delays: Vec<Duration>,
+}
+impl Flow {
+    fn add(&mut self, other: Flow) {
+        self.sent += other.sent;
+        self.late += other.late;
+        self.lost += other.lost;
+        self.delays.extend(other.delays);
+    }
+    fn percentile(&mut self, p: f64) -> f64 {
+        self.delays.sort_unstable();
+        let i = ((self.delays.len() as f64 * p) as usize).min(self.delays.len().max(1) - 1);
+        self.delays
+            .get(i)
+            .map_or(f64::NAN, |d| d.as_secs_f64() * 1e3)
+    }
+    fn missed(&self) -> f64 {
+        100.0 * (self.lost + self.late) as f64 / self.sent as f64
+    }
+}
+
+#[derive(Default)]
+struct Score {
+    voice: Flow,
+    video: Flow,
+    event: Flow,
+    /// Age of the newest input state, sampled every 5 ms.
+    age: Flow,
+    useful: u64,
+    wire: u64,
+    seconds: f64,
+    overflow: u64,
+    packets: u64,
+    died: u64,
+}
+
+/// A remote session: end 0 streams 30 fps video of 3 Mbit/s, end 1 sends input
+/// at 60 Hz, both talk at 50 packets/s and exchange 10 reliable events/s.
+fn session(link: Link, seed: u64, length: Duration) -> Score {
+    session_with(link, seed, length, true, false, &mut 0.0)
+}
+
+/// The same with a Reno flow alongside, whose rate in Mbit/s goes to `rival`.
+/// Without `media` nothing else is sent.
+fn session_with(
+    link: Link,
+    seed: u64,
+    length: Duration,
+    media: bool,
+    with_rival: bool,
+    rival: &mut f64,
+) -> Score {
+    let mut net = Net::new(&channels(), link, seed);
+    let mut sent: HashMap<(usize, u8, u32), Instant> = HashMap::new();
+    let mut count: HashMap<(usize, u8), u32> = HashMap::new();
+    let mut score = Score::default();
+    let mut newest = [None::<Instant>; 1];
+    let mut seen = 0;
+    let begin = net.now + WARMUP;
+    let end = begin + length;
+    let mut wire = 0;
+    let sink = with_rival.then(|| net.add_reno());
+    let mut sunk = 0;
+    for tick in 0u32.. {
+        let now = net.start + tick * MS;
+        if now >= end {
+            break;
+        }
+        if net.run(now).is_err() {
+            // The session timed out. Count what was never delivered and stop.
+            score.died = 1;
+            break;
+        }
+        if now == begin {
+            wire = net.bytes[0] + net.bytes[1];
+            sunk = sink.map_or(0, |s| net.sunk(s));
+        }
+        let mut say = |net: &mut Net, from: usize, channel, len| {
+            let n = count.entry((from, channel)).or_insert(0);
+            // A refused send counts as a lost message.
+            net.send(from, channel, &numbered(*n, len));
+            sent.insert((from, channel, *n), now);
+            *n += 1;
+        };
+        if !media && tick % 1000 == 1 {
+            // Only keep the session alive.
+            say(&mut net, 0, EVENT, 4);
+        }
+        if !media {
+            continue;
+        }
+        if tick % 17 == 3 {
+            say(&mut net, 1, INPUT, 60);
+        }
+        for from in [0, 1] {
+            if tick % 20 == 7 * from as u32 {
+                say(&mut net, from, VOICE, 160);
+            }
+            if tick % 100 == 50 + from as u32 {
+                say(&mut net, from, EVENT, 200);
+            }
+        }
+        if tick % 33 == 0 {
+            // Every 30th frame is three times larger.
+            let base = if tick % 990 == 0 { 34_000 } else { 11_000 };
+            let len = base + net.rng.next() as usize % 3000;
+            say(&mut net, 0, VIDEO, len);
+        }
+        if tick % 5 == 0 {
+            for m in &net.inbox[0][seen..] {
+                if m.channel == INPUT {
+                    newest[0] = Some(sent[&(1, INPUT, m.number)]);
+                }
+            }
+            seen = net.inbox[0].len();
+            if now >= begin
+                && let Some(at) = newest[0]
+            {
+                score.age.delays.push(now - at);
+            }
+        }
+    }
+    score.wire = net.bytes[0] + net.bytes[1] - wire;
+    if let Some(sink) = sink {
+        *rival = (net.sunk(sink) - sunk) as f64 * 8e-6 / length.as_secs_f64();
+    }
+    // Let the tail arrive without counting its traffic.
+    let _ = net.run(net.now + 14_000 * MS);
+    let mut arrived: HashMap<(usize, u8, u32), Instant> = HashMap::new();
+    for to in [0, 1] {
+        for m in &net.inbox[to] {
+            let dup = arrived.insert((to ^ 1, m.channel, m.number), m.at);
+            assert!(dup.is_none(), "delivered twice");
+            let at = sent[&(to ^ 1, m.channel, m.number)];
+            let limit = match m.channel {
+                VOICE => VOICE_DEADLINE,
+                VIDEO => VIDEO_DEADLINE,
+                _ => Duration::MAX,
+            };
+            if at >= begin && m.at - at <= limit {
+                score.useful += m.len as u64;
+            }
+        }
+    }
+    for (key, at) in &sent {
+        if *at < begin {
+            continue;
+        }
+        let (flow, limit) = match key.1 {
+            VOICE => (&mut score.voice, VOICE_DEADLINE),
+            VIDEO => (&mut score.video, VIDEO_DEADLINE),
+            EVENT => (&mut score.event, Duration::MAX),
+            _ => continue,
+        };
+        flow.sent += 1;
+        match arrived.get(key) {
+            None => flow.lost += 1,
+            Some(t) => {
+                flow.late += u64::from(*t - *at > limit);
+                flow.delays.push(*t - *at);
+            }
+        }
+    }
+    score.seconds = length.as_secs_f64();
+    score.overflow = net.overflowed[0] + net.overflowed[1];
+    score.packets = net.packets[0] + net.packets[1];
+    score
+}
+
+fn seconds() -> Duration {
+    let s = std::env::var("SIM_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    Duration::from_secs(s.unwrap_or(120))
+}
+
+/// Work out one line per row, four at a time, and print those that contain `SIM_ONLY`.
+fn print_rows<T: Sync>(rows: &[(String, T)], line: impl Fn(&str, &T) -> String + Sync) {
+    let only = std::env::var("SIM_ONLY").unwrap_or_default();
+    let rows: Vec<_> = rows.iter().filter(|r| r.0.contains(&only)).collect();
+    let (next, lines) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let i = next.fetch_add(1, Ordering::Relaxed)
+                    && let Some((name, row)) = rows.get(i)
+                {
+                    let line = line(name, row);
+                    lines.lock().unwrap().insert(i, line);
+                }
+            });
+        }
+    });
+    lines
+        .into_inner()
+        .unwrap()
+        .values()
+        .for_each(|line| println!("{line}"));
+}
+
+fn row(name: &str, link: Link) -> String {
+    let mut all = Score::default();
+    for seed in 1..=3 {
+        let s = session(link, seed * 101, seconds());
+        all.voice.add(s.voice);
+        all.video.add(s.video);
+        all.event.add(s.event);
+        all.age.add(s.age);
+        all.useful += s.useful;
+        all.wire += s.wire;
+        all.seconds += s.seconds;
+        all.overflow += s.overflow;
+        all.packets += s.packets;
+        all.died += s.died;
+    }
+    format!(
+        "| {name} | {} | {:.3} | {:.0} | {:.3} | {:.0} / {:.0} | {:.0} / {:.0} | {:.0} / {:.0} | {} | {:.2} | {:.2} | {:.1} | {} |",
+        link.delay.as_micros() / 500,
+        all.voice.missed(),
+        all.voice.percentile(0.99),
+        all.video.missed(),
+        all.video.percentile(0.5),
+        all.video.percentile(0.99),
+        all.age.percentile(0.5),
+        all.age.percentile(0.99),
+        all.event.percentile(0.5),
+        all.event.percentile(0.99),
+        all.event.lost,
+        all.wire as f64 / all.useful.max(1) as f64,
+        all.wire as f64 * 8.0 / all.seconds / 1e6,
+        100.0 * all.overflow as f64 / all.packets as f64,
+        all.died,
+    )
+}
+
+fn scenarios() -> Vec<(&'static str, Link)> {
+    let clean = Link::clean(Duration::ZERO);
+    let random = |p| Link {
+        loss: Loss::Random(p),
+        ..clean
+    };
+    let burst = |p, l| Link {
+        loss: Loss::Burst(p, l),
+        ..clean
+    };
+    vec![
+        ("0 %", clean),
+        ("1 %", random(1.0)),
+        ("5 %", random(5.0)),
+        ("10 %", random(10.0)),
+        ("20 %", random(20.0)),
+        ("30 %", random(30.0)),
+        ("5 % bursts of 3", burst(5.0, 3.0)),
+        ("10 % bursts of 8", burst(10.0, 8.0)),
+        (
+            "30 ms jitter, 1 %",
+            Link {
+                jitter: 30 * MS,
+                ..random(1.0)
+            },
+        ),
+        (
+            "8 Mbit/s, 100 ms queue, 5 %",
+            Link {
+                rate: Some(1e6),
+                queue: 100 * MS,
+                ..random(5.0)
+            },
+        ),
+        (
+            "2 Mbit/s, 200 ms queue",
+            Link {
+                rate: Some(0.25e6),
+                queue: 200 * MS,
+                ..clean
+            },
+        ),
+        (
+            "2 Mbit/s, 10 ms queue",
+            Link {
+                rate: Some(0.25e6),
+                queue: 10 * MS,
+                ..clean
+            },
+        ),
+    ]
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn report_loss() {
+    println!(
+        "| loss | RTT ms | voice missed % | voice p99 ms | video missed % | video p50/p99 ms | input age p50/p99 ms | event p50/p99 ms | events lost | wire/useful | Mbit/s | overflow % | sessions died |"
+    );
+    println!("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+    let mut rows = vec![];
+    for (name, link) in scenarios() {
+        for rtt in [20, 80, 200] {
+            let link = Link {
+                delay: rtt * MS / 2,
+                ..link
+            };
+            rows.push((name.to_string(), link));
+        }
+    }
+    print_rows(&rows, |name, link| row(name, *link));
+}
+
+/// Bulk transfer against bulk competitors at one bottleneck of about 20 Mbit/s.
+#[test]
+#[ignore = "benchmark"]
+fn report_sharing() {
+    println!(
+        "| RTT ms | queue ms | loss % | rivals | ours Mbit/s | each rival Mbit/s | our overflow % |"
+    );
+    println!("|--:|--:|--:|--:|--:|--:|--:|");
+    std::thread::scope(|s| {
+        let tables = [5, 30, 200].map(|queue| s.spawn(move || sharing(queue)));
+        for t in tables {
+            print!("{}", t.join().unwrap());
+        }
+    });
+}
+fn sharing(queue: u32) -> String {
+    let mut table = String::new();
+    for rtt in [20, 80] {
+        for (loss, rivals) in [(0.0, 0), (5.0, 0), (0.0, 1), (0.0, 3)] {
+            // Without randomness flows can lock into a pattern that favors one of
+            // them, so average over slightly different links.
+            let mut runs = (0..9).map(|i| 0.92 + 0.02 * f64::from(i)).map(|scale| {
+                let link = Link {
+                    rate: Some(2.5e6 * scale),
+                    queue: queue * MS,
+                    loss: Loss::Random(loss),
+                    ..Link::clean(rtt * MS / 2)
+                };
+                share(link, rivals)
+            });
+            let runs: Vec<_> = runs.by_ref().collect();
+            let range = |i: usize| {
+                let all = runs.iter().map(|r| r[i]);
+                let (low, high) = (
+                    all.clone().fold(f64::MAX, f64::min),
+                    all.fold(0.0, f64::max),
+                );
+                format!("{low:.1}–{high:.1}")
+            };
+            let mean = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>() / runs.len() as f64;
+            table += &format!(
+                "| {rtt} | {queue} | {loss} | {rivals} | {:.2} ({}) | {:.2} ({}) | {:.2} |\n",
+                mean(0),
+                range(0),
+                mean(1),
+                range(1),
+                mean(2),
+            );
+        }
+    }
+    table
+}
+/// Our rate and that of each rival in Mbit/s after 10 s, and our overflow in percent.
+fn share(link: Link, rivals: usize) -> [f64; 3] {
+    let bulk = [ChannelConfig::reliable(1).window(512).queue_bytes(1 << 20)];
+    let mut net = Net::new(&bulk, link, 9);
+    let sinks: Vec<_> = (0..rivals).map(|_| net.add_reno()).collect();
+    let sunk = |net: &Net| sinks.iter().map(|s| net.sunk(*s)).sum::<u64>();
+    let (mut i, mut from) = (0, (0, 0));
+    for step in 0..4000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        net.run_for(10 * MS);
+        if step == 1000 {
+            from = (net.inbox[1].len(), sunk(&net));
+        }
+    }
+    let ours: usize = net.inbox[1][from.0..].iter().map(|m| m.len).sum();
+    let theirs = sunk(&net) - from.1;
+    [
+        ours as f64 * 8e-6 / 30.0,
+        theirs as f64 * 8e-6 / 30.0 / rivals.max(1) as f64,
+        100.0 * net.overflowed[0] as f64 / net.packets[0] as f64,
+    ]
+}
+
+/// Bytes of IPv4 and UDP headers around every datagram.
+const HEADERS: u64 = 28;
+/// What a game client sends in `velark-compare`, one way: 120 B of voice every 20 ms, worthless
+/// after 150 ms, and a reliable event of 40 B every 50 ms. Or the events alone, whose
+/// losses no later packet reveals for a long time.
+#[derive(Default)]
+struct Game {
+    voice: Flow,
+    event: Flow,
+    /// Bytes both ways with headers, and packets of the talking and of the listening end.
+    wire: u64,
+    packets: [u64; 2],
+    payload: u64,
+}
+fn game(link: Link, seed: u64, length: Duration, voice: bool) -> Game {
+    let channels = [
+        ChannelConfig::unordered(VOICE)
+            .priority(0)
+            .max_age(VOICE_DEADLINE.into()),
+        ChannelConfig::reliable(EVENT).priority(1),
+    ];
+    let mut net = Net::new(&channels, link, seed);
+    let mut score = Game::default();
+    let mut sent = [vec![], vec![]];
+    let ticks = ((WARMUP + length).as_micros() / 1000) as u32;
+    let warmup = (WARMUP.as_micros() / 1000) as u32;
+    let mut before = (0, [0; 2]);
+    let count = |net: &Net| {
+        let packets = [net.packets[0], net.packets[1]];
+        let bytes = net.bytes[0] + net.bytes[1] + HEADERS * (packets[0] + packets[1]);
+        (bytes, packets)
+    };
+    for tick in 0..ticks {
+        let now = net.start + tick * MS;
+        net.run(now).expect("session stays healthy");
+        if tick == warmup {
+            before = count(&net);
+        }
+        for (channel, every, len) in [(VOICE, 20, 120), (EVENT, 50, 40)] {
+            let sent = &mut sent[usize::from(channel == EVENT)];
+            if tick % every == 0 && (voice || channel == EVENT) {
+                assert!(net.send(0, channel, &numbered(sent.len() as u32, len)));
+                sent.push(now);
+                score.payload += if tick >= warmup { len as u64 } else { 0 };
+            }
+        }
+    }
+    let after = count(&net);
+    score.wire = after.0 - before.0;
+    score.packets = [0, 1].map(|i| after.1[i] - before.1[i]);
+    net.run_for(Duration::from_secs(5));
+    for (channel, times) in [(VOICE, &sent[0]), (EVENT, &sent[1])] {
+        let mut ages = vec![None; times.len()];
+        for m in net.inbox[1].iter().filter(|m| m.channel == channel) {
+            let age = &mut ages[m.number as usize];
+            assert!(age.is_none(), "delivered twice");
+            *age = Some(m.at - times[m.number as usize]);
+        }
+        let (flow, limit) = match channel {
+            VOICE => (&mut score.voice, VOICE_DEADLINE),
+            _ => (&mut score.event, Duration::MAX),
+        };
+        let begin = net.start + WARMUP;
+        for (age, _) in ages.iter().zip(times).filter(|(_, at)| **at >= begin) {
+            flow.sent += 1;
+            flow.lost += u64::from(age.is_none());
+            flow.late += u64::from(age.is_some_and(|a| a > limit));
+            // Lost ones count as the slowest.
+            flow.delays.push(age.unwrap_or(Duration::from_secs(9)));
+        }
+    }
+    score
+}
+
+/// Percentiles over all seeds, and of the 99th the range over single seeds.
+fn spread(flows: &mut [Flow]) -> String {
+    if flows[0].sent == 0 {
+        return "– | – | –".into();
+    }
+    let mut each: Vec<f64> = flows.iter_mut().map(|f| f.percentile(0.99)).collect();
+    each.sort_by(f64::total_cmp);
+    let mut all = Flow::default();
+    flows.iter_mut().for_each(|f| all.add(std::mem::take(f)));
+    format!(
+        "{:.1} | {:.1} ({:.1}–{:.1}) | {:.1}",
+        all.percentile(0.5),
+        all.percentile(0.99),
+        each[0],
+        each[each.len() - 1],
+        all.percentile(0.999),
+    )
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn report_games() {
+    println!(
+        "| traffic | loss | RTT ms | voice missed % | voice p50 | p99 | p99.9 ms | event p50 | p99 | p99.9 ms | packets/s | back/s | wire/payload |"
+    );
+    println!("|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+    let clean = Link::clean(Duration::ZERO);
+    let outages = Link {
+        loss: Loss::Burst(10.0, 6.0),
+        ..clean
+    };
+    let mut rows = vec![];
+    for voice in [false, true] {
+        for rtt in [10, 20, 40, 100] {
+            for loss in [0.0, 1.0, 5.0, 20.0] {
+                let link = Link {
+                    delay: rtt * MS / 2,
+                    loss: Loss::Random(loss),
+                    ..clean
+                };
+                rows.push((format!("{loss} %"), (voice, rtt, link)));
+            }
+        }
+        for rtt in [10, 100] {
+            let link = Link {
+                delay: rtt * MS / 2,
+                ..outages
+            };
+            rows.push(("10 % in bursts of 6".into(), (voice, rtt, link)));
+        }
+    }
+    print_rows(&rows, games_row);
+}
+fn games_row(loss: &str, (voice, rtt, link): &(bool, u32, Link)) -> String {
+    let mut runs: Vec<Game> = (1..=5)
+        .map(|seed| game(*link, seed * 1009, seconds(), *voice))
+        .collect();
+    let sum = |f: &dyn Fn(&Game) -> u64| runs.iter().map(f).sum::<u64>() as f64;
+    let missed = 100.0 * sum(&|g| g.voice.lost + g.voice.late) / sum(&|g| g.voice.sent).max(1.0);
+    let wire = sum(&|g| g.wire) / sum(&|g| g.payload);
+    let time = runs.len() as f64 * seconds().as_secs_f64();
+    let rate = [0, 1].map(|i| sum(&|g| g.packets[i]) / time);
+    let mut take = |f: &dyn Fn(&mut Game) -> &mut Flow| {
+        let mut flows: Vec<Flow> = runs.iter_mut().map(|g| std::mem::take(f(g))).collect();
+        spread(&mut flows)
+    };
+    let (said, pressed) = (take(&|g| &mut g.voice), take(&|g| &mut g.event));
+    let name = if *voice { "voice and events" } else { "events" };
+    format!(
+        "| {name} | {loss} | {rtt} | {missed:.3} | {said} | {pressed} | {:.0} | {:.0} | {wire:.2} |",
+        rate[0], rate[1]
+    )
+}
+
+#[test]
+fn moderate_loss_is_repaired_before_the_deadline() {
+    for (delay, loss) in [
+        (10, Loss::Random(5.0)),
+        (100, Loss::Random(5.0)),
+        (40, Loss::Random(20.0)),
+        (40, Loss::Burst(5.0, 3.0)),
+    ] {
+        let link = Link {
+            loss,
+            duplicate: 2.0,
+            ..Link::clean(delay * MS)
+        };
+        let s = session(link, 5, Duration::from_secs(20));
+        let (voice, video) = (s.voice.missed(), s.video.missed());
+        let wire = s.wire as f64 / s.useful as f64;
+        eprintln!("{delay} ms, {loss:?}: voice {voice:.2} video {video:.2} wire {wire:.2}");
+        assert!(voice < 0.5 && video < 0.5, "{voice} {video}");
+        assert!(wire < 2.6 && s.died == 0 && s.event.lost == 0);
+    }
+}
+
+/// Media with redundancy against a bulk Reno flow behind one bottleneck.
+fn media_and_rival(link: Link, media: bool) -> (Score, f64) {
+    // `session` owns its network, so run the rival inside it.
+    let mut rate = 0.0;
+    let s = session_with(link, 7, Duration::from_secs(25), media, true, &mut rate);
+    (s, rate)
+}
+
+#[test]
+fn redundancy_yields_to_a_competing_flow() {
+    for queue in [10, 50] {
+        for loss in [0.0, 3.0] {
+            let link = Link {
+                rate: Some(1.25e6),
+                queue: queue * MS,
+                loss: Loss::Random(loss),
+                ..Link::clean(20 * MS)
+            };
+            let (_, alone) = media_and_rival(link, false);
+            let (s, shared) = media_and_rival(link, true);
+            let sent = s.wire as f64 * 8e-6 / s.seconds;
+            eprintln!(
+                "queue {queue} ms, loss {loss} %: rival {alone:.2} -> {shared:.2} Mbit/s, media {sent:.2} Mbit/s, voice {:.2} video {:.2}",
+                s.voice.missed(),
+                s.video.missed()
+            );
+            // The media needs about 3.7 of 10 Mbit/s and must not inflate much.
+            assert!(shared > alone * 0.25, "{shared} of {alone}");
+            assert!(sent < 5.0, "{sent}");
+        }
+    }
+}
+
+#[test]
+fn a_shrinking_link_is_not_flooded() {
+    for queue in [20, 100] {
+        for loss in [0.0, 5.0] {
+            let link = Link {
+                rate: Some(1.25e6),
+                queue: queue * MS,
+                loss: Loss::Random(loss),
+                ..Link::clean(30 * MS)
+            };
+            let mut net = Net::new(&channels(), link, 3);
+            let mut i = 0;
+            let mut run = |net: &mut Net, seconds: u32| {
+                let before = (net.packets[0], net.overflowed[0], net.bytes[0]);
+                for _ in 0..seconds * 30 {
+                    net.send(0, VIDEO, &numbered(i, 12_000));
+                    i += 1;
+                    net.run_for(33 * MS);
+                }
+                let packets = (net.packets[0] - before.0) as f64;
+                (
+                    (net.overflowed[0] - before.1) as f64 / packets,
+                    (net.bytes[0] - before.2) as f64 * 8e-6 / f64::from(seconds),
+                )
+            };
+            run(&mut net, 20);
+            // From 10 to 1 Mbit/s, a third of what the video wants.
+            net.link.rate = Some(0.125e6);
+            run(&mut net, 5);
+            let (dropped, rate) = run(&mut net, 30);
+            eprintln!("queue {queue} loss {loss}: overflow {dropped:.3} rate {rate:.2} Mbit/s");
+            assert!(dropped < 0.2, "{dropped}");
+        }
+    }
+}
+
+/// A buffer this small never delays packets enough to stand out from noise, and a Reno
+/// flow keeps the loss below what a lossy path would show.
+#[test]
+fn a_small_buffer_is_shared_with_reno_flows() {
+    let ratio = |rivals| {
+        let runs = std::thread::scope(|s| {
+            let runs = [0.94, 1.0, 1.07].map(|scale| {
+                let link = Link {
+                    rate: Some(2.5e6 * scale),
+                    queue: 5 * MS,
+                    ..Link::clean(10 * MS)
+                };
+                s.spawn(move || share(link, rivals))
+            });
+            runs.map(|r| r.join().unwrap())
+        });
+        let sum = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>();
+        sum(0) / sum(1)
+    };
+    for rivals in [1, 3] {
+        let ratio = ratio(rivals);
+        eprintln!("{rivals} rivals: {ratio:.2} times the share of each");
+        assert!((0.5..2.0).contains(&ratio), "{ratio}");
+    }
+}
+
+/// A lone event has no later packet to reveal its loss. Waiting for a probe timeout took it
+/// from 5 to 21 ms at a round trip of 10 ms.
+#[test]
+fn lone_events_survive_loss_without_waiting_for_a_round_trip() {
+    for (rtt, loss) in [(10, 1.0), (10, 5.0), (20, 1.0), (20, 5.0)] {
+        let link = Link {
+            loss: Loss::Random(loss),
+            ..Link::clean(rtt * MS / 2)
+        };
+        for seed in 1..=3 {
+            let mut events = game(link, seed, Duration::from_secs(60), false).event;
+            let (p99, best) = (events.percentile(0.99), f64::from(rtt) / 2.0);
+            assert!(p99 <= best + 3.0, "{rtt} ms, {loss} %: {p99} ms");
+            assert_eq!(events.lost, 0);
+        }
+    }
+}
+
+/// Voice and events used to cost 2.44 times their size, since every packet had a separate
+/// acknowledgement.
+#[test]
+fn small_messages_on_a_clean_path_cost_little() {
+    for rtt in [10, 100] {
+        let g = game(Link::clean(rtt * MS / 2), 1, Duration::from_secs(20), true);
+        let ratio = g.wire as f64 / g.payload as f64;
+        assert!(ratio < 1.95, "{ratio}");
+        assert!(g.packets[1] * 3 < g.packets[0], "{:?}", g.packets);
+    }
+}
+
+/// Reordering, loss and repairs together must not deliver a message twice, which `game` checks.
+#[test]
+fn repaired_messages_arrive_once_even_if_the_original_was_only_late() {
+    for seed in 1..=4 {
+        let link = Link {
+            jitter: 40 * MS,
+            loss: Loss::Random(15.0),
+            ..Link::clean(30 * MS)
+        };
+        let g = game(link, seed, Duration::from_secs(60), true);
+        assert_eq!(g.event.lost, 0);
+        assert!(g.voice.missed() < 2.0, "{}", g.voice.missed());
+    }
+}

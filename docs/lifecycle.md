@@ -44,7 +44,9 @@ Draining follows QUIC timers and can take several seconds after a handshake that
 | Constant | Code | Meaning |
 | --- | --- | --- |
 | `CLOSE_REJECTED` | 1 | The handshake completed but the session was not admitted |
-| `CLOSE_REVOKED` | 2 | The leaf was removed from a revocable endpoint |
-| `CLOSE_SHUTDOWN` | 3 | The endpoint shut down |
+| `CLOSE_REVOKED` | 5 | The leaf was removed from a revocable endpoint |
+| `CLOSE_SHUTDOWN` | 6 | The endpoint shut down |
+
+Codes 2 through 4 belong to [reconnecting](recovery.md). A `Supervisor` does not retry after `CLOSE_REJECTED` or `CLOSE_REVOKED`. It does retry after `CLOSE_SHUTDOWN`, since the server may be restarting.
 
 `close_kind` maps a `quinn::ConnectionError` to `Rejected`, `Revoked`, `ShutDown` or `Other`. It reads the code the peer sent, so the side that closed sees `Other`. The result is also `Other` when the close packet is lost, or when the close interrupts a handshake and QUIC withholds the application code. Use it for messages and retry policy, never to grant access. A peer chooses its own codes.
