@@ -13,7 +13,7 @@ Use a separate reliable stream for start, stop, button transitions and codec cha
 
 Build a Pending with the capture instant. Push it into a Queue with explicit slot and payload limits. Send a bounded batch with Sender::flush. Sleep until wake_after or earlier incoming work. Use Pacer::for_datagrams to allow full frames. Rates count Velark bytes before QUIC overhead. QUIC congestion control is still active.
 
-Queue selection and expiration scan the queue. Use small queues. Strict priority can starve video, so use deadline ordering or separate quotas under sustained interactive load. Local acceptance cannot guarantee delivery. Keep one sender and one receiver per connection to preserve sequence state.
+Queue selection and expiration scan the queue. Use small queues. Strict priority can starve video under sustained interactive load, so opt in to [byte shares](scheduling.md) or use deadline ordering. Local acceptance cannot guarantee delivery. Keep one sender and one receiver per connection to preserve sequence state.
 
 ## Protect input while the media queue fills
 
