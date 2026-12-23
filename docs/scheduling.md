@@ -11,7 +11,7 @@ let shares = Shares::new([4, 2, 3, 1]).expect("weights are nonzero");
 queue.set_shares(Some(shares));
 ```
 
-`take`, `pop`, `select`, `wake_after` and `Sender::flush` then use the shares whenever they are given `Policy::Priority`. No call site changes. `Policy::Deadline` ignores the shares and records nothing against them. A queue without shares behaves as before, and `set_shares(None)` returns to strict order.
+`take`, `select`, `wake_after` and `Sender::flush` then use the shares whenever they are given `Policy::Priority`, and so does `pop`. No call site changes. `Policy::Deadline` ignores the shares and records nothing against them. A queue without shares behaves as before, and `set_shares(None)` returns to strict order.
 
 ## What a class gets
 
