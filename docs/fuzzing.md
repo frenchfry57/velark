@@ -25,7 +25,7 @@ PROPTEST_CASES=20000 cargo test --locked --release --test properties
 | `queue` | Admissions, order, expiry, cancellation, reserves and pacing match a model. No expired item is popped |
 | `pacing` | Pacer and Ingress never exceed the burst plus the rate in any window |
 | `playout` | Admissions, ticks, skips and stored blocks match a model |
-| `records` | Over a loopback session, reliable readers return exactly the records the specification and policy allow |
+| `records` | Over loopback sessions, reliable readers return exactly the records the specification and policy allow, and a recovery host accepts only a single snapshot record within its limit. A peer close code decides reconnection as documented |
 
 ## Fuzz targets
 
@@ -49,4 +49,4 @@ Corpora and crash inputs stay under `fuzz/corpus/` and `fuzz/artifacts/`, which 
 
 ## Not covered
 
-QUIC, TLS and the handshake belong to Quinn and rustls and are not fuzzed here. The async send and receive paths, including the rate check inside `GuardedReceiver`, are outside these tests apart from the record reader. The record reader has a property test but no fuzz target, because it needs a live stream. Sender counter wraparound needs 2^32 sends and is not exercised.
+QUIC, TLS and the handshake belong to Quinn and rustls and are not fuzzed here. The async send and receive paths, including the rate check inside `GuardedReceiver`, are outside these tests apart from the record reader. The record reader has a property test but no fuzz target, because it needs a live stream. Recovery timing, backoff and session replacement have their own tests and are not covered here. The workspace crates under `crates/` are outside these tests. Sender counter wraparound needs 2^32 sends and is not exercised.

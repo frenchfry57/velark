@@ -945,7 +945,7 @@ mod pacing {
             ops in vec(
                 (gap(), prop_oneof![
                     0..2000usize,
-                    select(vec![usize::MAX, u32::MAX as usize + 1, u32::MAX as usize]),
+                    select(vec![usize::MAX, (u32::MAX as usize).saturating_add(1), u32::MAX as usize]),
                 ]),
                 1..48,
             ),
@@ -1110,28 +1110,55 @@ mod playout {
     }
 }
 
-/// The record parser sits behind a QUIC stream, so these cases share one
-/// loopback session and feed it raw bytes.
+/// The record parser sits behind a QUIC stream, so these cases feed raw bytes
+/// through loopback sessions.
 mod records {
     use super::*;
     use proptest::test_runner::TestRunner;
+    use std::num::NonZeroUsize;
     use velark::{
         control::{ControlPolicy, Reader, StreamLimits},
+        recovery::{Host, is_transient},
         tls::Error,
         transport::{Client, Listener},
     };
 
-    async fn pair() -> Result<(quinn::Connection, quinn::Connection), Error> {
-        let addr = "127.0.0.1:0".parse()?;
-        let (a, b) = (common::identity(), common::identity());
-        let (ac, bc) = (a.chain.clone(), b.chain.clone());
-        let client = Client::bind(addr, a, bc)?;
-        let server = Listener::bind(addr, b, ac)?;
-        let addr = server.local_addr()?;
-        Ok(tokio::try_join!(
-            client.connect(addr, "localhost"),
-            server.accept()
-        )?)
+    struct Ends {
+        client: Client,
+        server: Listener,
+    }
+    impl Ends {
+        fn bind() -> Result<Self, Error> {
+            let addr = "127.0.0.1:0".parse()?;
+            let (a, b) = (common::identity(), common::identity());
+            let (ac, bc) = (a.chain.clone(), b.chain.clone());
+            Ok(Self {
+                client: Client::bind(addr, a, bc)?,
+                server: Listener::bind(addr, b, ac)?,
+            })
+        }
+
+        async fn pair(&self) -> Result<(quinn::Connection, quinn::Connection), Error> {
+            let addr = self.server.local_addr()?;
+            Ok(tokio::try_join!(
+                self.client.connect(addr, "localhost"),
+                self.server.accept()
+            )?)
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    async fn write(conn: &quinn::Connection, bytes: &[u8]) {
+        let mut stream = conn.open_uni().await.unwrap();
+        // A receiver that rejects the stream stops it mid-write.
+        let _ = stream.write_all(bytes).await;
+        let _ = stream.finish();
     }
 
     #[derive(Debug, Clone)]
@@ -1207,12 +1234,6 @@ mod records {
         s: &Stream,
     ) -> Option<(Vec<Vec<u8>>, bool)> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        let send = async {
-            let mut stream = a.open_uni().await.unwrap();
-            // A receiver that rejects the stream stops it mid-write.
-            let _ = stream.write_all(&s.bytes).await;
-            let _ = stream.finish();
-        };
         let receive = async {
             let mut reader = match s.limits {
                 None => Reader::accept_until(b, deadline).await.ok()?,
@@ -1237,7 +1258,7 @@ mod records {
             assert!(reader.recv().await.is_err(), "a retired stream was reused");
             Some((records, clean))
         };
-        let both = async { tokio::join!(send, receive).1 };
+        let both = async { tokio::join!(write(a, &s.bytes), receive).1 };
         tokio::time::timeout_at(deadline, both)
             .await
             .expect("stream stalled")
@@ -1245,16 +1266,65 @@ mod records {
 
     #[test]
     fn readers_accept_exactly_the_specified_records() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (a, b) = rt.block_on(pair()).unwrap();
+        let rt = runtime();
+        // The endpoints have to outlive the session.
+        let (_ends, a, b) = rt.block_on(async {
+            let ends = Ends::bind().unwrap();
+            let (a, b) = ends.pair().await.unwrap();
+            (ends, a, b)
+        });
         TestRunner::new(config(256))
             .run(&stream(), |s| {
                 prop_assert_eq!(rt.block_on(run(&a, &b, &s)), specified(&s));
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// A returning client's snapshot is exactly one record on its first stream.
+    /// Each case needs a fresh connection, so there are fewer of them.
+    #[test]
+    fn hosts_accept_exactly_one_snapshot_record() {
+        let rt = runtime();
+        let ends = rt.block_on(async { Ends::bind().unwrap() });
+        TestRunner::new(config(48))
+            .run(
+                &(stream(), prop_oneof![0..24usize, 16382..16385usize]),
+                |(mut s, limit)| {
+                    // The host applies its own policy, on channel 3.
+                    (s.limits, s.revoked) = (Some((limit, limit, 1)), false);
+                    let want = specified(&s)
+                        .filter(|(records, clean)| *clean && records.len() == 1)
+                        .map(|(mut records, _)| records.remove(0));
+                    let got = rt.block_on(async {
+                        let host = Host::new(NonZeroUsize::MIN, 3, limit).unwrap();
+                        let (a, b) = ends.pair().await.unwrap();
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                        let (_, returning) =
+                            tokio::join!(write(&a, &s.bytes), host.accept(b, deadline));
+                        returning.ok().map(|r| r.state().to_vec())
+                    });
+                    prop_assert_eq!(got, want);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    proptest! {
+        #![proptest_config(config(256))]
+
+        /// The peer chooses the close code, and only three of them are final.
+        #[test]
+        fn peer_close_codes_decide_reconnection(
+            code in prop_oneof![0..8u64, 0..(1u64 << 62)],
+        ) {
+            let close = quinn::ApplicationClose {
+                error_code: quinn::VarInt::from_u64(code).unwrap(),
+                reason: Bytes::new(),
+            };
+            let reason = quinn::ConnectionError::ApplicationClosed(close);
+            prop_assert_eq!(is_transient(&reason), !(1..=3).contains(&code));
+        }
     }
 }
