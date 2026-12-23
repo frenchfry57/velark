@@ -76,5 +76,7 @@ pub mod session;
 pub mod tls;
 /// Authenticated QUIC client and listener.
 pub mod transport;
+/// Multi-frame media reassembly with ordered release.
+pub mod window;
 /// Versioned datagram framing and channel numbering.
 pub mod wire;
