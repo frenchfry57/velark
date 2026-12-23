@@ -216,7 +216,8 @@ async fn dropped_handles_stay_open_until_the_endpoint_is_dropped() {
     let n = net(both);
     let (a, s) = pair(&n.a, &n.server).await;
     drop(s);
-    alive_after_drop(&a).await;
+    sleep(Duration::from_millis(100)).await;
+    assert!(a.close_reason().is_none());
     assert_eq!(n.server.tracked_sessions(), 1);
     drop(n.server);
     // With the registry gone, the last handle is released and Quinn closes.
@@ -225,11 +226,6 @@ async fn dropped_handles_stay_open_until_the_endpoint_is_dropped() {
         quinn::ConnectionError::ApplicationClosed(c) if c.error_code == 0u32.into()
     ));
 }
-async fn alive_after_drop(peer: &quinn::Connection) {
-    sleep(Duration::from_millis(100)).await;
-    assert!(peer.close_reason().is_none());
-}
-
 #[tokio::test]
 async fn fixed_lists_keep_their_behavior() {
     let (a, b) = (identity(), identity());
@@ -365,6 +361,8 @@ async fn shutdown_wakes_accepts_and_closes_sessions() {
         assert_eq!(server.tracked_sessions(), 0);
         assert_eq!(close_kind(&closed(&a).await), CloseKind::ShutDown);
         assert!(server.accept().await.unwrap_err().is::<ShutDown>());
+        let elapsed = server.accept_until(Instant::now()).await;
+        assert!(elapsed.unwrap_err().is::<ShutDown>());
         assert!(server.shutdown(end()).await);
         assert!(server.shutdown(Instant::now()).await);
     }
@@ -437,4 +435,16 @@ fn close_codes_classify() {
     ] {
         assert_eq!(close_kind(&error), CloseKind::Other);
     }
+}
+
+/// The documented limit: revocation cannot take back what already arrived.
+#[tokio::test]
+async fn data_received_before_revocation_stays_readable() {
+    let n = net(both);
+    let (a, s) = pair(&n.a, &n.server).await;
+    a.send_datagram(b"early".to_vec().into()).unwrap();
+    until(|| s.stats().frame_rx.datagram == 1).await;
+    n.server.revoke(&n.a_leaf).unwrap();
+    assert_eq!(&s.read_datagram().await.unwrap()[..], b"early");
+    assert!(s.read_datagram().await.is_err());
 }

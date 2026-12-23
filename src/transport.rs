@@ -364,7 +364,13 @@ impl Client {
         if self.bound.is_shut() {
             return Err(ShutDown.into());
         }
-        let connecting = self.bound.endpoint.connect(addr, name)?;
+        let connecting = self.bound.endpoint.connect(addr, name).map_err(|error| {
+            if self.bound.is_shut() {
+                ShutDown.into()
+            } else {
+                Error::from(error)
+            }
+        })?;
         self.bound
             .handshake(connecting, self.tracked_limit.get())
             .await
@@ -565,6 +571,9 @@ impl Listener {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<quinn::Connection, Error> {
+        if self.bound.is_shut() {
+            return Err(ShutDown.into());
+        }
         if deadline <= tokio::time::Instant::now() {
             return Err("accept deadline elapsed".into());
         }
