@@ -111,6 +111,7 @@ cargo test --locked --test rate report -- --ignored --nocapture
 - A queue built by another flow is cut against twice and then accepted as the new minimum. No fairness with other traffic has been tested or is claimed. Our own queue could be accepted the same way if it happened to hold still across three verdicts.
 - The window cap assumes QUIC grows its window while the application sends near the current rate. An application far below it stays app-limited and the window stays put.
 - A dip in window divided by RTT lowers the target at once. The climb back is at the normal 8% per second.
+- A gap of more than 5 s between observations discards the evidence, so a caller that slow never backs off.
 - The climb is slow by design. Set `Config::start` near the expected rate.
 - An encoder that ignores the target keeps the queue expiring work, which walks the target to the floor.
-- RTT and counters come from Quinn. Packet loss covers reliable streams as well as datagrams.
+- RTT and counters come from Quinn. Its packet counters cover every QUIC packet, reliable streams and bare acknowledgments included.

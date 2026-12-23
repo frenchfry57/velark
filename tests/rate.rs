@@ -731,3 +731,41 @@ fn a_growing_queue_keeps_being_cut() {
     }
     assert!(cuts >= 5, "{cuts}");
 }
+
+#[test]
+fn a_draining_queue_is_not_cut_again() {
+    let mut feed = Feed::new(config(100_000));
+    let base = feed.path.rtt;
+    for extra in [400, 370, 340, 310, 280, 250, 220, 190] {
+        feed.path.rtt = base + Duration::from_millis(extra);
+        assert_eq!(feed.step(100, 0).reason, Reason::Hold);
+    }
+    // Once it stops shrinking it counts again.
+    feed.step(100, 0);
+    assert_eq!(feed.step(100, 0).reason, Reason::Delay);
+}
+
+#[test]
+fn a_cut_is_given_time_before_the_next_one() {
+    // Settling takes 400 ms, or two round trips when that is longer.
+    for (rtt, steps) in [(40, [2, 5]), (500, [2, 8])] {
+        let mut feed = Feed::new(config(100_000));
+        feed.path.rtt = Duration::from_millis(rtt);
+        let cuts: Vec<_> = (1..=8)
+            .filter(|_| feed.step(100, 50).reason == Reason::Loss)
+            .collect();
+        assert_eq!(cuts[..2], steps, "rtt {rtt}");
+    }
+}
+
+#[test]
+fn an_old_minimum_rtt_expires() {
+    let mut feed = Feed::new(config(100_000));
+    // Too small to cut for, large enough to stop the climb.
+    feed.path.rtt += Duration::from_millis(20);
+    for _ in 0..45 {
+        assert_eq!(feed.step(100, 0).reason, Reason::Hold);
+    }
+    let reasons: Vec<_> = (0..60).map(|_| feed.step(100, 0).reason).collect();
+    assert_eq!(reasons.last(), Some(&Reason::Increase));
+}

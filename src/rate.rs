@@ -358,7 +358,8 @@ impl Controller {
     /// Feed a fresh snapshot of one connection, a few times per second.
     ///
     /// An observation dated before the previous one is ignored. Signals from
-    /// calls less than 100 ms apart are added up and judged together.
+    /// calls less than 100 ms apart are added up and judged together. A gap of
+    /// more than five seconds discards the evidence gathered so far.
     pub fn observe(&mut self, path: Path, signals: Signals, now: Instant) -> Decision {
         if self.history.as_ref().is_some_and(|h| now < h.at) {
             return self.decision;
