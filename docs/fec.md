@@ -59,7 +59,7 @@ The largest frame is 256 × 1080 = 276480 bytes, slightly less than the 278528 o
 
 `fec::Reassembler` mirrors `media::Reassembler`:
 
-- One incomplete frame per instance. A valid packet of a newer frame number abandons it, so a frame whose parity is overtaken by the next frame is lost. Frame numbers wrap under the half-range rule of `LatestSequence`.
+- One incomplete frame per instance. A valid packet of a newer frame number abandons it, so a frame still waiting for its parity when the next frame arrives is lost. Frame numbers wrap under the half-range rule of `LatestSequence`.
 - The first accepted packet of a frame fixes its metadata and its deadline. Later packets that disagree are ignored, and a repeated index keeps the first bytes received.
 - Packets may arrive in any order. The sample is returned once, by the packet that completes or makes it possible to rebuild the last missing data. Nothing is returned at or after the deadline.
 - `with_budget` reserves `ReassemblyBudget::cost(k)` per incomplete frame. This covers data, parity, both slot tables and the contiguous output, and the budget can be shared with media reassemblers. Fragment bytes are allocated only as they arrive. The limits in [wire.md](wire.md#shared-media-memory-limits) on what a budget covers apply here too.

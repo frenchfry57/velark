@@ -1,6 +1,6 @@
 //! XOR parity for fragmented media, on a channel dedicated to this format.
 //!
-//! [encode] splits one frame into data fragments and `G` parity fragments.
+//! [`encode`](crate::fec::encode) splits one frame into data fragments and `G` parity fragments.
 //! Data fragment `i` belongs to group `i % G` and each group rebuilds at most
 //! one lost fragment. Send the payloads unordered and in the order given, so a
 //! run of up to `G` consecutive losses within a frame stays recoverable. Parity
