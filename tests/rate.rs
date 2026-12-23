@@ -308,6 +308,95 @@ fn forgets_the_old_base_rtt_after_a_route_change() {
     assert!(rows.last().unwrap().target > CAPACITY * 80 / 100);
 }
 
+/// Prints the figures quoted in docs/rate.md.
+#[test]
+#[ignore = "a report, not a check"]
+fn report() {
+    let span = |index: Option<usize>| index.map(|i| (i + 1) as u64 * INTERVAL_US / 1000);
+    let queue = |rows: &[Row]| {
+        let worst = rows.iter().map(|r| r.queue_us).max().unwrap();
+        (mean(rows, |r| r.queue_us) / 1000, worst / 1000)
+    };
+
+    let mut sim = Sim::new(Link::new(CAPACITY), config(100_000));
+    let warm = sim.run(45);
+    let reached = warm.iter().position(|r| r.target >= CAPACITY * 80 / 100);
+    println!("start: 80% of capacity after {:?} ms", span(reached));
+    let lost = sim.path.lost_packets;
+    let rows = sim.run(120);
+    println!(
+        "steady: goodput {} B/s, queue mean/max {:?} ms, lost {}",
+        goodput(&rows),
+        queue(&rows),
+        sim.path.lost_packets - lost
+    );
+    sim.link.capacity = CAPACITY / 4;
+    let rows = sim.run(20);
+    let reached = rows.iter().position(|r| r.target <= CAPACITY / 4).unwrap();
+    let drained = rows[reached..].iter().position(|r| r.queue_us < 25_000);
+    println!(
+        "drop: target under capacity after {:?} ms, queue under 25 ms after {:?} ms",
+        span(Some(reached)),
+        span(drained.map(|i| reached + i))
+    );
+    sim.link.capacity = CAPACITY;
+    let rows = sim.run(40);
+    let back = rows.iter().position(|r| r.target >= CAPACITY * 80 / 100);
+    println!("recovery: 80% of capacity after {:?} ms", span(back));
+
+    for permille in [10, 20, 30, 50, 80] {
+        let mut link = Link::new(CAPACITY);
+        link.loss_permille = permille;
+        link.window = Some(160_000);
+        let mut sim = Sim::new(link, config(250_000));
+        sim.run(45);
+        let rows = sim.run(120);
+        let cuts = rows.iter().filter(|r| r.reason == Reason::Loss).count();
+        println!(
+            "loss {permille} permille: goodput {} B/s, {cuts} loss back-offs",
+            goodput(&rows)
+        );
+    }
+
+    let mut link = Link::new(CAPACITY);
+    link.loss_permille = 20;
+    let mut sim = Sim::new(link, config(250_000));
+    sim.run(45);
+    println!(
+        "loss 20 permille, window model: goodput {} B/s",
+        goodput(&sim.run(120))
+    );
+
+    let mut link = Link::new(CAPACITY);
+    link.buffer = CAPACITY / 50;
+    link.window = Some(160_000);
+    let mut sim = Sim::new(link, config(250_000));
+    sim.run(45);
+    let (sent, lost) = (sim.path.sent_packets, sim.path.lost_packets);
+    let rows = sim.run(120);
+    let share = (sim.path.lost_packets - lost) * 1000 / (sim.path.sent_packets - sent);
+    println!(
+        "20 ms buffer, window held: goodput {} B/s, lost {share} permille",
+        goodput(&rows)
+    );
+
+    let mut link = Link::new(CAPACITY);
+    link.window = Some(400_000);
+    let mut sim = Sim::new(link, config(250_000));
+    sim.run(45);
+    sim.link.rtt_us = 140_000;
+    let rows = sim.run(20);
+    let low = rows[..25].iter().map(|r| r.target).min().unwrap();
+    let back = rows
+        .iter()
+        .skip(10)
+        .position(|r| r.target >= CAPACITY * 90 / 100);
+    println!(
+        "route +100 ms: lowest target {low} B/s, back over 90% after {:?} ms",
+        span(back.map(|i| i + 10))
+    );
+}
+
 /// Feeds hand-written snapshots 200 ms apart.
 struct Feed {
     controller: Controller,

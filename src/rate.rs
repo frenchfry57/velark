@@ -1,7 +1,18 @@
 //! Advises an encoder how many bytes per second to produce.
 //!
 //! The controller only reads measurements. It never sends, and it neither
-//! replaces nor bypasses QUIC congestion control.
+//! replaces nor bypasses QUIC congestion control. It has been exercised in
+//! simulation and has not been tuned on real networks.
+//!
+//! ```
+//! use std::time::Instant;
+//! use velark::{metrics::Path, rate::{Config, Controller, Signals}};
+//!
+//! let mut controller = Controller::new(Config::new(50_000, 2_000_000)).unwrap();
+//! // A few times a second, pass Path::snapshot(&connection).
+//! let advice = controller.observe(Path::default(), Signals::default(), Instant::now());
+//! assert_eq!(advice.target, 50_000);
+//! ```
 use crate::metrics::Path;
 use std::time::{Duration, Instant};
 
@@ -390,8 +401,7 @@ impl Controller {
         let mut limit = self.config.ceiling;
         let mut capped = Reason::Ceiling;
         if !path.rtt.is_zero() {
-            let window =
-                u128::from(path.congestion_window) * 1_000_000_000 / path.rtt.as_nanos().max(1);
+            let window = u128::from(path.congestion_window) * 1_000_000_000 / path.rtt.as_nanos();
             if let Ok(window) = u64::try_from(window)
                 && window < limit
             {
