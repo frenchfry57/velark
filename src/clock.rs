@@ -1,10 +1,11 @@
 //! NTP-style offset estimation between two peers, carried in ordinary datagrams.
 //!
-//! Each endpoint keeps a [Clock] with a private epoch. One side sends a probe
-//! from its [Prober], the other answers with [Clock::reply], and the prober
-//! turns the four timestamps into an offset with an error bound. The bound
-//! relies on the peer reporting honest timestamps. See `docs/clock.md` for the
-//! payload layout and the exact assumptions.
+//! Each endpoint keeps a [Clock](crate::clock::Clock) with a private epoch. One
+//! side sends a probe from its [Prober](crate::clock::Prober), the other answers
+//! with [Clock::reply](crate::clock::Clock::reply), and the prober turns the four
+//! timestamps into an offset with an error bound. The bound relies on the peer
+//! reporting honest timestamps. See `docs/clock.md` for the payload layout and
+//! the exact assumptions.
 //!
 //! ```
 //! use std::time::{Duration, Instant};
