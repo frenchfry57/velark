@@ -78,3 +78,6 @@ pub mod tls;
 pub mod transport;
 /// Versioned datagram framing and channel numbering.
 pub mod wire;
+
+/// Multi-frame media reassembly with ordered release.
+pub mod window;
