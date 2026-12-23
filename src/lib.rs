@@ -70,6 +70,8 @@ pub mod playout;
 pub mod profile;
 /// Bounded queues, scheduling and pacing.
 pub mod queue;
+/// Target bitrate advice for an encoder, from path measurements.
+pub mod rate;
 /// Sending, receiving and policy checks for a single connection.
 pub mod session;
 /// Certificate chains and explicit trust configuration.
