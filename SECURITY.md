@@ -10,7 +10,7 @@ With ordinary `bind`, every client certificate accepted by the supplied trust st
 
 ## Operational limits
 
-Keep private keys outside the repository, restrict file permissions and rotate identities. Replace the trust store and close affected sessions when revoking access. There is no automatic revocation service. Keep clocks accurate.
+Keep private keys outside the repository, restrict file permissions and rotate identities. Revocation is local and manual: there is no automatic revocation service, CRL or OCSP check. Endpoints built with `bind_revocable` can remove a leaf and close its sessions while running, on that endpoint only. Removing a trust anchor, or changing any other endpoint, still requires replacing it and closing its sessions. See [peer lifecycle](docs/lifecycle.md). Keep clocks accurate.
 
 Address validation, pre-accept limits and bounded datagrams reduce some exposure. They do not prevent flooding. Bound concurrent connections, handshake tasks, application work and total memory across peers. Rate limit authenticated peers too. Treat payloads as hostile, especially at codec and input boundaries.
 
@@ -21,13 +21,13 @@ Report suspected vulnerabilities privately to the maintainer. Avoid public issue
 1. Provision separate server and client trust roots through an authenticated deployment channel. Use narrow application-specific roots. A generic system root bundle is too broad for a client allowlist.
 2. Load the leaf certificate first, followed by any intermediate certificates. Supply the matching private key as a rustls PrivateKeyDer. Match the server DNS name against its certificate even when connecting by IP.
 3. Start a connection, verify its peer leaf against your policy, then grant specific channel and control permissions. The test identities in the examples are generated in memory for localhost only.
-4. To rotate trust, distribute replacement anchors before the switch, deploy fresh identities, retire old endpoints and close old sessions. Test that removed identities are rejected.
+4. To rotate trust, distribute replacement anchors before the switch, deploy fresh identities, retire old endpoints with `shutdown` and close old sessions. Test that removed identities are rejected.
 
 Git ignore rules only cover common filenames. They do not protect previously tracked files, terminal output, crash dumps, or files added forcibly. Keep secrets outside the working tree.
 
 ## Endpoint allowlists
 
-Use `Client::bind_pinned` and `Listener::bind_pinned` with a separate `PeerAllowlist` for each role. The list matches the exact DER encoding of the end certificate after TLS verification. An empty list denies all sessions. A certificate renewal changes those bytes even if the public key stays the same. Include both leaves during a planned rotation and retire the old endpoint afterwards.
+Use `Client::bind_pinned` and `Listener::bind_pinned` with a separate `PeerAllowlist` for each role. The list matches the exact DER encoding of the end certificate after TLS verification. An empty list denies all sessions. A certificate renewal changes those bytes even if the public key stays the same. Include both leaves during a planned rotation. Afterwards revoke the old leaf on a revocable endpoint, or retire an endpoint built with a fixed list.
 
 The allowlist gates local access to a completed connection. TLS handshake traffic, including a client certificate, may already have reached the remote endpoint. Use narrow trust roots and the expected server name. Never enroll a leaf learned from an unverified connection. An allowed identity still needs application permissions.
 
