@@ -72,6 +72,8 @@ pub mod profile;
 pub mod queue;
 /// Sending, receiving and policy checks for a single connection.
 pub mod session;
+/// Delta-compressed state snapshots against acknowledged baselines.
+pub mod snapshot;
 /// Certificate chains and explicit trust configuration.
 pub mod tls;
 /// Authenticated QUIC client and listener.
