@@ -1,0 +1,14 @@
+[package]
+name = "velark-kit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Experimental framework for rooms, shared state, calls and streams over velark-native"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+velark-native = { path = "../velark-native" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }

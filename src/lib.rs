@@ -18,6 +18,7 @@
 //! assert_eq!(q.pop(now).unwrap().payload(), b"position");
 //! ```
 //!
+//! Use [recovery] to replace lost connections without replaying old input.
 //! Use [control] for ordered records, [media] for independently decodable
 //! samples and [metrics] to measure delivery. The protocol remains experimental.
 #![forbid(unsafe_code)]
@@ -72,6 +73,10 @@ pub mod playout;
 pub mod profile;
 /// Bounded queues, scheduling and pacing.
 pub mod queue;
+/// Target bitrate advice for an encoder, from path measurements.
+pub mod rate;
+/// Bounded reconnection and application resynchronization.
+pub mod recovery;
 /// Sending, receiving and policy checks for a single connection.
 pub mod session;
 /// Delta-compressed state snapshots against acknowledged baselines.

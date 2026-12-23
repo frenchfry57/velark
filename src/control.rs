@@ -28,6 +28,7 @@ impl Writer {
     }
 }
 pub struct Reader {
+    conn: quinn::Connection,
     limits: Option<StreamLimits>,
     stream: Option<quinn::RecvStream>,
     channel: u8,
@@ -39,6 +40,7 @@ impl Reader {
         let mut id = [0];
         stream.read_exact(&mut id).await?;
         Ok(Self {
+            conn: conn.clone(),
             stream: Some(stream),
             limits: None,
             channel: id[0],
@@ -63,6 +65,7 @@ impl Reader {
             stream.read_exact(&mut data).await?;
         }
         self.stream = Some(stream);
+        crate::session::still_open(&self.conn)?;
         Ok(Some(data))
     }
 }
