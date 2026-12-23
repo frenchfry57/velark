@@ -1,0 +1,15 @@
+[package]
+name = "velark-compare"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Runs one workload over several transports behind a lossy local relay"
+
+[dependencies]
+bytes = "1"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rusty_enet = "0.4.1"
+tokio = { version = "1", features = ["macros", "rt", "time", "net"] }
+velark-native = { path = "../velark-native", features = ["tokio"] }

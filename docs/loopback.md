@@ -1,43 +1,46 @@
 # Loopback latency
 
-Velark and direct Quinn had similar median round-trip times on this device. Velark had a higher p99. The largest difference occurred in the second run, so isolating the cause needs more measurements.
+Velark adds a few microseconds to the median round trip of direct Quinn on this device. No consistent p99 difference was found. Both take roughly six times as long as raw UDP at the median.
 
-## Pooled round-trip time in microseconds
+## Results in microseconds
 
-| Transport | Samples | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: | ---: |
-| Raw UDP | 3000 | 18.461 | 38.231 | 46.461 |
-| Quinn DATAGRAM | 3000 | 99.923 | 124.000 | 142.461 |
-| Velark latest | 3000 | 99.924 | 137.153 | 268.230 |
+| Run | Transport | p50 | p95 | p99 | p99.9 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Raw UDP | 19.00 | 20.23 | 56.92 | 112.31 |
+| 1 | Quinn DATAGRAM | 106.46 | 136.62 | 174.15 | 431.08 |
+| 1 | Quinn control | 108.08 | 141.62 | 222.46 | 607.62 |
+| 1 | Velark latest | 109.23 | 139.38 | 177.15 | 357.77 |
+| 2 | Raw UDP | 19.46 | 26.15 | 67.77 | 110.08 |
+| 2 | Quinn DATAGRAM | 110.15 | 155.46 | 267.69 | 1090.46 |
+| 2 | Quinn control | 110.54 | 157.46 | 282.69 | 924.85 |
+| 2 | Velark latest | 119.00 | 173.85 | 284.54 | 980.69 |
+| 3 | Raw UDP | 19.08 | 20.85 | 51.31 | 148.23 |
+| 3 | Quinn DATAGRAM | 111.08 | 161.85 | 378.15 | 1200.69 |
+| 3 | Quinn control | 110.46 | 152.54 | 372.31 | 1249.85 |
+| 3 | Velark latest | 114.38 | 158.46 | 251.15 | 776.00 |
 
-## Variation between runs
+The two Quinn rows run identical code over separate connections. Their disagreement is the noise floor, up to 48 µs at p99 here. Treat smaller differences as unresolved.
 
-| Run | UDP p99 (µs) | Quinn p99 (µs) | Velark p99 (µs) |
-| --- | ---: | ---: | ---: |
-| 1 | 46.462 | 135.923 | 145.154 |
-| 2 | 52.000 | 139.616 | 378.154 |
-| 3 | 38.231 | 154.692 | 139.000 |
+The median per-block p50 difference from Quinn was +2.77, +9.46 and +3.38 µs for Velark, against +1.77, +0.31 and -0.23 µs for the control.
 
-The test used commit `1ff8cc0`, Rust 1.100.1 in Termux on aarch64 Android, a release build and a single-thread Tokio runtime. Each of three runs used IPv4 loopback, one outstanding 256-byte application payload at a time, 50 discarded warmup exchanges and 1000 measured echoes per transport. All measured echoes returned with the expected bytes. The handshake was excluded. Pooled percentiles use nearest ranks across 3000 samples per transport.
+## Correction to the first experiment
 
-Raw UDP omits authentication and congestion control. Quinn and Velark share endpoint settings. Direct Quinn returns the received buffer, while Velark constructs a new framed reply. The comparison includes those differences. The fixed order was UDP, Quinn, then Velark. System load and device temperature were uncontrolled. No simulated loss, bandwidth pressure, screen capture, codecs, rendering or internet path were involved.
+An earlier version of this page reported a p99 of 268.230 µs for Velark and 142.461 µs for Quinn, from commit `1ff8cc0`. That test ran each transport in one stretch and always in the same order, and most of the gap came from one of its three runs. It did not recur with interleaved measurements. The order made a brief system event look like a property of one transport.
+
+## Method
+
+Each run opens one connection per arm and measures 100 blocks. A block visits all four arms once in random order, with 20 discarded and 200 measured echoes each. That gives 20,000 samples per arm. One 256-byte payload is outstanding at a time over IPv4 loopback. Every reply is checked. Handshakes are excluded. Percentiles use nearest ranks.
+
+These runs used the library at commit `6bbd41e`, Rust 1.100.1 in Termux on aarch64 Android, a release build and a single-thread Tokio runtime. **Other software was compiling on the device**, which inflates the tails. Compare rows within a run, not across runs or with other published figures.
+
+Raw UDP omits authentication, encryption and congestion control. Direct Quinn returns the received buffer, while Velark builds a new framed reply. Results cover one idle-link echo at a time. They say nothing about loss, bandwidth pressure, codecs, rendering or internet paths.
 
 ## Reproduce
 
 ```sh
-cargo build --release --locked --example latency
-for i in 1 2 3
-do
-  target/release/examples/latency --csv > "run$i.csv" || exit 1
-  sleep 1
-done
+cargo run --release --locked --example latency
 ```
 
-CSV columns are transport, sample index and round-trip nanoseconds. This command prints the three pooled nearest ranks in microseconds for Velark. Substitute `udp` or `quinn` to inspect the baselines.
+Add `-- --csv` to print every sample as transport, block, sample index and round-trip nanoseconds.
 
-```sh
-awk -F, '$1 == "velark" {print $3}' run[123].csv | sort -n |
-  awk 'NR == 1500 || NR == 2850 || NR == 2970 {print $1 / 1000}'
-```
-
-[Issue #10](https://github.com/YVL113/velark/issues/10) tracks broader comparison work. Include randomized run order, sustained mixed traffic and controlled network impairment before drawing conclusions about gaming or call latency.
+[Issue #10](https://github.com/YVL113/velark/issues/10) tracks broader comparison work, including sustained mixed traffic and controlled network impairment.

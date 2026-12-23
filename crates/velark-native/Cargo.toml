@@ -1,0 +1,41 @@
+[package]
+name = "velark-native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Experimental, unaudited low-latency encrypted UDP transport"
+
+[features]
+default = ["tokio"]
+tokio = ["dep:tokio", "dep:quinn-udp"]
+
+[dependencies]
+quinn-udp = { version = "0.5.16", default-features = false, optional = true }
+ring = "0.17.14"
+socket2 = "0.6"
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-getrandom", "use-chacha20poly1305", "use-blake2", "risky-raw-split"] }
+tokio = { version = "1", features = ["net", "rt", "time", "macros"], optional = true }
+zeroize = "1"
+
+[dev-dependencies]
+velark = { path = "../.." }
+bytes = "1"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
+[[example]]
+name = "echo"
+required-features = ["tokio"]
+
+[[example]]
+name = "load"
+required-features = ["tokio"]
+
+[[test]]
+name = "loopback"
+required-features = ["tokio"]
+
+[[test]]
+name = "rebind"
+required-features = ["tokio"]
