@@ -158,6 +158,10 @@ fn starting_frame() {
     assert_eq!(push(&mut learnt, 1, 0, 1, n).1, [sample(1, 1)]);
     assert_eq!(push(&mut learnt, 0, 0, 1, n).0, Admission::Late);
 
+    // It cannot renumber a window that already started.
+    let mut learnt = learnt.starting_at(0);
+    assert_eq!(push(&mut learnt, 0, 0, 1, n).0, Admission::Late);
+
     let mut fixed = window(TTL, 4).starting_at(0);
     assert_eq!(push(&mut fixed, 1, 0, 1, n).1, []);
     assert_eq!(push(&mut fixed, 0, 0, 1, n).1, [sample(0, 1), sample(1, 1)]);
@@ -498,6 +502,13 @@ fn stragglers_do_not_move_the_window_back() {
         assert_eq!(push(&mut w, f, 0, 1, n + TTL * f).0, Admission::Late);
     }
     assert_eq!(w.stats().resyncs, 0);
+    // One further out does.
+    let mut w = window(TTL, 4).starting_at(1000);
+    let far = 1000 - MAX_FRAMES as u32 - run;
+    for i in 0..run {
+        push(&mut w, far + i, 0, 1, n + TTL * i);
+    }
+    assert_eq!(w.stats().resyncs, 1);
     // Any admitted fragment restarts the evidence.
     let mut w = window(TTL, 4).starting_at(1000);
     for i in 0..20 {

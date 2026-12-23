@@ -132,9 +132,9 @@ impl FrameWindow {
     }
 
     /// Fix the first expected frame, so reordering cannot make the window
-    /// start past it.
+    /// start past it. Has no effect once the window has a starting frame.
     pub fn starting_at(mut self, first: u32) -> Self {
-        self.next = Some(first);
+        self.next.get_or_insert(first);
         self
     }
 
@@ -165,8 +165,9 @@ impl FrameWindow {
         events
     }
 
-    /// Apply deadlines, then one fragment. A call returns at most `depth`
-    /// samples and at most `2 * depth + 3` events.
+    /// Apply deadlines, then one fragment. `now` must not go backwards. A
+    /// newer number moves the window even if the budget then refuses it. A
+    /// call returns at most `depth` samples and `2 * depth + 3` events.
     pub fn push(&mut self, p: Chunk<'_>, now: Instant) -> Push {
         let mut events = Vec::new();
         self.drain(now, &mut events);
