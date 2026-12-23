@@ -13,10 +13,14 @@ fn newer(last: Option<u32>, next: u32) -> bool {
 
 // The input is a run of datagrams, each behind a two byte length.
 fuzz_target!(|input: &[u8]| {
+    let profile = |latest: Option<bool>| {
+        latest.map(|l| [Profile::VOICE, Profile::GAME_STATE][usize::from(l)])
+    };
+    // Whether channels 0 to 3 are allowed, and if so whether as latest.
+    let mut allowed = [Some(true), Some(false), Some(true), Some(false)];
     let mut map = Map::default();
-    for channel in 0..4 {
-        let profile = [Profile::GAME_STATE, Profile::VOICE][usize::from(channel % 2)];
-        map.set(channel, Some(profile));
+    for (channel, latest) in (0..).zip(allowed) {
+        map.set(channel, profile(latest));
     }
     let (mut open, mut checked) = (Decoder::default(), Decoder::default());
     let (mut open_last, mut checked_last) = ([None; 256], [None; 256]);
@@ -26,6 +30,12 @@ fuzz_target!(|input: &[u8]| {
         let (raw, tail) = tail.split_at(len);
         rest = tail;
 
+        // A one byte record also reconfigures a channel, so policy can change.
+        if let &[change] = raw {
+            let channel = usize::from(change % 4);
+            allowed[channel] = [None, Some(false), Some(true)][usize::from(change / 4 % 3)];
+            map.set(channel as u8, profile(allowed[channel]));
+        }
         let specified = (6..=1106).contains(&raw.len()) && matches!(raw[0], 0x10 | 0x11);
         let bytes = bytes::Bytes::copy_from_slice(raw);
         let parsed = Frame::parse(raw);
@@ -57,8 +67,7 @@ fuzz_target!(|input: &[u8]| {
         };
         let message = open.decode(bytes.clone()).unwrap();
         assert_eq!(message.is_some(), fresh(&mut open_last));
-        // Channels 0 to 3 are allowed, alternating latest and unordered.
-        let permitted = header.channel < 4 && latest == (header.channel % 2 == 0);
+        let permitted = allowed.get(channel) == Some(&Some(latest));
         match checked.checked(bytes, &map) {
             Ok(message) => {
                 assert!(permitted);

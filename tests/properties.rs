@@ -230,22 +230,38 @@ mod sequence {
         #[test]
         fn decoders_reject_stale_and_forbidden_datagrams(
             first in start(),
-            allowed in vec(proptest::option::of(any::<bool>()), CHANNELS.len()),
+            mut allowed in vec(proptest::option::of(any::<bool>()), CHANNELS.len()),
             input in vec(
-                (select(CHANNELS.to_vec()), any::<bool>(), step(), 0..8usize, 0..24u8),
+                (
+                    select(CHANNELS.to_vec()),
+                    any::<bool>(),
+                    step(),
+                    0..8usize,
+                    0..24u8,
+                    // Now and then the policy for this channel changes first.
+                    proptest::option::weighted(0.15, proptest::option::of(any::<bool>())),
+                ),
                 1..48,
             ),
         ) {
             let mode_of = |latest| if latest { Mode::Latest } else { Mode::Unordered };
             let mut map = Map::default();
+            let profile = |latest: Option<bool>| {
+                latest.map(|l| Profile { mode: mode_of(l), ..Profile::VOICE })
+            };
             for (channel, latest) in CHANNELS.iter().zip(&allowed) {
-                map.set(*channel, latest.map(|l| Profile { mode: mode_of(l), ..Profile::VOICE }));
+                map.set(*channel, profile(*latest));
             }
             let (mut open, mut checked) = (Decoder::default(), Decoder::default());
             let (mut open_last, mut checked_last) = (BTreeMap::new(), BTreeMap::new());
             let mut delivery = Delivery::default();
             let mut want = [0u64; 4];
-            for (channel, latest, step, len, damage) in input {
+            for (channel, latest, step, len, damage, change) in input {
+                let slot = CHANNELS.iter().position(|c| *c == channel).unwrap();
+                if let Some(change) = change {
+                    allowed[slot] = change;
+                    map.set(channel, profile(change));
+                }
                 let last = checked_last.get(&channel).or(open_last.get(&channel));
                 let sequence = last.copied().unwrap_or(first).wrapping_add(step);
                 let header = Header { channel, sequence, mode: mode_of(latest) };
@@ -278,10 +294,7 @@ mod sequence {
                 let message = open.decode(raw.clone()).unwrap();
                 prop_assert_eq!(message.is_some(), fresh(&mut open_last));
 
-                let permitted = CHANNELS
-                    .iter()
-                    .zip(&allowed)
-                    .any(|(c, a)| *c == channel && *a == Some(latest));
+                let permitted = allowed[slot] == Some(latest);
                 let event = match checked.checked(raw.clone(), &map) {
                     Ok(Some(m)) => {
                         prop_assert!(permitted && fresh(&mut checked_last));
@@ -1237,9 +1250,7 @@ mod records {
             .build()
             .unwrap();
         let (a, b) = rt.block_on(pair()).unwrap();
-        let mut config = config(256);
-        config.source_file = Some(file!());
-        TestRunner::new(config)
+        TestRunner::new(config(256))
             .run(&stream(), |s| {
                 prop_assert_eq!(rt.block_on(run(&a, &b, &s)), specified(&s));
                 Ok(())
