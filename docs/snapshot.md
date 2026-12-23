@@ -13,18 +13,18 @@ Create an `Encoder` on the sending side and a `Decoder` on the receiving side wi
 
 Each end holds at most `window × max_size` state bytes, plus bookkeeping. Returned states share storage with the decoder's history, so states the application keeps are extra.
 
-Choose `window` to span more than a round trip at the send rate. A window of 32 at 60 snapshots per second covers 533 ms. Once the acknowledged snapshot is `window` or more sends old, the next one is full.
+Choose `window` to span more than a round trip at the send rate. A window of 32 at 60 snapshots per second covers 533 ms. Once `window` newer snapshots have been encoded after the acknowledged one, the next one is full.
 
 ## Snapshots larger than a datagram
 
-A datagram carries at most 1100 application bytes, and less on some paths. A full snapshot costs 5 bytes more than the state, and a delta can be large too. Nothing is truncated: `datagram` returns `Oversize`, `Profile::packet` returns None and `Sender::send` returns `TooLarge`.
+A datagram carries at most 1100 application bytes, and less on some paths. A full snapshot costs 5 bytes more than the state, and a delta can be large too. Nothing is truncated: `datagram` returns `Oversize` with both lengths. Passing the payload on anyway fails too: `Profile::packet` returns None above 1100 bytes and `Sender::send` returns `TooLarge` above the path limit.
 
 State that cannot fit one datagram needs another path for its first full snapshot, and again after a long outage. `payload()` always holds the complete encoding, and `decode` accepts it from any transport:
 
 - A [control stream](wire.md) record holds up to 16384 bytes and is reliable.
 - `Sender::send_media` fragments larger values over datagrams. It is not reliable.
 
-Deltas can return to datagrams once that snapshot is acknowledged. The encoder remembers it only for `window` further encodes, so send one reliable copy and then either stop encoding until `baseline()` is set or use a window longer than the wait. If an application never provides such a path, a state that does not fit is never delivered.
+Deltas can return to datagrams once that snapshot is acknowledged. Its acknowledgement must arrive before `window` further encodes evict it, so send one reliable copy and then either stop encoding until `baseline()` is set or use a window longer than the wait. If an application never provides such a path, a state that does not fit is never delivered.
 
 ## Payload format
 
@@ -118,6 +118,8 @@ Only some of these fit one datagram. When the same records form a packed list an
 | 5% | 1 | 525 | 3293 |
 | 5% | 6 | 1538 | 3301 |
 | 25% | 1 | 1231 | 3291 |
+| 25% | 6 | 2458 | 3315 |
 | 100% | 1 | 2414 | 3342 |
+| 100% | 6 | 2736 | 3342 |
 
 Runs compare bytes at equal offsets. Inserting or removing bytes shifts everything after them and defeats the delta. Lay state out in fixed slots, reuse free slots, and put variable-length data last. There is no entropy coding or field-level packing.

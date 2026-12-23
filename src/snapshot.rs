@@ -1,10 +1,10 @@
 //! Delta-compressed state snapshots against an acknowledged baseline.
 //!
-//! The sender keeps the last [Config] window of snapshots and encodes each new
+//! The sender keeps the last `Config` window of snapshots and encodes each new
 //! one against the newest the receiver has acknowledged. The receiver rebuilds
 //! the full state and returns an acknowledgement. Payloads are ordinary
 //! application bytes: send snapshots on a latest channel and acknowledgements
-//! on a latest channel in the other direction. Use one [Encoder] and [Decoder]
+//! on a latest channel in the other direction. Use one `Encoder` and `Decoder`
 //! pair per stream and replace both together. The byte format is in
 //! `docs/snapshot.md`.
 //!
@@ -56,9 +56,11 @@ impl Config {
         ((1..=MAX_WINDOW).contains(&window) && (1..=MAX_SNAPSHOT).contains(&max_size))
             .then_some(Self { window, max_size })
     }
+    /// Snapshots retained by each end.
     pub fn window(self) -> usize {
         self.window
     }
+    /// Largest state either end accepts.
     pub fn max_size(self) -> usize {
         self.max_size
     }
@@ -67,7 +69,9 @@ impl Config {
 /// A length above the limit that applies to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Oversize {
+    /// The refused length.
     pub len: usize,
+    /// The most that was allowed.
     pub limit: usize,
 }
 
@@ -78,6 +82,7 @@ pub struct Encoded {
     payload: Vec<u8>,
 }
 impl Encoded {
+    /// The id of this snapshot.
     pub fn id(&self) -> u32 {
         self.id
     }
@@ -122,6 +127,7 @@ pub enum Ack {
     Unknown,
     /// The receiver lacks the baseline. The next snapshot will be full.
     Resync,
+    /// Not an acknowledgement or resync payload.
     Malformed,
 }
 
@@ -139,6 +145,7 @@ pub struct Encoder {
     acked: Option<u32>,
 }
 impl Encoder {
+    /// An empty history, numbering from zero.
     pub fn new(config: Config) -> Self {
         Self::with_first_id(config, 0)
     }
@@ -159,9 +166,11 @@ impl Encoder {
     pub fn baseline(&self) -> Option<u32> {
         self.acked.filter(|&id| self.get(id).is_some())
     }
+    /// Snapshots in the history.
     pub fn retained(&self) -> usize {
         self.sent.len()
     }
+    /// State bytes in the history.
     pub fn retained_bytes(&self) -> usize {
         self.sent.iter().map(|s| s.state.len()).sum()
     }
@@ -252,7 +261,9 @@ impl std::fmt::Debug for Encoder {
 
 /// An accepted snapshot.
 pub struct Update {
+    /// The sender's id for this snapshot.
     pub id: u32,
+    /// The complete rebuilt state.
     pub state: Bytes,
     /// Send this back to the encoder.
     pub ack: [u8; 9],
@@ -269,6 +280,7 @@ impl std::fmt::Debug for Update {
 /// Why a payload produced no state. The decoder is unchanged in every case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejected {
+    /// Not a valid snapshot payload.
     Malformed,
     /// The declared length is above the configured maximum.
     TooLarge,
@@ -299,15 +311,18 @@ pub struct Decoder {
     held: VecDeque<(u32, Bytes)>,
 }
 impl Decoder {
+    /// An empty history, which accepts any first id.
     pub fn new(config: Config) -> Self {
         Self {
             config,
             held: VecDeque::new(),
         }
     }
+    /// Snapshots held as baselines.
     pub fn retained(&self) -> usize {
         self.held.len()
     }
+    /// State bytes held as baselines.
     pub fn retained_bytes(&self) -> usize {
         self.held.iter().map(|(_, s)| s.len()).sum()
     }
