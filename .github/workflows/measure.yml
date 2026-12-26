@@ -7,44 +7,6 @@ permissions:
 env:
   CARGO_PROFILE_RELEASE_DEBUG: 1
 jobs:
-  speed:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    name: speed ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - run: |
-          rustup toolchain install stable --profile minimal
-          git fetch -q https://github.com/YVL113/velark.git main
-          for v in old:a098d181ab6ec9645b35c89bbbe459c3fc980033 new:7fe924866e8d1f51d858c43c6171055c6d1535f4; do
-            git checkout -q --detach ${v#*:}
-            cargo +stable build --release -p velark-native --all-features --example load
-            cp target/release/examples/load ../load-${v%%:*}
-          done
-      - name: measure
-        run: |
-          lscpu | grep 'Model name'; nproc
-          for i in 1 2 3; do for v in old new; do
-            echo "## $v echo 1"; ../load-$v echo 1 20000 1
-            echo "## $v echo 100"; ../load-$v echo 100 1000 1
-            echo "## $v bulk"; ../load-$v bulk 3 1
-          done; done
-          echo "## first"; ../load-new first 25 5
-      - name: profile
-        run: |
-          sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) >/dev/null 2>&1 || true
-          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          for m in "echo 100 3000 1" "bulk 4 1"; do
-            perf record -q -e cpu-clock -F 2999 -o p.data ../load-new $m >/dev/null 2>&1 || true
-            echo "## profile $m"; perf report -i p.data --no-children --percent-limit 0.7 --stdio -s symbol 2>/dev/null | grep -v '^#' | grep . | head -45
-          done
   phone:
     name: phone
     runs-on: ubuntu-latest
@@ -65,8 +27,8 @@ jobs:
           mkdir out
           for v in old:a098d181ab6ec9645b35c89bbbe459c3fc980033 new:7fe924866e8d1f51d858c43c6171055c6d1535f4; do
             git checkout -q --detach ${v#*:}
-            cargo +stable build --release --target aarch64-linux-android -p velark-native --all-features --example load
-            cp target/aarch64-linux-android/release/examples/load out/load-${v%%:*}
+            cargo +stable build --release --target aarch64-linux-android -p velark-native --all-features --example load --example echo
+            for e in load echo; do cp target/aarch64-linux-android/release/examples/$e out/$e-${v%%:*}; done
           done
       - uses: actions/upload-artifact@v4
         with:
