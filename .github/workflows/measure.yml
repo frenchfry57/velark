@@ -28,7 +28,7 @@ jobs:
             sed -i -e 's/as fn(_) -> _), ("quinn", bulk_quinn)\]/as fn(Duration) -> Result<Outcome, Error>)]/' -e 's/echo_native as fn(_, _) -> _/echo_native as fn(usize, usize) -> Result<Outcome, Error>/' -e '/^ *("quinn", echo_quinn),$/d' crates/velark-native/examples/load.rs
             cargo +stable build --release -p velark-native --all-features --example load 2>&1 | grep -E '^(error|warning: unused)|Finished'
             cp target/release/examples/load ../load-$v
-            cargo +stable build --release -p velark-sys --example aes 2>&1 | grep -E "^error"
+            cargo +stable build --release -p velark-sys --example aes 2>&1 | grep -E "^error|Finished"
             cp target/release/examples/aes ../aes-$v
           done
       - name: measure
