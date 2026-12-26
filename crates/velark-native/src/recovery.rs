@@ -1159,7 +1159,7 @@ impl Recovery {
                 // It is ours, whatever it looked like before.
                 self.contended = None;
                 self.cubic = None;
-            } else if queue > d.queue / 2 {
+            } else if queue > (d.queue / 2).max(DELAY_TARGET) {
                 // It is not our queue. Holding back would only starve us.
                 self.contended = Some(now);
                 if self.cubic.is_some() && queue + DELAY_TARGET < d.queue {
