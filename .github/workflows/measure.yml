@@ -10,8 +10,8 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        ref: [bench/only-250, bench/only-252, bench/only-253, bench/only-255]
-        report: [report_beside_bulk, report_drops]
+        ref: [native/own-aes, bench/only-252, bench/only-255, review/control]
+        report: [report_beside_bulk]
     name: ${{ matrix.ref }} ${{ matrix.report }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -23,6 +23,6 @@ jobs:
       - run: |
           git checkout -q --detach origin/${{ matrix.ref }}
           # The same reports for both. They are test code only.
-          git checkout -q origin/review/control -- crates/velark-native/src/sim/report.rs
+          git checkout -q origin/bench/seeds -- crates/velark-native/src/sim/report.rs
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable test --release -p velark-native --lib -- --ignored --nocapture --test-threads 1 ${{ matrix.report }}
