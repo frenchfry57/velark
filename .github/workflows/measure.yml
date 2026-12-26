@@ -25,7 +25,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           for v in $VARIANTS; do
             git checkout -qf --detach origin/bench/$v
-            sed -i -e 's/, ("quinn", bulk_quinn)\]/]/' -e '/^ *("quinn", echo_quinn),$/d' crates/velark-native/examples/load.rs
+            sed -i -e 's/as fn(_) -> _), ("quinn", bulk_quinn)\]/as fn(Duration) -> Result<Outcome, Error>)]/' -e 's/echo_native as fn(_, _) -> _/echo_native as fn(usize, usize) -> Result<Outcome, Error>/' -e '/^ *("quinn", echo_quinn),$/d' crates/velark-native/examples/load.rs
             cargo +stable build --release -p velark-native --all-features --example load 2>&1 | grep -E '^(error|warning: unused)|Finished'
             cp target/release/examples/load ../load-$v
           done
