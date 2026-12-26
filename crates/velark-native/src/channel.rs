@@ -39,6 +39,7 @@ pub struct ChannelConfig {
     pub id: u8,
     pub mode: Mode,
     /// Lower values leave first when several channels are waiting. Equal ones take turns.
+    /// Messages that overtake others also make those build less of a queue in the network.
     pub priority: u8,
     /// Largest message in bytes, at most 1024 fragments.
     pub max_message: usize,

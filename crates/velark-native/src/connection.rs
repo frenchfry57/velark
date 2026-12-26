@@ -299,6 +299,12 @@ impl Backlog {
         Some(word * 64 + self.slots[word].trailing_zeros() as usize)
     }
 
+    /// Whether slot `i` or a later one is marked.
+    fn any_from(&self, i: usize) -> bool {
+        let first = self.slots.get(i / 64).is_some_and(|w| w >> (i % 64) != 0);
+        first || self.active.checked_shr(i as u32 / 64 + 1).unwrap_or(0) != 0
+    }
+
     fn has(&self, i: usize) -> bool {
         self.slots[i / 64] >> (i % 64) & 1 == 1
     }
@@ -595,6 +601,10 @@ impl Connection {
         if !direct {
             if !c.enqueue(now, payload) {
                 return Err(SendError::Full);
+            }
+            let (_, less_important) = self.turns.equals[i as usize];
+            if self.backlog.any_from(less_important.into()) {
+                self.recovery.hurry(now);
             }
             self.backlog.mark(i as usize);
             return Ok(Sent::Queued);

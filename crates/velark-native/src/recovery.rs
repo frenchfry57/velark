@@ -50,6 +50,10 @@ const STALL: Duration = Duration::from_millis(250);
 const MAX_PROBE_WAIT: Duration = Duration::from_millis(200);
 /// Stop growing the window once this much queueing delay has built up.
 const DELAY_TARGET: Duration = Duration::from_millis(25);
+/// The same while more important messages wait behind that queue.
+const HURRIED_TARGET: Duration = Duration::from_millis(10);
+/// How long after the last of those it stays so.
+const HURRY: Duration = Duration::from_secs(10);
 /// On faster paths, look at the bigger picture only this often.
 const MIN_ROUND: Duration = Duration::from_millis(5);
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
@@ -413,8 +417,12 @@ pub(crate) struct Recovery {
     congested_at: Option<Instant>,
     drain: Option<Drain>,
     contended: Option<Instant>,
+    /// When a message last overtook less important data that was waiting to be sent.
+    hurried: Option<Instant>,
     /// Only while that is set.
     cubic: Option<Cubic>,
+    /// When a queue first ended slow start. Taken once that turns out to be a mistake.
+    slowed: Option<Instant>,
     /// The way back up after a loss of our own, by the same curve. One packet for each round
     /// trip would take minutes on a long and fast path.
     climb: Option<Cubic>,
@@ -484,8 +492,10 @@ impl Recovery {
             congested_at: None,
             drain: None,
             contended: None,
+            hurried: None,
             cubic: None,
             climb: None,
+            slowed: None,
             tokens: INITIAL_WINDOW as f64,
             refilled: now,
             slow: Tally::default(),
@@ -863,17 +873,33 @@ impl Recovery {
         recent.saturating_sub(self.min_rtt.0)
     }
 
+    /// A message overtook less important data. It cannot overtake what is in the network, so
+    /// keep that short.
+    pub fn hurry(&mut self, now: Instant) {
+        self.hurried = Some(now);
+    }
+    /// How much queue of our own is fine.
+    fn target(&self, now: Instant) -> Duration {
+        let recent = |t: Instant| now.saturating_duration_since(t) < HURRY;
+        match self.hurried.is_some_and(recent) {
+            true => HURRIED_TARGET,
+            false => DELAY_TARGET,
+        }
+    }
+
     fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
         let queue = least.saturating_sub(self.min_rtt.0);
         if self.window < self.threshold {
             // Doubling overshoots, so leave slow start at the first sign of a queue.
             let hint = QUEUE_EVIDENCE.max(self.min_rtt.0 / 8);
-            if queue > hint.min(DELAY_TARGET) + self.reorder / 2 {
+            // Unless others are known to fill it.
+            if queue > hint.min(self.target(now)) + self.reorder / 2 && self.contended.is_none() {
                 self.threshold = self.window;
+                self.slowed = Some(now);
             }
             self.window += bytes;
-        } else if queue <= DELAY_TARGET || self.contended.is_some() {
+        } else if queue <= self.target(now) || self.contended.is_some() {
             // Matches the average rate of a sender that halves and adds one packet.
             let (earned, price) = (MTU * bytes * 53 + self.unspent, 100 * self.window);
             self.window += earned / price;
@@ -1036,6 +1062,13 @@ impl Recovery {
                     return;
                 }
                 self.window = self.window.max(d.window);
+                // So it was theirs as well that ended slow start, unless that is long ago.
+                // Go on once, as anybody would who only looks at losses. The usual growth
+                // takes minutes from there.
+                let recent = |t: Instant| now.saturating_duration_since(t) < CONTENDED;
+                if self.slowed.take().is_some_and(recent) {
+                    self.threshold = u64::MAX;
+                }
                 let start = Cubic::new(now, self.window, self.window, queue);
                 self.cubic.get_or_insert(start).level = queue;
             }
@@ -1051,7 +1084,7 @@ impl Recovery {
         let used = self.used();
         let target = if refresh {
             used / 2
-        } else if queue > DELAY_TARGET + self.reorder / 2
+        } else if queue > self.target(now) + self.reorder / 2
             && (!self.contended(now)
                 || self
                     .cubic
