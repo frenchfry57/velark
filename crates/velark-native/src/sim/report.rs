@@ -1065,11 +1065,21 @@ fn report_beside_bulk() {
             loss: Loss::Random(loss),
             ..Link::clean(rtt * MS / 2)
         };
-        let runs = [1, 2, 3, 4, 5].map(|seed| beside_bulk(link, swing, seed));
-        let [bulk, median, worst] = [0, 1, 2].map(|i| runs.iter().map(|r| r[i]).sum::<f64>() / 5.0);
+        let runs: Vec<_> = (1..=if swing { 40 } else { 1 })
+            .map(|seed| beside_bulk(link, swing, seed))
+            .collect();
+        let mut tails: Vec<_> = runs.iter().map(|r| r[2]).collect();
+        tails.sort_by(f64::total_cmp);
+        let (mid, high, over) = (
+            tails[tails.len() / 2],
+            tails[tails.len() * 9 / 10],
+            tails.iter().filter(|t| **t > 100.0).count(),
+        );
+        let [bulk, median, worst] =
+            [0, 1, 2].map(|i| runs.iter().map(|r| r[i]).sum::<f64>() / runs.len() as f64);
         let kind = if swing { "changes" } else { "steady" };
         format!(
-            "| {rate} | {rtt} | {jitter} | {loss} | {kind} | {bulk:.1} | {median:.1} | {worst:.1} |"
+            "| {rate} | {rtt} | {jitter} | {loss} | {kind} | {bulk:.1} | {median:.1} | {worst:.1} | {mid:.1} | {high:.1} | {over} |"
         )
     };
     std::thread::scope(|s| {
