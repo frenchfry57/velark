@@ -55,6 +55,13 @@ const MIN_ROUND: Duration = Duration::from_millis(5);
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 /// Queueing delay that marks a loss as an overflow.
 const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
+/// A queue this long shows that the buffer holds more than a few packets, so that the next
+/// queue is noticed before anything gets lost.
+const DEEP: Duration = Duration::from_millis(10);
+/// The path has room if so many round trips in a row filled the window but no queue.
+const ROOM: u32 = 2;
+/// This many round trips after congestion, go no further than what the path held then.
+const SETTLED: u32 = 25;
 /// Standard errors that make a dependence on load certain.
 const SURE: f64 = 3.0;
 /// The same for losses that strike while the queue is fuller than usual. At 3 some
@@ -400,6 +407,10 @@ pub(crate) struct Recovery {
     /// Most bytes in flight in this round trip and over the recent ones.
     round_peak: u64,
     peak: u64,
+    /// Round trips in a row that filled the window but no queue. Stays 0 until the path has
+    /// shown one.
+    empty: u32,
+    deep: bool,
     trend: Trend,
     /// Loss up to this rate was found to be the path's own.
     trusted: f64,
@@ -474,6 +485,8 @@ impl Recovery {
             undo: None,
             round_peak: 0,
             peak: 0,
+            empty: 0,
+            deep: false,
             trend: Trend::default(),
             trusted: 0.0,
             bursts: Trend::default(),
@@ -803,6 +816,7 @@ impl Recovery {
         let took = now.saturating_duration_since(self.round_start);
         self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
         (self.round_start, self.round_bytes) = (now, 0);
+        self.look_for_room(self.round_rtt[0]);
         self.steer(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
 
@@ -813,6 +827,17 @@ impl Recovery {
         {
             self.reorder /= 2;
             self.reordered_at = now;
+        }
+    }
+
+    fn look_for_room(&mut self, round_rtt: Duration) {
+        let queue = round_rtt.saturating_sub(self.min_rtt.0);
+        self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.reorder / 2;
+        let full = self.round_peak * 4 >= self.window * 3;
+        if self.deep && full && queue <= QUEUE_EVIDENCE && self.drain.is_none() {
+            self.empty += 1;
+        } else {
+            self.empty = 0;
         }
     }
 
@@ -883,8 +908,25 @@ impl Recovery {
             if let Some(climb) = self.climb.filter(|c| empty && self.window < c.top()) {
                 self.follow(climb, now, bytes);
             }
+            if empty && self.empty >= ROOM {
+                self.window += self.room(now) * bytes / self.window;
+            }
         }
         self.window = self.window.min(MAX_WINDOW);
+    }
+
+    /// How much to add in this round trip because the path seems to carry more, such as after
+    /// its rate went up or somebody else stopped. Twice as much each time.
+    fn room(&self, now: Instant) -> u64 {
+        let more = (MTU << (self.empty - ROOM).min(20)).min(self.window / 8);
+        let settling = self
+            .congested_at
+            .is_some_and(|t| now.saturating_duration_since(t) < self.min_rtt.0 * SETTLED);
+        match self.climb.filter(|_| settling) {
+            // Random losses in a queue look like an overflow, so do not hurry into one again.
+            Some(c) => more.min(c.top().saturating_sub(self.window)),
+            None => more,
+        }
     }
 
     /// Take a share of a queue that others keep full. Without this it takes minutes.

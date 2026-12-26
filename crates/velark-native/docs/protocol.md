@@ -431,6 +431,11 @@ initial window. It departs from it for interactive traffic on lossy links.
   filling it, and the sender stops yielding for ten seconds. Meanwhile it grows as CUBIC
   does (RFC 9438). If the queue becomes 50 ms longer than what the others kept, it drains
   again, and gives that growth up if the addition was its own.
+* **Room.** Where a queue of 10 ms or more was seen before, the next one will be noticed
+  before anything is lost. There, after two round trips that filled the window and no
+  queue, the window grows by one packet per round trip, then two, four and so on, up to an
+  eighth. For 25 round trips after congestion it does so only up to what the path held
+  then.
 * **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
   while fewer than ten packets are in flight, so request and response traffic never
   waits for it. If bursts themselves cause loss, it tightens to two packets or 2 ms of data.
