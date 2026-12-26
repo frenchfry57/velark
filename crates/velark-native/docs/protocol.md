@@ -429,7 +429,8 @@ initial window. It departs from it for interactive traffic on lossy links.
 * **Delay.** The window stops growing at 25 ms of queueing over the 10-second
   minimum RTT and drains a standing queue. If the queue stays, somebody else is
   filling it, and the sender stops yielding for ten seconds. Meanwhile it grows as CUBIC
-  does (RFC 9438). If the queue becomes 50 ms longer than what the others kept, it drains
+  does (RFC 9438). If it was their queue that ended slow start less than ten seconds ago,
+  slow start goes on once, until a loss. If the queue becomes 50 ms longer than what the others kept, it drains
   again, and gives that growth up if the addition was its own.
 * **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
   while fewer than ten packets are in flight, so request and response traffic never

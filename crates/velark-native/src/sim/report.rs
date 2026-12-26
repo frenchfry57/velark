@@ -877,3 +877,126 @@ fn report_lines() {
         format!("{name:32} {}", parts.join("   "))
     });
 }
+
+/// Joins a rival that has filled the queue already. Returns our rate and that of the rival
+/// in Mbit/s, from 10 s after we came. With `other` another rival joins in our place, which
+/// tells what is usual.
+#[derive(Clone, Copy)]
+struct Join {
+    rate: f64,
+    queue: u32,
+    rtt: u32,
+    cubic: bool,
+    other: bool,
+    secs: u32,
+}
+fn join(j: Join, seed: u64) -> [f64; 2] {
+    let link = Link {
+        rate: Some(j.rate / 8.0 * 1e6 * (0.96 + 0.01 * seed as f64)),
+        queue: j.queue * MS,
+        ..Link::clean(j.rtt * MS / 2)
+    };
+    let bulk = [ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20)];
+    let mut net = Net::new(&bulk, link, seed);
+    let sink = net.add_rival(j.cubic);
+    net.run_for(3000 * MS + seed as u32 * 100 * MS);
+    let other = j.other.then(|| net.add_rival(j.cubic));
+    let ours = |net: &Net| match other {
+        Some(sink) => net.sunk(sink),
+        None => net.inbox[1].len() as u64 * 1100,
+    };
+    let (mut i, mut from) = (0, [0; 2]);
+    for step in 0..j.secs * 100 {
+        while !j.other && net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        if j.other && step % 100 == 0 {
+            // Keeps the session alive.
+            net.send(0, 1, &numbered(i, 40));
+        }
+        net.run_for(10 * MS);
+        let now = [ours(&net), net.sunk(sink)];
+        if step == 1000 {
+            from = now;
+        }
+    }
+    let now = [ours(&net), net.sunk(sink)];
+    [0, 1].map(|i| (now[i] - from[i]) as f64 * 8e-6 / f64::from(j.secs - 10))
+}
+/// Slow start ended at the queue that was there before us, and the growth from there took
+/// minutes. We got 5 to 7 Mbit/s of 50.
+#[test]
+fn a_deep_queue_of_somebody_else_does_not_end_slow_start() {
+    let j = Join {
+        rate: 50.0,
+        queue: 200,
+        rtt: 100,
+        cubic: true,
+        other: false,
+        secs: 30,
+    };
+    let runs = [1, 2, 3, 4].map(|seed| join(j, seed)[0]);
+    let mean = runs.iter().sum::<f64>() / 4.0;
+    assert!(mean > 9.0, "{runs:?}");
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_joining() {
+    println!(
+        "| Mbit/s | queue ms | RTT ms | rival | we get (worst) | it keeps | its like would get |"
+    );
+    println!("|--:|--:|--:|---|--:|--:|--:|");
+    let mut rows = vec![];
+    for cubic in [true, false] {
+        for (rate, queue, rtt) in [
+            (50.0, 200, 100),
+            (20.0, 100, 40),
+            (20.0, 300, 30),
+            (10.0, 30, 150),
+            (50.0, 100, 20),
+            (100.0, 20, 40),
+            (100.0, 50, 10),
+        ] {
+            rows.push(Join {
+                rate,
+                queue,
+                rtt,
+                cubic,
+                other: false,
+                secs: 60,
+            });
+        }
+    }
+    std::thread::scope(|s| {
+        let threads: Vec<_> = rows
+            .iter()
+            .map(|&j| {
+                s.spawn(move || {
+                    let runs = |other| {
+                        (1..=8)
+                            .map(|seed| join(Join { other, ..j }, seed))
+                            .collect::<Vec<_>>()
+                    };
+                    let (ours, usual) = (runs(false), runs(true));
+                    let mean = |all: &[[f64; 2]], i: usize| {
+                        all.iter().map(|r| r[i]).sum::<f64>() / all.len() as f64
+                    };
+                    let worst = ours.iter().map(|r| r[0]).fold(f64::MAX, f64::min);
+                    format!(
+                        "| {} | {} | {} | {} | {:.1} ({worst:.1}) | {:.1} | {:.1} |",
+                        j.rate,
+                        j.queue,
+                        j.rtt,
+                        if j.cubic { "CUBIC" } else { "Reno" },
+                        mean(&ours, 0),
+                        mean(&ours, 1),
+                        mean(&usual, 0),
+                    )
+                })
+            })
+            .collect();
+        for t in threads {
+            println!("{}", t.join().unwrap());
+        }
+    });
+}
