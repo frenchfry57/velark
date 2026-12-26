@@ -1,0 +1,76 @@
+name: Fuzz long
+on:
+  push:
+    branches: [bench/soak-fuzz]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+  CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+  CARGO_PROFILE_RELEASE_DEBUG: "1"
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        secs: [1200, 17400]
+    name: fuzz ${{ matrix.os }} ${{ matrix.secs }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: build
+        run: |
+          bin() { cargo +stable test --locked --release "$@" --no-run 2>&1 | tee /dev/stderr | sed -n 's/.*Executable.*(\(.*\))$/\1/p' | head -1; }
+          cp "$(bin -p velark-native --lib)" native
+          cp "$(bin -p velark-native --test chaos)" chaos
+          cp "$(bin -p velark-kit --lib)" kit
+      - name: fuzz
+        env:
+          SECS: ${{ matrix.secs }}
+          BASE: ${{ matrix.secs == 1200 && 1000000 || 2000000 }}
+          ARM: ${{ matrix.os == 'ubuntu-24.04-arm' && 1 || 0 }}
+        shell: bash
+        run: |
+          set +e
+          end=$((SECONDS + SECS)); base=$((BASE + ARM * 500000000)); fails=$PWD/fails; : > $fails
+          # A test that stops at its first bad seed goes on behind it.
+          timed() { # name binary filter first
+            seed=$4
+            while left=$((end - SECONDS)); [ $left -gt 5 ]; do
+              if FUZZ_SEED=$seed FUZZ_SECS=$left ./$2 $3 --nocapture > $1.log 2>&1; then grep 'fuzz: seeds' $1.log; break; fi
+              bad=$(sed -n 's/.*FUZZ_SEED=\([0-9]*\) .*/\1/p' $1.log | tail -1)
+              echo "FAILED $1 seed ${bad:-unknown after $seed}" | tee -a $fails; tail -n 30 $1.log
+              seed=$((${bad:-$((seed + 1000))} + 1))
+            done
+          }
+          # One that takes a count runs in portions.
+          counted() { # name binary filter first portion variable-for-first variable-for-count
+            seed=$4; n=0
+            while [ $SECONDS -lt $end ]; do
+              env $6=$seed $7=$5 ./$2 $3 --nocapture > $1.log 2>&1 || { echo "FAILED $1 seeds $seed+$5" | tee -a $fails; grep -a -A12 panicked $1.log | head -40; }
+              seed=$((seed + $5)); n=$((n + $5))
+            done
+            echo "$1: $n seeds from $4"
+          }
+          timed native1 native fuzz_endpoints $base &
+          timed native2 native fuzz_endpoints $((base + 100000000)) &
+          timed kit kit fuzz_messages $base &
+          ( # these take turns
+            seed=$base
+            total=0
+            while [ $SECONDS -lt $end ]; do
+              SEED=$seed SEEDS=10 ./chaos --nocapture > chaos.log 2>&1 || { echo "FAILED chaos $seed+10" | tee -a $fails; grep -a -A12 panicked chaos.log | head -40; }
+              CHAOS_FROM=$seed CHAOS=40 ./native chaos_breaks_no_promise --nocapture > simchaos.log 2>&1 || { echo "FAILED sim chaos $seed+40" | tee -a $fails; grep -a -A12 panicked simchaos.log | head -40; }
+              PIPES_FROM=$seed PIPES=40 ./kit random_sessions_lose_and_invent_nothing --nocapture > pipes.log 2>&1 || { echo "FAILED pipes $seed+40" | tee -a $fails; tail -n 30 pipes.log; }
+              seed=$((seed + 40)); total=$((total + 1))
+            done
+            echo "chaos: $((total * 10)) seeds, sim chaos and pipes: $((total * 40)) seeds each, from $base" ) &
+          wait
+          nproc; lscpu | grep 'Model name'
+          echo "== failures"; cat $fails
+          [ ! -s $fails ]
