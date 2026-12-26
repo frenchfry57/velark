@@ -111,14 +111,30 @@ mod op {
     }
     #[target_feature(enable = "neon,aes")]
     #[inline]
-    pub fn encrypt<const N: usize>(mut blocks: [V; N], keys: &[V; 15]) -> [V; N] {
-        let mut i = 0;
+    pub fn encrypt<const N: usize>(blocks: [V; N], keys: &[V; 15]) -> [V; N] {
+        finish::<N, 0>(blocks, keys)
+    }
+    /// One of the rounds before the last.
+    #[target_feature(enable = "neon,aes")]
+    #[inline]
+    pub fn round<const N: usize>(mut blocks: [V; N], keys: &[V; 15], round: usize) -> [V; N] {
+        let mut j = 0;
+        while j < N {
+            blocks[j] = vaesmcq_u8(vaeseq_u8(blocks[j], keys[round]));
+            j += 1;
+        }
+        blocks
+    }
+    /// All rounds after the first `DONE`.
+    #[target_feature(enable = "neon,aes")]
+    #[inline]
+    pub fn finish<const N: usize, const DONE: usize>(
+        mut blocks: [V; N],
+        keys: &[V; 15],
+    ) -> [V; N] {
+        let mut i = DONE;
         while i < 13 {
-            let mut j = 0;
-            while j < N {
-                blocks[j] = vaesmcq_u8(vaeseq_u8(blocks[j], keys[i]));
-                j += 1;
-            }
+            blocks = round(blocks, keys, i);
             i += 1;
         }
         let mut j = 0;
@@ -432,22 +448,47 @@ pub fn crypt<const SEAL: bool>(
 
     let powers: [V; WIDE] = std::array::from_fn(|i| vector(&key.powers[WIDE - 1 - i]));
     let halves: [V; WIDE] = std::array::from_fn(|i| vector(&key.halves[WIDE - 1 - i]));
-    for part in wide {
-        let numbers = std::array::from_fn(|i| op::numbered(base, next.wrapping_add(i as u32)));
+    // Each step adds up the blocks that were sealed one step before, or that it opens itself,
+    // while it encrypts: the processor has room for both at once.
+    let sum_up = |part: &[u8; 16 * WIDE], i: usize, sum: Sum, total: V| {
+        let mut sealed = op::reverse(op::load(&part.as_chunks::<16>().0[i]));
+        if i == 0 {
+            sealed = op::xor(sealed, total);
+        }
+        add(sum, sealed, powers[i], halves[i])
+    };
+    for n in 0..wide.len() {
+        let mut stream: [V; WIDE] =
+            std::array::from_fn(|i| op::numbered(base, next.wrapping_add(i as u32)));
         next = next.wrapping_add(WIDE as u32);
-        let stream = op::encrypt::<WIDE>(numbers, &keys);
-        let blocks = part.as_chunks_mut::<16>().0;
+        let ready = if SEAL { n.checked_sub(1) } else { Some(n) };
+        if let Some(ready) = ready {
+            let part = &wide[ready];
+            let mut sum = nothing();
+            let mut round = 0;
+            while round < WIDE {
+                stream = op::round(stream, &keys, round);
+                sum = sum_up(part, round, sum, hash.total);
+                round += 1;
+            }
+            hash.total = reduce(sum);
+            stream = op::finish::<WIDE, WIDE>(stream, &keys);
+        } else {
+            stream = op::encrypt::<WIDE>(stream, &keys);
+        }
+        let blocks = wide[n].as_chunks_mut::<16>().0;
+        let mut i = 0;
+        while i < WIDE {
+            let made = op::xor(op::load(&blocks[i]), stream[i]);
+            op::store(made, &mut blocks[i]);
+            i += 1;
+        }
+    }
+    if SEAL && let Some(part) = wide.last() {
         let mut sum = nothing();
         let mut i = 0;
         while i < WIDE {
-            let given = op::load(&blocks[i]);
-            let made = op::xor(given, stream[i]);
-            op::store(made, &mut blocks[i]);
-            let mut sealed = op::reverse(if SEAL { made } else { given });
-            if i == 0 {
-                sealed = op::xor(sealed, hash.total);
-            }
-            sum = add(sum, sealed, powers[i], halves[i]);
+            sum = sum_up(part, i, sum, hash.total);
             i += 1;
         }
         hash.total = reduce(sum);
