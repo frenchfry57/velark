@@ -12,7 +12,7 @@ use tokio::{io::Interest, net::UdpSocket};
 use velark_sys::udp::{self, MOST_MESSAGES, Received};
 
 /// Datagrams handed to the kernel at once. More would delay the first of them.
-const SEGMENTS: usize = 16;
+const SEGMENTS: usize = 32;
 /// The most bytes the kernel takes at once.
 const SEND: usize = 65_000;
 /// The most a single message holds after the kernel joined datagrams.
