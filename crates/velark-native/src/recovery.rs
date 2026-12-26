@@ -53,8 +53,19 @@ const DELAY_TARGET: Duration = Duration::from_millis(25);
 /// On faster paths, look at the bigger picture only this often.
 const MIN_ROUND: Duration = Duration::from_millis(5);
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+/// The line got slower if for this long only [`SLOWER`] of the rate of the last two rounds
+/// arrives, behind a queue of at least the same length.
+const COLLAPSE: Duration = Duration::from_millis(50);
+const SLOWER: f64 = 0.4;
 /// Queueing delay that marks a loss as an overflow.
 const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
+/// A queue this long shows that the buffer holds more than a few packets, so that the next
+/// queue is noticed before anything gets lost.
+const DEEP: Duration = Duration::from_millis(10);
+/// The path has room if so many round trips in a row filled the window but no queue.
+const ROOM: u32 = 2;
+/// This many round trips after congestion, go no further than what the path held then.
+const SETTLED: u32 = 25;
 /// Standard errors that make a dependence on load certain.
 const SURE: f64 = 3.0;
 /// The same for losses that strike while the queue is fuller than usual. At 3 some
@@ -377,6 +388,12 @@ pub(crate) struct Recovery {
     /// When the round began, what has arrived in it, and the rate of the last one.
     round_start: Instant,
     round_bytes: u64,
+    /// The rate of the round before that. The last one may hold a part of the collapse.
+    earlier: f64,
+    /// Since when and how much, for [`COLLAPSE`].
+    lately: (Instant, u64),
+    /// Packets from this one on were sent after the window followed a slower line.
+    followed: u64,
     arrival: f64,
     round_due: Instant,
     /// The last few RTT samples. Their minimum ignores jitter but follows a queue.
@@ -400,6 +417,10 @@ pub(crate) struct Recovery {
     /// Most bytes in flight in this round trip and over the recent ones.
     round_peak: u64,
     peak: u64,
+    /// Round trips in a row that filled the window but no queue. Stays 0 until the path has
+    /// shown one.
+    empty: u32,
+    deep: bool,
     trend: Trend,
     /// Loss up to this rate was found to be the path's own.
     trusted: f64,
@@ -459,6 +480,9 @@ impl Recovery {
             round_end: 0,
             round_start: now,
             round_bytes: 0,
+            earlier: 0.0,
+            lately: (now, 0),
+            followed: 0,
             arrival: 0.0,
             round_due: now,
             recent: [Duration::ZERO; 8],
@@ -474,6 +498,8 @@ impl Recovery {
             undo: None,
             round_peak: 0,
             peak: 0,
+            empty: 0,
+            deep: false,
             trend: Trend::default(),
             trusted: 0.0,
             bursts: Trend::default(),
@@ -696,6 +722,7 @@ impl Recovery {
                 continue;
             }
             self.round_bytes += u64::from(p.bytes);
+            self.lately.1 += u64::from(p.bytes);
             if p.status == Status::Flying {
                 self.in_flight -= u64::from(p.bytes);
                 if self.recovering_since.is_none_or(|t| p.at > t) {
@@ -759,6 +786,7 @@ impl Recovery {
         if pn >= self.round_end && now >= self.round_due {
             self.end_round(now, next_pn);
         }
+        self.follow_a_slower_line(now, next_pn);
         if self.sent.len() == 1 && self.in_flight == 0 && !self.last_lost && self.trend.y <= 0.01 {
             // Request and response traffic: nothing left that could be lost.
             self.loss_time = None;
@@ -801,8 +829,10 @@ impl Recovery {
             self.cubic = None;
         }
         let took = now.saturating_duration_since(self.round_start);
+        self.earlier = self.arrival;
         self.arrival = self.round_bytes as f64 / took.as_secs_f64().max(1e-6);
         (self.round_start, self.round_bytes) = (now, 0);
+        self.look_for_room(self.round_rtt[0]);
         self.steer(now, self.round_rtt[0]);
         self.round_rtt = [Duration::MAX, self.round_rtt[0]];
 
@@ -813,6 +843,60 @@ impl Recovery {
         {
             self.reorder /= 2;
             self.reordered_at = now;
+        }
+    }
+    /// A round lasts as long as the queue, too long to wait for its end when the line itself
+    /// became much slower. What arrives says at once how much it holds now. If it was a rival
+    /// after all, the queue stays, and `steer` goes back.
+    fn follow_a_slower_line(&mut self, now: Instant, next_pn: u64) {
+        let (since, bytes) = self.lately;
+        let took = now.saturating_duration_since(since);
+        if took < COLLAPSE || bytes < 8 * MTU {
+            return;
+        }
+        self.lately = (now, 0);
+        let rate = bytes as f64 / took.as_secs_f64();
+        let least = self.recent.iter().min().copied().unwrap_or_default();
+        let holds = (rate * (self.min_rtt.0 + DEEP).as_secs_f64()) as u64;
+        let holds = holds.max(INITIAL_WINDOW);
+        if self.samples < 8
+            || least <= self.min_rtt.0 + self.reorder + COLLAPSE
+            || rate > self.arrival.max(self.earlier) * SLOWER
+            || holds * 2 > self.window
+            || self.contended(now)
+            || self.largest_acked.is_none_or(|pn| pn < self.followed)
+        {
+            return;
+        }
+        self.drain = Some(Drain {
+            refresh: false,
+            queue: least.saturating_sub(self.min_rtt.0),
+            window: self.window,
+            ours: (
+                Duration::from_secs_f64(least.as_secs_f64() / 2.0),
+                rate / 2.0,
+            ),
+            floor: Duration::MAX,
+            rounds: 0,
+        });
+        (self.window, self.threshold) = (holds, holds);
+        self.climb = None;
+        self.recovering_since = Some(now);
+        (self.arrival, self.earlier) = (rate, rate);
+        // What is under way says nothing of the new window.
+        (self.followed, self.round_end) = (next_pn, next_pn);
+        self.round_rtt[0] = Duration::MAX;
+        (self.round_start, self.round_bytes) = (now, 0);
+    }
+
+    fn look_for_room(&mut self, round_rtt: Duration) {
+        let queue = round_rtt.saturating_sub(self.min_rtt.0);
+        self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.reorder / 2;
+        let full = self.round_peak * 4 >= self.window * 3;
+        if self.deep && full && queue <= QUEUE_EVIDENCE && self.drain.is_none() {
+            self.empty += 1;
+        } else {
+            self.empty = 0;
         }
     }
 
@@ -883,8 +967,25 @@ impl Recovery {
             if let Some(climb) = self.climb.filter(|c| empty && self.window < c.top()) {
                 self.follow(climb, now, bytes);
             }
+            if empty && self.empty >= ROOM {
+                self.window += self.room(now) * bytes / self.window;
+            }
         }
         self.window = self.window.min(MAX_WINDOW);
+    }
+
+    /// How much to add in this round trip because the path seems to carry more, such as after
+    /// its rate went up or somebody else stopped. Twice as much each time.
+    fn room(&self, now: Instant) -> u64 {
+        let more = (MTU << (self.empty - ROOM).min(20)).min(self.window / 8);
+        let settling = self
+            .congested_at
+            .is_some_and(|t| now.saturating_duration_since(t) < self.min_rtt.0 * SETTLED);
+        match self.climb.filter(|_| settling) {
+            // Random losses in a queue look like an overflow, so do not hurry into one again.
+            Some(c) => more.min(c.top().saturating_sub(self.window)),
+            None => more,
+        }
     }
 
     /// Take a share of a queue that others keep full. Without this it takes minutes.

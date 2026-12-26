@@ -877,3 +877,167 @@ fn report_lines() {
         format!("{name:32} {}", parts.join("   "))
     });
 }
+
+/// A transfer alone on a line whose rate goes through `parts` of the usual one, each for
+/// `every` ms: how much of what the line could carry arrived, in percent.
+fn over_changes(link: Link, parts: &[f64], every: u32, seed: u64) -> f64 {
+    let bulk = ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20);
+    let mut net = Net::new(&[bulk], link, seed);
+    let got = |net: &Net| net.inbox[1].iter().map(|m| m.len).sum::<usize>() as f64;
+    let (mut i, mut could, mut before) = (0, 0.0, 0.0);
+    for step in 0..3000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        let rate = link.rate.unwrap() * parts[(step * 10 / every) as usize % parts.len()];
+        net.link.rate = Some(rate);
+        if step == 500 {
+            before = got(&net);
+        }
+        if step >= 500 {
+            could += rate / 100.0;
+        }
+        net.run_for(10 * MS);
+    }
+    (got(&net) - before) / could * 100.0
+}
+/// It was 32 %, because the window grew by half a packet per round trip.
+#[test]
+fn a_line_that_recovers_is_used_again() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 300 * MS,
+        ..Link::clean(20 * MS)
+    };
+    let used = over_changes(link, &[0.1, 1.0], 5000, 1);
+    assert!(used > 80.0, "{used}");
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_changes() {
+    let patterns: [(&str, &[f64], u32); 5] = [
+        ("steady", &[1.0], 1000),
+        ("1, 1/2, 1, 3/2 for 0.1 s", &[1.0, 0.5, 1.0, 1.5], 100),
+        ("1, 1/2, 1, 3/2 for 1 s", &[1.0, 0.5, 1.0, 1.5], 1000),
+        ("1/4, 1 for 3 s", &[0.25, 1.0], 3000),
+        ("1/10, 1 for 5 s", &[0.1, 1.0], 5000),
+    ];
+    println!("| Mbit/s | RTT ms | jitter ms | loss % | queue ms | rate | used % |");
+    println!("|--:|--:|--:|--:|--:|---|--:|");
+    let row = |(rate, rtt): (f64, u32), (jitter, loss, queue): (u32, f64, u32), pattern| {
+        let (name, parts, every): (&str, &[f64], u32) = pattern;
+        let link = Link {
+            rate: Some(rate / 8.0 * 1e6),
+            queue: queue * MS,
+            jitter: jitter * MS,
+            loss: Loss::Random(loss),
+            ..Link::clean(rtt * MS / 2)
+        };
+        let runs = [1, 2, 3, 4, 5].map(|seed| over_changes(link, parts, every, seed));
+        let used = runs.iter().sum::<f64>() / 5.0;
+        format!("| {rate} | {rtt} | {jitter} | {loss} | {queue} | {name} | {used:.1} |")
+    };
+    std::thread::scope(|s| {
+        let mut threads = vec![];
+        for line in [(5.0, 40), (20.0, 20), (50.0, 40), (100.0, 10), (50.0, 150)] {
+            for trouble in [
+                (0, 0.0, 300),
+                (10, 0.0, 300),
+                (0, 1.0, 300),
+                (0, 0.0, 30),
+                (0, 0.0, 5),
+            ] {
+                for pattern in patterns {
+                    threads.push(s.spawn(move || row(line, trouble, pattern)));
+                }
+            }
+        }
+        for t in threads {
+            println!("{}", t.join().unwrap());
+        }
+    });
+}
+
+/// A transfer and a small message every 10 ms on a line that drops to `part` of its rate:
+/// for how many ms after that the small ones are more than 40 ms late, the latest, and how
+/// much of the line the transfer used in the 5 s after, in percent.
+fn after_a_drop(link: Link, part: f64, seed: u64) -> [f64; 3] {
+    let channels = [
+        ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+        ChannelConfig::unordered(2).priority(0),
+    ];
+    let mut net = Net::new(&channels, link, seed);
+    let (mut i, mut sent, mut before) = (0, vec![], 0);
+    let got = |net: &Net| -> usize {
+        let bulk = net.inbox[1].iter().filter(|m| m.channel == 1);
+        bulk.map(|m| m.len).sum()
+    };
+    for step in 0..1000 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        if step == 500 {
+            net.link.rate = link.rate.map(|r| r * part);
+            before = got(&net);
+        }
+        net.send(0, 2, &numbered(step, 40));
+        sent.push(net.now);
+        net.run_for(10 * MS);
+    }
+    let could = link.rate.unwrap() * part * 5.0;
+    let used = (got(&net) - before) as f64 / could * 100.0;
+    let (mut until, mut latest) = (0.0, 0.0f64);
+    for m in &net.inbox[1] {
+        if m.channel != 2 || m.number < 500 {
+            continue;
+        }
+        let took = m.at.saturating_duration_since(sent[m.number as usize]);
+        let late = took.saturating_sub(link.delay).as_secs_f64() * 1e3;
+        latest = latest.max(late);
+        if late > 40.0 {
+            until = f64::max(until, f64::from(m.number - 500) * 10.0);
+        }
+    }
+    [until, latest, used]
+}
+/// It was 4.5 s: a round lasts as long as the queue, and steering waited for its end.
+#[test]
+fn messages_are_soon_in_time_again_after_a_drop() {
+    let link = Link {
+        rate: Some(6.25e6),
+        queue: 100 * MS,
+        ..Link::clean(20 * MS)
+    };
+    let [until, _, used] = after_a_drop(link, 0.2, 1);
+    assert!(until < 1000.0 && used > 90.0, "{until} {used}");
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_drops() {
+    println!("| Mbit/s | RTT ms | queue ms | drops to | late for ms | latest ms | used % |");
+    println!("|--:|--:|--:|--:|--:|--:|--:|");
+    let row = |(rate, rtt): (f64, u32), queue: u32, part: f64| {
+        let link = Link {
+            rate: Some(rate / 8.0 * 1e6),
+            queue: queue * MS,
+            ..Link::clean(rtt * MS / 2)
+        };
+        let runs = [1, 2, 3, 4, 5].map(|seed| after_a_drop(link, part, seed));
+        let [until, latest, used] = [0, 1, 2].map(|i| runs.iter().map(|r| r[i]).sum::<f64>() / 5.0);
+        let to = rate * part;
+        format!("| {rate} | {rtt} | {queue} | {to} | {until:.0} | {latest:.0} | {used:.0} |")
+    };
+    std::thread::scope(|s| {
+        let mut threads = vec![];
+        for line in [(5.0, 40), (20.0, 20), (50.0, 40), (100.0, 10), (50.0, 150)] {
+            for queue in [100, 300, 1000] {
+                for part in [0.5, 0.2, 0.1] {
+                    threads.push(s.spawn(move || row(line, queue, part)));
+                }
+            }
+        }
+        for t in threads {
+            println!("{}", t.join().unwrap());
+        }
+    });
+}
