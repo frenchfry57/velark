@@ -11,6 +11,8 @@
 //! session, 50 sessions at a time, from one client socket to one server socket. Raw
 //! UDP does the same on one unconnected socket pair, as the floor. More than one pair of
 //! client and server shows how independent endpoints share the cores.
+//! `load tick [peers] [rounds] [repeats]` queues a 100-byte message for each of many peers
+//! with addresses of their own and sends them, as a game server does in every step.
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use std::{
     future::Future,
@@ -557,11 +559,86 @@ fn side_by_side(
     }
     Ok((rate, cpu / echoes))
 }
+/// What a server needs to send one message to each of `peers`, who all have an address of
+/// their own, in ns per message. Then the same with plain UDP.
+fn tick(peers: usize, rounds: usize) -> Result<[f64; 2], Error> {
+    let (client, server) = native(ChannelConfig::latest(1), peers)?;
+    let key = server.identity.public();
+    run(async move {
+        let mut s = AsyncSocket::listen(any(), server).await?;
+        let to = s.local_addr()?;
+        let (mut clients, mut ids) = (vec![], vec![]);
+        while clients.len() < peers {
+            let dial = AsyncSocket::connect(any(), to, key, client.clone());
+            let serve = async {
+                let before = ids.len();
+                while ids.len() == before {
+                    s.recv(|e| {
+                        if let Event::Connected { conn, .. } = e {
+                            ids.push(conn);
+                        }
+                    })
+                    .await?;
+                }
+                Ok::<_, std::io::Error>(())
+            };
+            clients.push(tokio::try_join!(dial, serve)?.0.0);
+        }
+        let mut all = [vec![], vec![]];
+        let raw = tokio::net::UdpSocket::bind(any()).await?;
+        let mut sinks = vec![];
+        for _ in 0..peers {
+            let sink = tokio::net::UdpSocket::bind(any()).await?;
+            sinks.push((sink.local_addr()?, sink));
+        }
+        for round in 0..rounds + 10 {
+            let begin = Instant::now();
+            for id in &ids {
+                s.queue(*id, 1, &[7; SMALL])?;
+            }
+            s.flush().await?;
+            let ours = begin.elapsed();
+            for c in &mut clients {
+                let mut got = false;
+                while !got {
+                    c.recv(|e| got |= matches!(e, Event::Message { .. }))
+                        .await?;
+                }
+            }
+            while s.try_recv(|_| {})? {}
+            let begin = Instant::now();
+            for (to, _) in &sinks {
+                raw.send_to(&[7; SMALL], *to).await?;
+            }
+            let plain = begin.elapsed();
+            for (_, sink) in &sinks {
+                sink.recv_from(&mut [0; SMALL]).await?;
+            }
+            if round >= 10 {
+                all[0].push(ours);
+                all[1].push(plain);
+            }
+        }
+        Ok(all.map(|mut a| {
+            a.sort_unstable();
+            a[a.len() / 2].as_nanos() as f64 / peers as f64
+        }))
+    })
+}
+
 fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
     let number = |i: usize, default| args.get(i).map_or(Ok(default), |s| s.parse::<usize>());
     if args.get(1).is_some_and(|s| s == "first") {
         return first(Duration::from_millis(number(2, 25)? as u64), number(3, 20)?);
+    }
+    if args.get(1).is_some_and(|s| s == "tick") {
+        println!("| a message to each of many peers | ns per message |\n|---|--:|");
+        for _ in 0..number(4, 3)? {
+            let [ours, plain] = tick(number(2, 100)?, number(3, 1000)?.max(1))?;
+            println!("| native | {ours:.0} |\n| raw UDP | {plain:.0} |");
+        }
+        return Ok(());
     }
     let bulk = args.get(1).is_none_or(|s| s == "bulk");
     if bulk {
