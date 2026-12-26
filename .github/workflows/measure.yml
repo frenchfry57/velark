@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   CARGO_PROFILE_RELEASE_DEBUG: 1
-  VARIANTS: base onecall
+  VARIANTS: base2 short
 jobs:
   speed:
     strategy:
@@ -28,10 +28,13 @@ jobs:
             sed -i -e 's/as fn(_) -> _), ("quinn", bulk_quinn)\]/as fn(Duration) -> Result<Outcome, Error>)]/' -e 's/echo_native as fn(_, _) -> _/echo_native as fn(usize, usize) -> Result<Outcome, Error>/' -e '/^ *("quinn", echo_quinn),$/d' crates/velark-native/examples/load.rs
             cargo +stable build --release -p velark-native --all-features --example load 2>&1 | grep -E '^(error|warning: unused)|Finished'
             cp target/release/examples/load ../load-$v
+            cargo +stable build --release -p velark-sys --example aes 2>&1 | grep -E "^error"
+            cp target/release/examples/aes ../aes-$v
           done
       - name: measure
         run: |
           lscpu | grep 'Model name'; nproc
+          for i in 1 2 3; do for v in $VARIANTS; do ../aes-$v | sed "s/^| /aes-$v | /"; done; done
           for i in 1 2 3 4 5 6 7 8 9 10; do for v in $VARIANTS; do
             echo "## $v bulk"; ../load-$v bulk 2 1
             echo "## $v echo100"; ../load-$v echo 100 1000 1; echo "## $v tick"; ../load-$v tick 100 2000 1
@@ -63,7 +66,7 @@ jobs:
           export CC_aarch64_linux_android=$B/aarch64-linux-android24-clang AR_aarch64_linux_android=$B/llvm-ar CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$B/aarch64-linux-android24-clang
           git fetch -q https://github.com/YVL113/velark.git main
           mkdir out
-          for v in base onecall; do
+          for v in base2 short; do
             git checkout -qf --detach origin/bench/$v
             cargo +stable build --release --target aarch64-linux-android -p velark-native --all-features --example load
             for e in load; do cp target/aarch64-linux-android/release/examples/$e out/$e-${v%%:*}; done
@@ -82,7 +85,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: |
-          git checkout -qf --detach origin/bench/onecall
+          git checkout -qf --detach origin/bench/short
           rustup toolchain install stable --profile minimal --component clippy
           cargo +stable test -p velark-native -p velark-sys --all-features --no-fail-fast
           cargo +stable clippy -p velark-native -p velark-sys --all-targets --all-features -- -D warnings
