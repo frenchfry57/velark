@@ -47,6 +47,13 @@ mod op {
     use std::arch::aarch64::*;
     pub type V = uint8x16_t;
 
+    /// Two halves.
+    #[target_feature(enable = "neon,aes")]
+    #[inline]
+    pub fn both(low: u64, high: u64) -> V {
+        vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(low), vcreate_u64(high)))
+    }
+
     #[target_feature(enable = "neon,aes")]
     #[inline]
     pub fn load(from: &[u8; 16]) -> V {
@@ -134,6 +141,13 @@ mod op {
 mod op {
     use std::arch::x86_64::*;
     pub type V = __m128i;
+
+    /// Two halves.
+    #[target_feature(enable = "aes,pclmulqdq,ssse3,sse4.1")]
+    #[inline]
+    pub fn both(low: u64, high: u64) -> V {
+        _mm_set_epi64x(high as i64, low as i64)
+    }
 
     #[target_feature(enable = "aes,pclmulqdq,ssse3,sse4.1")]
     #[inline]
@@ -365,7 +379,8 @@ impl Hash<'_> {
     }
 }
 
-/// Up to 16 bytes, followed by zeros.
+/// Up to 16 bytes, followed by zeros. Two reads that overlap cover any length. A copy to memory
+/// that is then loaded as a whole takes longer than encrypting a block.
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,aes"))]
 #[cfg_attr(
     target_arch = "x86_64",
@@ -373,9 +388,42 @@ impl Hash<'_> {
 )]
 #[inline]
 fn padded(part: &[u8]) -> V {
-    let mut block = [0; 16];
-    block[..part.len()].copy_from_slice(part);
-    op::load(&block)
+    let n = part.len();
+    if let Some(all) = part.as_array() {
+        return op::load(all);
+    }
+    let (low, high) = if let (Some(a), Some(b)) = (part.first_chunk(), part.last_chunk()) {
+        let (a, b) = (u64::from_le_bytes(*a), u64::from_le_bytes(*b));
+        (a, (b >> 1) >> (127 - 8 * n))
+    } else if let (Some(a), Some(b)) = (part.first_chunk(), part.last_chunk()) {
+        let (a, b) = (u32::from_le_bytes(*a), u32::from_le_bytes(*b));
+        (u64::from(a) | u64::from(b) << (8 * (n - 4)), 0)
+    } else {
+        let byte = |sum, b: &u8| sum << 8 | u64::from(*b);
+        (part.iter().rev().fold(0, byte), 0)
+    };
+    op::both(low, high)
+}
+/// The first bytes of `v`.
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon,aes"))]
+#[cfg_attr(
+    target_arch = "x86_64",
+    target_feature(enable = "aes,pclmulqdq,ssse3,sse4.1")
+)]
+#[inline]
+fn put(v: V, to: &mut [u8]) {
+    let (n, all) = (to.len(), number(v));
+    if n >= 8 {
+        to[..8].copy_from_slice(&(all as u64).to_le_bytes());
+        to[n - 8..].copy_from_slice(&((all >> (8 * (n - 8))) as u64).to_le_bytes());
+    } else if n >= 4 {
+        to[..4].copy_from_slice(&(all as u32).to_le_bytes());
+        to[n - 4..].copy_from_slice(&((all >> (8 * (n - 4))) as u32).to_le_bytes());
+    } else {
+        for (i, byte) in to.iter_mut().enumerate() {
+            *byte = (all >> (8 * i)) as u8;
+        }
+    }
 }
 
 /// Requires what `available` checks.
@@ -481,9 +529,7 @@ pub fn crypt<const SEAL: bool>(
     }
     if !end.is_empty() {
         let given = padded(end);
-        let mut made = [0; 16];
-        op::store(op::xor(given, stream[after]), &mut made);
-        end.copy_from_slice(&made[..end.len()]);
+        put(op::xor(given, stream[after]), end);
         hash.add(op::reverse(if SEAL { padded(end) } else { given }));
     }
     hash.add(vector(&sizes));
