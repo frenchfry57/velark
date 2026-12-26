@@ -111,12 +111,12 @@ const POLYNOMIAL: u128 = 0xc200_0000_0000_0000_0000_0000_0000_0001;
 /// bits suits processors. See its appendix A.
 fn prepare(h: [u8; 16]) -> u128 {
     let h = u128::from_be_bytes(h);
-    h << 1 ^ POLYNOMIAL & 0u128.wrapping_sub(h >> 127)
+    (h << 1) ^ (POLYNOMIAL & 0u128.wrapping_sub(h >> 127))
 }
 
 /// The last block that goes into a tag.
 fn lengths(aad: usize, data: usize) -> u128 {
-    (aad as u128 * 8) << 64 | data as u128 * 8
+    ((aad as u128 * 8) << 64) | (data as u128 * 8)
 }
 
 #[cfg(test)]

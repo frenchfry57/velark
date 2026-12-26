@@ -8,15 +8,22 @@ use op::V;
 
 /// Blocks in one step of a long message.
 const WIDE: usize = 8;
-/// Blocks in one reduction at most: one of `aad`, what remains after the last step, and the
-/// lengths.
-const POWERS: usize = WIDE + 2;
+/// Powers to keep. A short message with its `aad` and the lengths shares one reduction over up to
+/// ten blocks, and `pairs` one over 16.
+const POWERS: usize = if cfg!(target_arch = "x86_64") {
+    16
+} else {
+    WIDE + 2
+};
 
 #[repr(align(64))]
 pub struct Key {
     rounds: Rounds,
     /// The factor of the sum to the powers 1, 2, 3 and so on.
     powers: Zeroizing<[u128; POWERS]>,
+    /// Whether the processor works on two blocks in one register.
+    #[cfg(target_arch = "x86_64")]
+    pub pairs: bool,
     /// Both halves of each added up.
     halves: Zeroizing<[u128; POWERS]>,
 }
@@ -304,6 +311,8 @@ impl Key {
             rounds,
             powers: Zeroizing::new([factor; POWERS]),
             halves: Zeroizing::new([0; POWERS]),
+            #[cfg(target_arch = "x86_64")]
+            pairs: pairs::available(),
         };
         for i in 0..POWERS {
             if i > 0 {
@@ -410,6 +419,17 @@ pub fn crypt<const SEAL: bool>(
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    let wide = if key.pairs {
+        let (wider, wide) = wide.as_chunks_mut::<2>();
+        // SAFETY: `pairs` is only set if the processor has what this needs.
+        hash.total = unsafe { pairs::crypt::<SEAL>(key, &keys, base, next, hash.total, wider) };
+        next = next.wrapping_add((2 * WIDE * wider.len()) as u32);
+        wide
+    } else {
+        wide
+    };
+
     let powers: [V; WIDE] = std::array::from_fn(|i| vector(&key.powers[WIDE - 1 - i]));
     let halves: [V; WIDE] = std::array::from_fn(|i| vector(&key.halves[WIDE - 1 - i]));
     for part in wide {
@@ -470,4 +490,121 @@ pub fn crypt<const SEAL: bool>(
     let mut tag = [0; 16];
     op::store(op::xor(op::reverse(hash.total), stream[0]), &mut tag);
     tag
+}
+
+/// For processors since about 2020: two blocks in a register, which doubles the work of each
+/// instruction. Only for long messages, since a short one does not fill the registers.
+#[cfg(target_arch = "x86_64")]
+mod pairs {
+    use super::{Key, POWERS, Sum, V, WIDE, reduce, vector};
+    use std::arch::x86_64::*;
+    type W = __m256i;
+
+    /// Registers in one step.
+    const REGISTERS: usize = 8;
+    const _: () = assert!(2 * REGISTERS == POWERS && POWERS == 2 * WIDE);
+
+    pub fn available() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("vaes")
+            && std::arch::is_x86_feature_detected!("vpclmulqdq")
+    }
+
+    #[target_feature(enable = "avx2,vaes,vpclmulqdq,aes,pclmulqdq,ssse3,sse4.1")]
+    #[inline]
+    fn load(from: &[u8; 32]) -> W {
+        // SAFETY: 32 bytes may be read there, and alignment does not matter.
+        unsafe { _mm256_loadu_si256(from.as_ptr().cast()) }
+    }
+    #[target_feature(enable = "avx2,vaes,vpclmulqdq,aes,pclmulqdq,ssse3,sse4.1")]
+    #[inline]
+    fn store(v: W, to: &mut [u8; 32]) {
+        // SAFETY: 32 bytes may be written there, and alignment does not matter.
+        unsafe { _mm256_storeu_si256(to.as_mut_ptr().cast(), v) }
+    }
+    /// Both blocks of a register added up.
+    #[target_feature(enable = "avx2,vaes,vpclmulqdq,aes,pclmulqdq,ssse3,sse4.1")]
+    #[inline]
+    fn together(v: W) -> V {
+        _mm_xor_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+    }
+
+    /// Encrypt or decrypt and add to the sum `total`, which is returned. Requires what
+    /// `available` checks as well as the instructions for single blocks.
+    #[target_feature(enable = "avx2,vaes,vpclmulqdq,aes,pclmulqdq,ssse3,sse4.1")]
+    pub fn crypt<const SEAL: bool>(
+        key: &Key,
+        keys: &[V; 15],
+        base: V,
+        next: u32,
+        mut total: V,
+        parts: &mut [[[u8; 16 * WIDE]; 2]],
+    ) -> V {
+        // Within each block: all bytes in the opposite order, or only the last four.
+        let reversed = load(&std::array::from_fn(|i| 15 - i as u8 % 16));
+        let ending = load(&std::array::from_fn(|i| match i as u8 % 16 {
+            i @ 12.. => 27 - i,
+            i => i,
+        }));
+        let keys: [W; 15] = std::array::from_fn(|i| _mm256_broadcastsi128_si256(keys[i]));
+        // The first block of a step gets the highest power.
+        let pair = |of: &[u128; POWERS], i: usize| {
+            let (first, second) = (&of[POWERS - 1 - 2 * i], &of[POWERS - 2 - 2 * i]);
+            _mm256_set_m128i(vector(second), vector(first))
+        };
+        let powers: [W; REGISTERS] = std::array::from_fn(|i| pair(&key.powers, i));
+        let halves: [W; REGISTERS] = std::array::from_fn(|i| pair(&key.halves, i));
+        // The numbers of the first two blocks, in the order of bytes that can be added to.
+        let mut numbers = _mm256_set_m128i(
+            _mm_insert_epi32::<3>(base, next.wrapping_add(1) as i32),
+            _mm_insert_epi32::<3>(base, next as i32),
+        );
+        let two = _mm256_set_epi32(2, 0, 0, 0, 2, 0, 0, 0);
+
+        for part in parts {
+            let mut stream = [numbers; REGISTERS];
+            let mut i = 0;
+            while i < REGISTERS {
+                stream[i] = _mm256_xor_si256(_mm256_shuffle_epi8(numbers, ending), keys[0]);
+                numbers = _mm256_add_epi32(numbers, two);
+                i += 1;
+            }
+            let mut round = 1;
+            while round < 14 {
+                let mut i = 0;
+                while i < REGISTERS {
+                    stream[i] = _mm256_aesenc_epi128(stream[i], keys[round]);
+                    i += 1;
+                }
+                round += 1;
+            }
+            let blocks = part.as_flattened_mut().as_chunks_mut::<32>().0;
+            let zero = _mm256_setzero_si256();
+            let (mut low, mut middle, mut high) = (zero, zero, zero);
+            let mut i = 0;
+            while i < REGISTERS {
+                let given = load(&blocks[i]);
+                let made = _mm256_xor_si256(given, _mm256_aesenclast_epi128(stream[i], keys[14]));
+                store(made, &mut blocks[i]);
+                let mut a = _mm256_shuffle_epi8(if SEAL { made } else { given }, reversed);
+                if i == 0 {
+                    a = _mm256_xor_si256(a, _mm256_set_m128i(_mm_setzero_si128(), total));
+                }
+                let both = _mm256_xor_si256(a, _mm256_shuffle_epi32::<0x4e>(a));
+                let lower = _mm256_clmulepi64_epi128::<0x00>(a, powers[i]);
+                let upper = _mm256_clmulepi64_epi128::<0x11>(a, powers[i]);
+                let mixed = _mm256_clmulepi64_epi128::<0x00>(both, halves[i]);
+                low = _mm256_xor_si256(low, lower);
+                high = _mm256_xor_si256(high, upper);
+                middle = _mm256_xor_si256(middle, mixed);
+                i += 1;
+            }
+            total = reduce(Sum {
+                low: together(low),
+                middle: together(middle),
+                high: together(high),
+            });
+        }
+        total
+    }
 }

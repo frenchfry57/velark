@@ -9,10 +9,20 @@ fn hex(s: &str) -> Vec<u8> {
 fn array<const N: usize>(s: &str) -> [u8; N] {
     hex(s).try_into().unwrap()
 }
-/// Both versions, or only the one if the processor lacks the instructions.
-fn both(key: &[u8; 32]) -> Vec<Aes256Gcm> {
+/// Every version that this processor can run.
+fn versions(key: &[u8; 32]) -> Vec<Aes256Gcm> {
     let soft = Kind::Soft(Box::new(soft::Key::new(&expand(key))));
-    vec![Aes256Gcm::new(key), Aes256Gcm(soft)]
+    #[allow(unused_mut)]
+    let mut all = vec![Aes256Gcm::new(key), Aes256Gcm(soft)];
+    // What a processor without registers for two blocks does.
+    #[cfg(target_arch = "x86_64")]
+    if let mut narrow = Aes256Gcm::new(key)
+        && let Kind::Hard(hard) = &mut narrow.0
+    {
+        hard.pairs = false;
+        all.push(narrow);
+    }
+    all
 }
 /// xorshift, so that failures repeat.
 struct Rng(u64);
@@ -74,7 +84,7 @@ fn matches_the_examples_of_the_authors() {
             "76fc6ece0f4e1768cddf8853bb2d551b",
         ),
     ] {
-        for key in both(&array(key)) {
+        for key in versions(&array(key)) {
             let (nonce, aad, mut data) = (array(nonce), hex(aad), hex(text));
             assert_eq!(key.seal(&nonce, &aad, &mut data), array(tag));
             assert_eq!(data, hex(sealed));
@@ -87,7 +97,7 @@ fn matches_the_examples_of_the_authors() {
 #[test]
 fn agrees_with_ring_at_every_length() {
     let mut rng = Rng(5);
-    for len in (0..420).chain([1023, 1400, 1452, 4096, 9001]) {
+    for len in (0..700).chain([1023, 1400, 1452, 4096, 9001]) {
         let key: [u8; 32] = rng.bytes(32).try_into().unwrap();
         let nonce: [u8; 12] = rng.bytes(12).try_into().unwrap();
         let aad_len = [0, 7, 9, 16, 17, 40, 128, 200][rng.next() as usize % 8];
@@ -101,7 +111,7 @@ fn agrees_with_ring_at_every_length() {
                 &mut expected,
             )
             .unwrap();
-        for key in both(&key) {
+        for key in versions(&key) {
             let mut data = text.clone();
             let ours = key.seal(&nonce, &aad, &mut data);
             assert_eq!(data, expected, "{len} bytes, {aad_len} beside");
@@ -115,7 +125,7 @@ fn agrees_with_ring_at_every_length() {
 #[test]
 fn nothing_forged_opens() {
     let key = [3; 32];
-    for key in both(&key) {
+    for key in versions(&key) {
         for len in [0, 1, 40, 150] {
             let (nonce, aad, mut sealed) = ([9; 12], [4; 9], vec![7; len]);
             let tag = key.seal(&nonce, &aad, &mut sealed);
