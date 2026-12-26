@@ -6,7 +6,9 @@
 use crate::{Endpoint, MAX_DATAGRAM, time::Instant};
 use std::{
     io::{self, ErrorKind},
+    iter::Zip,
     net::SocketAddr,
+    slice::{Chunks, Iter},
 };
 use tokio::{io::Interest, net::UdpSocket};
 use velark_sys::udp::{self, MOST_MESSAGES, Received};
@@ -22,6 +24,21 @@ const BURST: usize = 4;
 /// Look for a second datagram waiting behind the first when this many were there
 /// without a wait. A look that finds none costs a system call.
 const LOOK_AFTER: u8 = 64;
+
+/// Datagrams that were received together.
+pub(crate) struct Soon<'a> {
+    all: Zip<Iter<'a, Received>, Chunks<'a, u8>>,
+}
+impl<'a> Soon<'a> {
+    /// The first of each group that the kernel joined. One group often is for one session.
+    pub fn first(self) -> impl Iterator<Item = &'a [u8]> {
+        self.all.map(|(m, buffer)| &buffer[..m.len.min(m.stride)])
+    }
+}
+pub(crate) enum Step<'a> {
+    Soon(Soon<'a>),
+    Now(SocketAddr, &'a mut [u8]),
+}
 
 enum Mode {
     Plain,
@@ -153,11 +170,11 @@ impl Batch {
     }
 
     /// Receive what has arrived, up to a limit, and pass each datagram to `each`.
-    /// Fails with `WouldBlock` if there is nothing.
+    /// Fails with `WouldBlock` if there is nothing. `Step::Soon` tells of several beforehand.
     pub fn receive(
         &mut self,
         socket: &UdpSocket,
-        mut each: impl FnMut(SocketAddr, &mut [u8]),
+        mut each: impl FnMut(Step<'_>),
     ) -> io::Result<()> {
         if let Mode::Batched(system) = &self.mode
             && system.receives()
@@ -172,9 +189,13 @@ impl Batch {
             } else {
                 count.max(1)
             };
+            if count > 1 {
+                let all = got[..count].iter().zip(self.rx.chunks(RECEIVE));
+                each(Step::Soon(Soon { all }));
+            }
             for (m, buffer) in got[..count].iter().zip(self.rx.chunks_mut(RECEIVE)) {
                 for datagram in buffer[..m.len].chunks_mut(m.stride.max(1)) {
-                    each(m.from, datagram);
+                    each(Step::Now(m.from, datagram));
                 }
             }
             return Ok(());
@@ -184,13 +205,13 @@ impl Batch {
         let (n, from) = socket
             .try_recv_from(buffer)
             .inspect_err(|_| self.single = 0)?;
-        each(from, &mut buffer[..n]);
+        each(Step::Now(from, &mut buffer[..n]));
         self.single += 1;
         if self.single == LOOK_AFTER {
             self.single = 0;
             // An error here is not worth more than the datagram already delivered.
             if let Ok((n, from)) = socket.try_recv_from(buffer) {
-                each(from, &mut buffer[..n]);
+                each(Step::Now(from, &mut buffer[..n]));
                 self.enable(socket);
             }
         }
@@ -239,7 +260,11 @@ mod tests {
         let mut got = vec![];
         while got.is_empty() {
             socket.readable().await.unwrap();
-            let _ = batch.receive(socket, |_, d| got.push(d.to_vec()));
+            let _ = batch.receive(socket, |step| {
+                if let Step::Now(_, d) = step {
+                    got.push(d.to_vec());
+                }
+            });
         }
         got
     }

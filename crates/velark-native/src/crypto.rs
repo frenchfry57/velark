@@ -195,6 +195,9 @@ impl Opener {
         }
         Some(body)
     }
+    pub fn prefetch(&self) {
+        self.current.key.prefetch();
+    }
     /// When the previous key must be erased.
     pub fn expiry(&self) -> Option<Instant> {
         self.previous.as_ref().map(|(_, at)| *at)

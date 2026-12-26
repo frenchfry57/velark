@@ -11,6 +11,7 @@ use crate::{
     shield::{Rebuild, Shield},
     wire::*,
 };
+use velark_sys::prefetch;
 
 /// Acknowledge at least once per this many ack-eliciting packets.
 const ACK_EVERY: u32 = 8;
@@ -1081,6 +1082,23 @@ impl Connection {
 
     // ---- receiving ----
 
+    /// Begin to load what every arriving packet needs.
+    pub fn prefetch(&self) {
+        prefetch(&self.window);
+        prefetch(&self.opener);
+        prefetch(&self.lookup);
+        prefetch(&self.reported);
+        prefetch(&self.rebuild);
+        prefetch(&self.recovery);
+        prefetch(&self.stats);
+    }
+    /// The same for what is found through that.
+    pub fn prefetch_more(&self) {
+        self.opener.prefetch();
+        if let Some(c) = self.channels.first() {
+            prefetch(c);
+        }
+    }
     /// Authenticate a packet. No state changes unless this succeeds.
     #[inline(always)]
     pub fn open<'a>(&mut self, now: Instant, packet: &'a mut [u8]) -> Option<&'a [u8]> {

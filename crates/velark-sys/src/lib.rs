@@ -7,6 +7,7 @@
 mod aes;
 mod erase;
 pub mod heap;
+mod prefetch;
 mod random;
 mod sha256;
 mod timer;
@@ -14,6 +15,7 @@ pub mod udp;
 
 pub use aes::Aes256Gcm;
 pub use erase::{Zeroize, Zeroizing};
+pub use prefetch::prefetch;
 pub use random::random;
 pub use sha256::{Hmac, expand};
 pub use timer::{FineTimer, wait_readable};

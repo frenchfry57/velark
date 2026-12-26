@@ -18,7 +18,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     time,
 };
-use velark_sys::{Zeroizing, random};
+use velark_sys::{Zeroizing, prefetch, random, udp::MOST_MESSAGES};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
@@ -654,6 +654,26 @@ impl Endpoint {
         sink: impl FnMut(Event<'_>),
     ) -> Option<usize> {
         self.receive_at(self.clock.read(now), from, datagram, out, sink)
+    }
+    /// Begin to load what these datagrams will need, which are about to be received. The
+    /// sessions of many peers do not fit into the cache together.
+    pub(crate) fn expect<'a>(&self, datagrams: impl Iterator<Item = &'a [u8]>) {
+        let mut sessions = [None; MOST_MESSAGES];
+        for (at, d) in sessions.iter_mut().zip(datagrams) {
+            if let [PKT_DATA | PKT_DATA_SHORT, a, b, c, d, ..] = *d {
+                *at = self
+                    .entries
+                    .get(ConnId(u32::from_be_bytes([a, b, c, d])).index());
+            }
+        }
+        // Each step reads what the one before began to load.
+        sessions.iter().flatten().for_each(|e| prefetch(*e));
+        let sessions = sessions.map(|e| match &e?.as_ref()?.kind {
+            Kind::Open(s) => Some(&s.conn),
+            Kind::Dialing(_) => None,
+        });
+        sessions.iter().flatten().for_each(|c| c.prefetch());
+        sessions.iter().flatten().for_each(|c| c.prefetch_more());
     }
     #[inline]
     pub(crate) fn receive_at(

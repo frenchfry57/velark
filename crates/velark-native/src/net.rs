@@ -472,7 +472,7 @@ pub use self::with_tokio::AsyncSocket;
 #[cfg(feature = "tokio")]
 mod with_tokio {
     use super::*;
-    use crate::batch::{self, Batch, try_transmit};
+    use crate::batch::{self, Batch, Step, try_transmit};
     use std::{future::Future, future::poll_fn, pin::Pin, task::Poll};
     use tokio::time::Sleep;
 
@@ -755,7 +755,11 @@ mod with_tokio {
                 batch,
                 ..
             } = self;
-            batch.receive(socket, |from, datagram| {
+            batch.receive(socket, |step| {
+                let (from, datagram) = match step {
+                    Step::Soon(datagrams) => return core.endpoint.expect(datagrams.first()),
+                    Step::Now(from, datagram) => (from, datagram),
+                };
                 let now = *now.get_or_insert_with(|| core.clock.now());
                 // The peer may be dialed by an address it does not answer from, such
                 // as the wildcard. The kernel already checked the source.

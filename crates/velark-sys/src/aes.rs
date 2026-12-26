@@ -78,6 +78,18 @@ impl Aes256Gcm {
             Kind::Soft(key) => soft::crypt::<SEAL>(key, nonce, aad, data),
         }
     }
+    /// Begin to load the key into the cache.
+    pub fn prefetch(&self) {
+        match &self.0 {
+            #[cfg(all(
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                target_endian = "little"
+            ))]
+            Kind::Hard(key) => crate::prefetch(&**key),
+            // Large, and slow for other reasons.
+            Kind::Soft(_) => {}
+        }
+    }
 }
 
 /// One key for each step, its bytes in order from the lowest.
