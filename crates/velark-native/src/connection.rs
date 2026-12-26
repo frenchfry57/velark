@@ -836,7 +836,9 @@ impl Connection {
         let mut segments = Segments::default();
         let (mut eliciting, mut lazy) = (false, false);
         let (mut covered, mut any_small) = (false, false);
-        if self.backlog.any() && (probe || self.recovery.can_send(now)) {
+        let free = probe || self.recovery.can_send(now);
+        let ahead = !free && self.overtakes() && self.recovery.can_overtake();
+        if self.backlog.any() && (free || ahead) {
             let channels = &mut self.channels;
             self.recovery.go_along(now, |s| {
                 if channels[s.channel as usize].lost(s.number, s.unit) {
@@ -851,7 +853,8 @@ impl Connection {
             }
             let mut large = PLAIN_END;
             let size = self.mtu.size();
-            if !cautious
+            if free
+                && !cautious
                 && (size > BASE_DATAGRAM || self.recovery.window() >= LARGE_AFTER * ORDINARY as u64)
             {
                 let share = (self.recovery.window() / LARGE_AFTER) as usize;
@@ -866,7 +869,11 @@ impl Connection {
             self.shield.begin();
             lazy = true;
             let mut left = self.backlog;
+            let first = left.first().map_or(0, |i| self.turns.equals[i].1);
             'fill: while let Some(i) = self.turns.next(&mut left) {
+                if ahead && i >= first.into() {
+                    break;
+                }
                 let c = &mut self.channels[i];
                 // A reliable segment loses nothing by sharing its fate with others.
                 w.end = match c.cfg.mode {
@@ -888,7 +895,9 @@ impl Connection {
                     };
                     let result = c.next_frame(now, &capacity, allow_parity, |d| {
                         let len = d.header_len(true) + d.payload.len();
-                        let fits = len <= w.room() && (!d.small() || len <= sum_room);
+                        let fits = len <= w.room()
+                            && (!d.small() || len <= sum_room)
+                            && (free || d.small());
                         if fits {
                             d.write(&mut w, true);
                             small = d.small();
@@ -1623,5 +1632,13 @@ mod replan {
             assert!(c.due() <= c.next_timeout(), "after {i} steps");
             c.sooner(remembered);
         }
+    }
+}
+impl Connection {
+    /// Something waits, and less important data as well.
+    fn overtakes(&self) -> bool {
+        self.backlog
+            .first()
+            .is_some_and(|i| self.backlog.any_from(self.turns.equals[i].1.into()))
     }
 }

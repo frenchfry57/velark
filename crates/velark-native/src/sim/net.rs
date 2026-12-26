@@ -439,3 +439,9 @@ impl Reno {
         self.window = 2.0;
     }
 }
+impl Net {
+    /// How long a packet of this direction would wait in the queue now.
+    pub fn backlog(&self, way: usize) -> Duration {
+        self.busy[way].saturating_duration_since(self.now)
+    }
+}

@@ -1,0 +1,23 @@
+name: Queue
+on:
+  push:
+    branches: [bench/queue]
+permissions:
+  contents: read
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    name: part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --release -p velark-native --lib --no-run 2>&1 | tail -3
+      - run: bash .github/bench/run.sh ${{ matrix.part }}

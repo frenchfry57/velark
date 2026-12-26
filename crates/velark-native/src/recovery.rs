@@ -876,18 +876,23 @@ impl Recovery {
     fn follow_a_slower_line(&mut self, now: Instant, next_pn: u64) {
         let (since, bytes) = self.lately;
         let took = now.saturating_duration_since(since);
-        if took < COLLAPSE || bytes < 8 * MTU {
+        let hurried = self.target(now) < DELAY_TARGET;
+        let (time, wait, slower, cut, extra) = match hurried {
+            true => (ms(K.time), ms(K.queue), K.slower, K.cut, ms(K.extra)),
+            false => (COLLAPSE, COLLAPSE, SLOWER, 2.0, DEEP),
+        };
+        if took < time || bytes < 8 * MTU {
             return;
         }
         self.lately = (now, 0);
         let rate = bytes as f64 / took.as_secs_f64();
         let least = self.recent.iter().min().copied().unwrap_or_default();
-        let holds = (rate * (self.min_rtt.0 + DEEP).as_secs_f64()) as u64;
+        let holds = (rate * (self.min_rtt.0 + extra).as_secs_f64()) as u64;
         let holds = holds.max(INITIAL_WINDOW);
         if self.samples < 8
-            || least <= self.min_rtt.0 + self.reorder + COLLAPSE
-            || rate > self.arrival.max(self.earlier) * SLOWER
-            || holds * 2 > self.window
+            || least <= self.min_rtt.0 + self.reorder + wait
+            || rate > self.arrival.max(self.earlier) * slower
+            || holds as f64 * cut > self.window as f64
             || self.contended(now)
             || self.largest_acked.is_none_or(|pn| pn < self.followed)
         {
@@ -981,7 +986,7 @@ impl Recovery {
     fn target(&self, now: Instant) -> Duration {
         let recent = |t: Instant| now.saturating_duration_since(t) < HURRY;
         match self.hurried.is_some_and(recent) {
-            true => HURRIED_TARGET,
+            true => ms(K.hurried),
             false => DELAY_TARGET,
         }
     }
@@ -1965,5 +1970,67 @@ mod tests {
                 assert!((0.9..1.1).contains(&ratio), "{size}, {tight}: {ratio}");
             }
         }
+    }
+}
+/// Temporary: numbers to try from the environment.
+pub(crate) struct Knobs {
+    pub ahead: f64,
+    pub time: f64,
+    pub slower: f64,
+    pub queue: f64,
+    pub cut: f64,
+    pub extra: f64,
+    pub hurried: f64,
+}
+pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
+    let get = |name: &str, default: f64| {
+        std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
+    };
+    Knobs {
+        ahead: get("K_AHEAD", -1.0),
+        time: get("K_TIME", 50.0),
+        slower: get("K_SLOWER", 0.4),
+        queue: get("K_QUEUE", 50.0),
+        cut: get("K_CUT", 2.0),
+        extra: get("K_EXTRA", 10.0),
+        hurried: get("K_HURRIED", 10.0),
+    }
+});
+fn ms(x: f64) -> Duration {
+    Duration::from_secs_f64(x / 1e3)
+}
+impl Recovery {
+    pub fn can_overtake(&self) -> bool {
+        K.ahead >= 0.0
+            && self.timeouts == 0
+            && self.has_room()
+            && self.in_flight + MTU <= self.window + (K.ahead * MTU as f64) as u64
+    }
+    #[cfg(test)]
+    pub fn state(&self, now: Instant) -> String {
+        let q = self.recent.iter().min().copied().unwrap_or_default();
+        format!(
+            "win {:4} fly {:4} thr {:4} q {:5.1} arr {:5.1} ear {:5.1} min {:5.1} {}{}{}{} empty {}",
+            self.window / 1000,
+            self.in_flight / 1000,
+            self.threshold.min(9_999_000) / 1000,
+            q.saturating_sub(self.min_rtt.0).as_secs_f64() * 1e3,
+            self.arrival * 8e-6,
+            self.earlier * 8e-6,
+            self.min_rtt.0.as_secs_f64() * 1e3,
+            if self.drain.is_some_and(|d| !d.refresh) {
+                "D"
+            } else {
+                "-"
+            },
+            if self.drain.is_some_and(|d| d.refresh) {
+                "R"
+            } else {
+                "-"
+            },
+            if self.contended(now) { "C" } else { "-" },
+            if self.cubic.is_some() { "c" } else { "-" },
+            self.empty
+        )
     }
 }

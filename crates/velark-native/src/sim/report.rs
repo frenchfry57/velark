@@ -1350,3 +1350,253 @@ fn report_outages() {
         )
     });
 }
+
+/// How the rate of a line moves: factors that take turns, each for so many ms, or a random
+/// walk with a step as often, which differs from seed to seed.
+#[derive(Clone, Copy)]
+enum Move {
+    Turns(&'static [f64], u32),
+    Walk(u32),
+}
+const MOVES: [(&str, Move); 6] = [
+    ("steady", Move::Turns(&[1.0], 1000)),
+    ("swing 1 s", Move::Turns(&[1.0, 0.5, 1.0, 1.5], 1000)),
+    ("swing 0.3 s", Move::Turns(&[1.0, 0.5, 1.0, 1.5], 300)),
+    ("1/4, 1 for 3 s", Move::Turns(&[0.25, 1.0], 3000)),
+    ("walk 0.2 s", Move::Walk(200)),
+    ("walk 1 s", Move::Walk(1000)),
+];
+/// As `beside_bulk`, with 99.9 % as well. `rival` adds a CUBIC flow, whose rate comes last.
+fn moving(link: Link, movement: Move, seed: u64, rival: bool, trace: bool) -> [f64; 5] {
+    let channels = [
+        ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+        ChannelConfig::reliable(2).priority(0),
+    ];
+    let mut net = Net::new(&channels, link, seed);
+    let sink = rival.then(|| net.add_rival(true));
+    let mut walk = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+    (0..8).for_each(|_| _ = walk.next());
+    let mut factor: f64 = 1.0;
+    let (mut i, mut sent, mut could, mut sunk) = (0, vec![], 0.0, 0);
+    let mut lines = vec![];
+    for step in 0..4000u32 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        match movement {
+            Move::Turns(parts, every) => factor = parts[(step * 10 / every) as usize % parts.len()],
+            Move::Walk(every) if step * 10 % every == 0 => {
+                // Between a fifth and twice the usual rate, and drawn back to it.
+                let push = (walk.unit() - 0.5) * 1.6;
+                factor = (factor.ln() * 0.8 + push).exp().clamp(0.2, 2.0);
+            }
+            Move::Walk(_) => {}
+        }
+        net.link.rate = link.rate.map(|r| r * factor);
+        if step == 500 {
+            sunk = sink.map_or(0, |s| net.sunk(s));
+        }
+        could += if step >= 500 { factor / 3500.0 } else { 0.0 };
+        if step % 2 == 0 {
+            if trace {
+                let now = net.now;
+                let wait = net.backlog(0).as_secs_f64() * 1e3;
+                lines.push(format!(
+                    "{factor:4.2} line {wait:6.1} {}",
+                    net.conn(0).recovery.state(now)
+                ));
+            }
+            net.send(0, 2, &numbered(sent.len() as u32, 40));
+            sent.push(net.now);
+        }
+        net.run_for(10 * MS);
+    }
+    let from = net.start + 5000 * MS;
+    let late = |m: &Got| {
+        let took = m.at.saturating_duration_since(sent[m.number as usize]);
+        took.saturating_sub(link.delay).as_secs_f64() * 1e3
+    };
+    if trace {
+        for m in net.inbox[1].iter().filter(|m| m.channel == 2) {
+            if (400..1300).contains(&m.number) {
+                println!(
+                    "{:6} late {:6.1} {}",
+                    m.number * 20,
+                    late(m),
+                    lines[m.number as usize]
+                );
+            }
+        }
+    }
+    let (small, large): (Vec<_>, Vec<_>) = net.inbox[1]
+        .iter()
+        .filter(|m| m.at >= from)
+        .partition(|m| m.channel == 2);
+    let mut late: Vec<_> = small.into_iter().map(late).collect();
+    late.sort_by(f64::total_cmp);
+    let bytes: usize = large.iter().map(|m| m.len).sum();
+    let at = |part: f64| late[(late.len() as f64 * part) as usize];
+    let line = link.rate.unwrap() * could * 35.0;
+    [
+        bytes as f64 / line * 100.0,
+        at(0.5),
+        at(0.99),
+        at(0.999),
+        sink.map_or(0.0, |s| (net.sunk(s) - sunk) as f64 / line * 100.0),
+    ]
+}
+fn number_from(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |s| s.parse().unwrap())
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_moving() {
+    let seeds = number_from("SEEDS", 8);
+    let mut rows = vec![];
+    let lines = [
+        (5.0, 40),
+        (20.0, 20),
+        (50.0, 40),
+        (50.0, 150),
+        (100.0, 10),
+        (10.0, 80),
+        (2.0, 60),
+        (30.0, 60),
+    ];
+    for (rate, rtt) in lines {
+        for (name, movement) in MOVES {
+            for (jitter, loss) in [(0, 0.0), (10, 1.0)] {
+                let name = format!("{rate:3}/{rtt:3} j{jitter:2} l{loss} {name:14}");
+                rows.push((name, (rate, rtt, jitter, loss, movement)));
+            }
+        }
+    }
+    print_rows(&rows, |name, &(rate, rtt, jitter, loss, movement)| {
+        let runs: Vec<_> = (1..=seeds)
+            .map(|seed| {
+                let link = Link {
+                    // Slightly different lines, or all would do the same.
+                    rate: Some(rate / 8.0 * 1e6 * (0.95 + 0.0125 * (seed % 8) as f64)),
+                    queue: 300 * MS,
+                    jitter: jitter * MS,
+                    loss: Loss::Random(loss),
+                    ..Link::clean(rtt * MS / 2)
+                };
+                moving(link, movement, seed, false, false)
+            })
+            .collect();
+        let mean = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>() / runs.len() as f64;
+        let most = runs.iter().map(|r| r[2]).fold(0.0, f64::max);
+        format!(
+            "{name} | {:5.1} | {:6.1} | {:6.1} | {most:6.1} | {:6.1}",
+            mean(0),
+            mean(1),
+            mean(2),
+            mean(3)
+        )
+    });
+}
+#[test]
+#[ignore = "benchmark"]
+fn report_trace() {
+    let link = Link {
+        rate: Some(number_from("T_RATE", 5) as f64 * 125e3),
+        queue: 300 * MS,
+        ..Link::clean(MS * number_from("T_RTT", 40) as u32 / 2)
+    };
+    let movement = MOVES[number_from("T_MOVE", 1) as usize].1;
+    println!(
+        "{:?}",
+        moving(link, movement, number_from("T_SEED", 1), false, true)
+    );
+}
+/// Next to somebody else: ours and the rival's share in percent, and how late small ones are.
+#[test]
+#[ignore = "benchmark"]
+fn report_next_to() {
+    let mut rows = vec![];
+    for (rate, rtt) in [(50.0, 40), (20.0, 20), (20.0, 80), (50.0, 100), (10.0, 40)] {
+        for queue in [30, 100, 300] {
+            for (name, movement) in [MOVES[0], MOVES[1]] {
+                let name = format!("{rate:3}/{rtt:3} q{queue:3} {name:10}");
+                rows.push((name, (rate, rtt, queue, movement)));
+            }
+        }
+    }
+    print_rows(&rows, |name, &(rate, rtt, queue, movement)| {
+        let runs = [1, 2, 3, 4, 5, 6].map(|seed| {
+            let link = Link {
+                rate: Some(rate / 8.0 * 1e6 * (0.95 + 0.0125 * seed as f64)),
+                queue: queue * MS,
+                ..Link::clean(rtt * MS / 2)
+            };
+            moving(link, movement, seed, true, false)
+        });
+        let mean = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>() / runs.len() as f64;
+        format!(
+            "{name} | {:5.1} | {:5.1} | {:6.1} | {:6.1}",
+            mean(0),
+            mean(4),
+            mean(1),
+            mean(2)
+        )
+    });
+}
+/// Two of ours at one line: the first with small messages as well, or both without.
+#[test]
+#[ignore = "benchmark"]
+fn report_two() {
+    let mut rows = vec![];
+    for (rate, rtt) in [(50.0, 40), (20.0, 20), (20.0, 80), (50.0, 100), (10.0, 40)] {
+        for (move_name, movement) in [MOVES[0], MOVES[1]] {
+            for mixed in [false, true] {
+                let kind = if mixed { "mixed+bulk" } else { "bulk+bulk" };
+                let name = format!("{rate:3}/{rtt:3} {move_name:10} {kind:10}");
+                rows.push((name, (rate, rtt, movement, mixed)));
+            }
+        }
+    }
+    print_rows(&rows, |name, &(rate, rtt, movement, mixed)| {
+        let runs = [1, 2, 3, 4, 5, 6].map(|seed| {
+            let base = rate / 8.0 * 1e6 * (0.95 + 0.0125 * seed as f64);
+            let link = Link {
+                rate: Some(base),
+                queue: 300 * MS,
+                ..Link::clean(rtt * MS / 2)
+            };
+            let channels = [
+                ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+                ChannelConfig::reliable(2).priority(0),
+            ];
+            let mut net = Net::new(&channels, link, seed);
+            net.add_pair(&channels, seed + 100);
+            let mut n = [0; 3];
+            let Move::Turns(parts, every) = movement else {
+                panic!()
+            };
+            for step in 0..6000u32 {
+                net.link.rate = Some(base * parts[(step * 10 / every) as usize % parts.len()]);
+                while net.send(0, 1, &numbered(n[0], 1100)) {
+                    n[0] += 1;
+                }
+                while step >= 200 && net.send(2, 1, &numbered(n[1], 1100)) {
+                    n[1] += 1;
+                }
+                if mixed && step % 2 == 0 {
+                    net.send(0, 2, &numbered(n[2], 40));
+                    n[2] += 1;
+                }
+                net.run_for(10 * MS);
+            }
+            let from = net.start + 10_000 * MS;
+            [1, 3].map(|end| {
+                let got = net.inbox[end]
+                    .iter()
+                    .filter(|m| m.at >= from && m.channel == 1);
+                got.map(|m| m.len).sum::<usize>() as f64 / (base * 50.0) * 100.0
+            })
+        });
+        let mean = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>() / runs.len() as f64;
+        format!("{name} | {:5.1} | {:5.1}", mean(0), mean(1))
+    });
+}

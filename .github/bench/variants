@@ -1,0 +1,10 @@
+0 report_moving base SEEDS=8
+1 report_trace t5 T_RATE=5 T_RTT=40
+1 report_trace t50 T_RATE=50 T_RTT=40
+1 report_trace t150 T_RATE=50 T_RTT=150
+1 report_moving ahead5 K_AHEAD=5
+2 report_moving fast K_TIME=20 K_SLOWER=0.8 K_QUEUE=12 K_CUT=1.2 K_EXTRA=5
+2 report_next_to base X=1
+3 report_moving both K_AHEAD=5 K_TIME=20 K_SLOWER=0.8 K_QUEUE=12 K_CUT=1.2 K_EXTRA=5
+3 report_two base X=1
+3 report_next_to both K_AHEAD=5 K_TIME=20 K_SLOWER=0.8 K_QUEUE=12 K_CUT=1.2 K_EXTRA=5

@@ -30,6 +30,7 @@ mod handshake;
 mod mtu;
 pub mod net;
 mod noise;
+#[allow(dead_code)]
 mod recovery;
 mod repair;
 mod replay;
