@@ -1,0 +1,26 @@
+name: Measure
+on:
+  push:
+    branches: [bench/engine-2]
+permissions:
+  contents: read
+jobs:
+  aes:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --locked --release -p velark-sys
+      - run: cargo +stable build --locked --release -p velark-sys --example aes
+      - run: grep -m1 'model name' /proc/cpuinfo || true
+        shell: bash
+      - run: target/release/examples/aes; target/release/examples/aes
+        shell: bash
