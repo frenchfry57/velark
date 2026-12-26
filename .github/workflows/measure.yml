@@ -10,8 +10,8 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        ref: [native/own-aes, review/control]
-        report: [report_loss, report_sharing, report_games, report_lines, report_joining, report_beside_bulk, report_changes, report_drops]
+        ref: [bench/only-250, bench/only-252, bench/only-253, bench/only-255]
+        report: [report_beside_bulk, report_drops]
     name: ${{ matrix.ref }} ${{ matrix.report }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
