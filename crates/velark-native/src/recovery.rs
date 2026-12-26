@@ -1159,7 +1159,7 @@ impl Recovery {
                 // It is ours, whatever it looked like before.
                 self.contended = None;
                 self.cubic = None;
-            } else if queue > d.queue / 2 {
+            } else if queue > (d.queue / 2).max(DELAY_TARGET / 2) {
                 // It is not our queue. Holding back would only starve us.
                 self.contended = Some(now);
                 if self.cubic.is_some() && queue + DELAY_TARGET < d.queue {
@@ -1173,7 +1173,7 @@ impl Recovery {
                 // Go on once, as anybody would who only looks at losses. The usual growth
                 // takes minutes from there.
                 let recent = |t: Instant| now.saturating_duration_since(t) < CONTENDED;
-                if self.slowed.take().is_some_and(recent) {
+                if self.slowed.take().is_some_and(recent) && self.target(now) == DELAY_TARGET {
                     self.threshold = u64::MAX;
                 }
                 let start = Cubic::new(now, self.window, self.window, queue);
