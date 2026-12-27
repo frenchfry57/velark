@@ -1,0 +1,46 @@
+name: Soak rough
+on:
+  push:
+    branches: [bench/soak-rough]
+permissions:
+  contents: read
+jobs:
+  rough:
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        crate: [kit]
+        loss:
+          - "delay 20ms 15ms loss 10%"
+          - "delay 10ms"
+          - "delay 10ms duplicate 10%"
+          - "delay 10ms reorder 30%"
+          - "delay 10ms corrupt 1%"
+          - "delay 10ms duplicate 10% reorder 30% corrupt 1%"
+          - "delay 80ms 5ms loss gemodel 0.5% 20% 100% 0%"
+          - "none"
+    name: ${{ matrix.crate }} ${{ matrix.loss }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --locked --release -p velark-${{ matrix.crate }} --example soak
+      - if: matrix.loss != 'none'
+        run: |
+          sudo modprobe sch_netem || { sudo apt-get update -q >/dev/null; sudo apt-get install -y -q linux-modules-extra-$(uname -r) >/dev/null; sudo modprobe sch_netem; }
+          case '${{ matrix.loss }}' in *limit*) l= ;; *) l='limit 100000' ;; esac
+          sudo tc qdisc add dev lo root netem $l ${{ matrix.loss }}
+          tc qdisc show dev lo
+      # Without netem: more than the machine can do.
+      - run: |
+          set +e
+          case '${{ matrix.loss }}' in none) n=100 ;; *rate*) n=12 ;; *) n=24 ;; esac
+          target/release/examples/soak 5 $n 5 77 > log 2>&1; code=$?
+          grep -v 'could not connect' log | tail -n 260
+          echo "clients that could not connect: $(grep -c 'could not connect' log)"
+          tc -s qdisc show dev lo
+          exit $code
