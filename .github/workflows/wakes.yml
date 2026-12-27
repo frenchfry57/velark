@@ -5,17 +5,11 @@ on:
 permissions:
   contents: read
 env:
-  BASE: origin/bench/wakes-base
   NEW: origin/kit/fewer-wakes
 jobs:
-  members:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    name: members ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+  beside:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,23 +18,11 @@ jobs:
       - run: |
           rustup toolchain install stable --profile minimal
           sudo apt-get update -q >/dev/null; sudo apt-get install -yq strace >/dev/null
-          cp bench/prepare.sh ..
-          for v in base=$BASE new=$NEW; do
-            bash ../prepare.sh ${v#*=}
-            cargo +stable build --release -p velark-kit --example latency 2>&1 | grep -E '^error|Finished' -A12
-            cp target/release/examples/latency ../latency-${v%%=*}
-            sed -i -e 's/^const WAYS: .*/const WAYS: [Way; 1] = [Way::One];/' -e 's/^const MEMBERS: .*/const MEMBERS: [usize; 1] = [100];/' crates/velark-kit/examples/latency.rs
-            cargo +stable build --release -p velark-kit --example latency 2>&1 | grep -E '^error|Finished' -A12
-            cp target/release/examples/latency ../one-${v%%=*}
-          done
-      - name: measure
-        run: |
-          cd ..; lscpu | grep 'Model name'
-          for i in 1 2 3 4 5 6 7 8 9 10; do for v in base new; do echo "## $i $v latency"; ./latency-$v 20000 members; done; done
-          for i in 1 2 3; do for v in base new; do echo "## $i $v latency"; ./latency-$v 20000 trips; done; done
-          for v in base new; do
-            rm -f t.*; strace -ff -o t ./one-$v 4000 members | tail -n 1
-            for t in t.*; do echo "$(wc -l < $t) $t"; done | sort -rn | head -2 | while read -r _ t; do
-              echo "## $v calls of $t"; sed 's/(.*//' $t | sort | uniq -c | sort -rn | head -7
-            done
-          done
+          cp bench/prepare.sh ..; bash ../prepare.sh $NEW
+          sed -i -e 's/^const WAYS: .*/const WAYS: [Way; 1] = [Way::Beside];/' crates/velark-kit/examples/latency.rs
+          cargo +stable build --release -p velark-kit --example latency 2>&1 | grep -E '^error|Finished' -A12
+          cd ..; cp velark/target/release/examples/latency beside
+          ./beside 20000 trips
+          strace -f -r -o q ./beside 2000 trips | head -4
+          for t in $(cut -d' ' -f1 q | sort -u); do echo "$t: $(grep "^$t " q | sed 's/^[0-9]* *[0-9.]* //; s/(.*//' | grep -v resumed | sort | uniq -c | sort -rn | head -5 | tr '\n' ' ')"; done
+          sed -n '12000,12110p' q | cut -c1-120
