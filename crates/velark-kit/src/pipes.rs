@@ -59,7 +59,7 @@ const POLL: Duration = Duration::from_millis(50);
 
 const FIRST_WINDOW: usize = 64 * 1024;
 const LEAST_WINDOW: usize = 48 * 1024;
-/// The engine queues 1 MiB for this channel.
+/// `wire::channels` lets the engine hold more than this.
 pub(crate) const MOST_WINDOW: usize = 640 * 1024;
 /// Waiting that is no reason to send less, and waiting that is.
 const PROMPT: Duration = Duration::from_millis(60);

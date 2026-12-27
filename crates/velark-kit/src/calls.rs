@@ -41,8 +41,8 @@ const NOT_RUN: u8 = 2;
 /// The application let go of the call, after it may have acted on it.
 const DROPPED: u8 = 3;
 
-/// Bytes that may be on their way. Well below the 256 KiB that the engine queues.
-const WINDOW: usize = 150_000;
+/// Bytes that may be on their way.
+pub(crate) const WINDOW: usize = 150_000;
 /// How much arrives before we say so. `WINDOW` less this must hold the largest message.
 const SEEN_EVERY: usize = 16 * 1024;
 /// Tiny messages count as this much, because the engine limits their number too.
