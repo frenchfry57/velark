@@ -1,0 +1,37 @@
+name: Soak second
+on:
+  push:
+    branches: [bench/soak-second-kit]
+permissions:
+  contents: read
+jobs:
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        crate: [kit]
+        link: [none, light]
+        minutes: ["60"]
+        include:
+          - { os: ubuntu-latest, crate: kit, link: heavy, minutes: "10" }
+          - { os: ubuntu-latest, crate: kit, link: early, minutes: "10" }
+    name: ${{ matrix.crate }} ${{ matrix.os }} ${{ matrix.link }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --locked --release -p velark-${{ matrix.crate }} --example soak
+      - if: matrix.link != 'none'
+        run: |
+          sudo modprobe sch_netem || { sudo apt-get update -q >/dev/null; sudo apt-get install -y -q linux-modules-extra-$(uname -r) >/dev/null; sudo modprobe sch_netem; }
+          case ${{ matrix.link }} in light) l="delay 10ms 3ms loss 1%" ;; heavy) l="delay 20ms 15ms loss 10%" ;; early) l="delay 10ms reorder 30%" ;; esac
+          sudo tc qdisc add dev lo root netem limit 100000 $l; tc qdisc show dev lo
+      - run: |
+          set +e
+          lscpu | grep 'Model name'
+          target/release/examples/soak ${{ matrix.minutes }} ${{ matrix.minutes == '10' && '24 5 77' || '48 10 78' }} > log 2>&1; code=$?
+          tail -n 260 log; exit $code
