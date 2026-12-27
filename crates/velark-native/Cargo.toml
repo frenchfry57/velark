@@ -38,6 +38,10 @@ name = "memory"
 # Its tests assert the bounds that it measures.
 test = true
 
+[[example]]
+name = "soak"
+required-features = ["tokio"]
+
 [[test]]
 name = "ipv6"
 required-features = ["tokio"]
