@@ -1,0 +1,30 @@
+name: Lint
+on:
+  push:
+    branches: [bench/release-api]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo +stable fmt --all --check
+      - if: always()
+        run: cargo +stable clippy --locked --workspace --all-targets --all-features --keep-going -- -D warnings
+      - if: always()
+        run: cargo +stable clippy --locked -p velark-native --all-targets --no-default-features -- -D warnings
+      - if: always()
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +stable doc --locked --workspace --no-deps --all-features
+      - if: always()
+        run: cargo +stable test --locked --doc -p velark-kit -p velark-native
+      - if: always()
+        run: cargo +stable publish --locked --workspace --dry-run
+      - if: always()
+        run: cargo +stable test --locked -p velark-c --all-features
