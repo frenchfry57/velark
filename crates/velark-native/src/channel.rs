@@ -407,12 +407,13 @@ impl Channel {
             return;
         }
         let lifetime = Path::lifetime(self.cfg.max_age.map(Into::into));
-        let (useful, mut rate) = (path.horizon(lifetime), thinned.rate(lifetime, interval));
+        let useful = path.horizon(lifetime);
         let latest = (self.cfg.mode == Mode::Latest).then_some(self.cfg.id);
-        if latest.is_some() && rate > 0.0 {
+        let mut rate = match latest {
+            None => thinned.rate(lifetime, interval),
             // Only the packets until the next message can help.
-            rate = 1.0;
-        }
+            Some(_) => f32::from(u8::from(thinned.needs_sums(lifetime))),
+        };
         if few && rate > 0.0 {
             rate = rate.max(1.0);
         }
