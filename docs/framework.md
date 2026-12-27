@@ -90,6 +90,9 @@ declares these for every session. Applications do not use the engine's channels 
 | 7 | reliable | 192 | Pipes, only with a peer that has feature bit 2 |
 | 8 | unordered, 150 ms | 40 | Frames of data, only with a peer that has feature bit 3 |
 
+* **Voice comes first, but not at any price.** Where voices alone are more than the line can
+  carry, calls and room messages still get at least about one packet in nine each. The other
+  channels wait.
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
 * **Calls and room messages take turns,** since they have the same priority. A client that keeps

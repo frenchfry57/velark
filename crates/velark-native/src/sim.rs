@@ -667,6 +667,50 @@ fn packets_that_come_very_late_are_not_taken_for_lost() {
 }
 
 #[test]
+fn a_channel_with_patience_gets_its_share_of_a_line_that_is_too_slow() {
+    // What channels 1 to 4 get out of a line that voice alone could fill, in bytes.
+    let shares = |patience: [u8; 2]| {
+        let link = Link {
+            rate: Some(100e3),
+            queue: 50 * MS,
+            ..Link::clean(10 * MS)
+        };
+        let channels = [
+            ChannelConfig::unordered(1)
+                .max_age((150 * MS).into())
+                .priority(0),
+            ChannelConfig::reliable(2).priority(1).patience(patience[0]),
+            ChannelConfig::reliable(3).priority(2).patience(patience[1]),
+            ChannelConfig::reliable(4).priority(3),
+        ];
+        let mut net = Net::new(&channels, link, 5);
+        for i in 0..1000 {
+            net.send(0, 1, &numbered(i, 1100));
+            net.send(0, 1, &numbered(i, 1100));
+            for channel in 2..=4 {
+                while net.send(0, channel, &numbered(i, 1100)) {}
+            }
+            net.run_for(10 * MS);
+        }
+        [1, 2, 3, 4].map(|channel| -> usize {
+            let of = net.inbox[1].iter().filter(|m| m.channel == channel);
+            of.map(|m| m.len).sum()
+        })
+    };
+    let strict = shares([0, 0]);
+    let rest: usize = strict[1..].iter().sum();
+    assert!(rest * 50 < strict[0], "a lower priority waits: {strict:?}");
+    let [voice, second, third, last] = shares([9, 9]);
+    // One packet in ten or eleven each.
+    for share in [second, third] {
+        let part = share as f64 / (voice + second + third) as f64;
+        assert!((0.07..0.13).contains(&part), "{part}");
+    }
+    assert!(last * 50 < voice, "it has no patience, so it waits: {last}");
+    assert!(voice * 4 > strict[0] * 3, "{voice} of {}", strict[0]);
+}
+
+#[test]
 fn a_blackout_ends_quickly_once_the_link_is_back() {
     let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
     net.send(0, 1, &numbered(0, 100));

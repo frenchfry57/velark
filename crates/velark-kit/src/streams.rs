@@ -2006,7 +2006,7 @@ mod tests {
     use crate::{
         Identity, Node,
         jitter::MAX_DELAY,
-        sim::{Link, World},
+        sim::{Link, Pipe, World},
     };
     use velark_native::PublicKey;
 
@@ -2539,6 +2539,44 @@ mod tests {
         .unwrap();
         call.run(Duration::from_secs(1));
         assert_eq!(call.w.nodes[0].hub.sessions(), 1);
+    }
+
+    #[test]
+    fn calls_get_through_when_voice_is_more_than_the_line_carries() {
+        let mut call = Call::new(1, 1, Link::good());
+        // Voice is 20 kB/s without any headers.
+        call.w.nodes[1].up = Some(Pipe::new(17_000, 8_000));
+        let (id, over) = call.open(1, StreamKind::Voice);
+        let (begun, limit) = (call.w.now, Duration::from_secs(100));
+        for i in 0..1000 {
+            let captured = i * 20 * MS;
+            call.with(1, |s, now, out| {
+                let meta = (i, captured.as_micros() as u64, None);
+                s.send(now, id, &over, meta, &[7; 400], out);
+            });
+            if i % 25 == 0 {
+                // Too long for what the voices leave in a packet.
+                let mut body = i.to_be_bytes().to_vec();
+                body.resize(500, 0);
+                let now = call.w.now;
+                call.w.nodes[1].hub.with(now, |p, now, out| {
+                    let answer = p.calls.start(now, None, 1, &body, now + limit, out);
+                    drop(answer.unwrap());
+                });
+            }
+            call.run(20 * MS);
+        }
+        let took = call.heard[0].iter().filter_map(|(at, e)| match e {
+            Event::Call(c) => {
+                let i = u32::from_be_bytes(c.body()[..4].try_into().unwrap());
+                Some(*at - (begun + i * 20 * MS))
+            }
+            _ => None,
+        });
+        let took: Vec<_> = took.collect();
+        assert!(took.len() >= 38, "only {} of 40 came", took.len());
+        let slowest = *took.iter().max().unwrap();
+        assert!(slowest < Duration::from_secs(2), "{slowest:?}");
     }
 
     /// Two legs of 20 ms each.
