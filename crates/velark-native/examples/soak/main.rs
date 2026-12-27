@@ -12,19 +12,25 @@
 //! After each round all are gone, and what the server still holds then must not grow.
 //!
 //! Loopback loses nothing by itself. For loss and delay put `netem` on the interface.
+
+mod measure;
+
+use measure::{
+    Error, MS, Present, Promise, Rng, SECOND, Seen, Watch, arguments, field, lock, runtime,
+};
 use std::{
     collections::HashMap,
     io::ErrorKind,
     net::{SocketAddr, UdpSocket},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex,
         atomic::{
-            AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicU8, AtomicU64,
             Ordering::{Relaxed, SeqCst},
         },
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use velark_native::{
     ChannelConfig, CloseReason, Config, ConnId, Event, Identity, PublicKey, ResumeToken,
@@ -35,10 +41,6 @@ use velark_sys::heap::{Counting, heap};
 #[global_allocator]
 static HEAP: Counting = Counting;
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
-
-const MS: u64 = 1000;
-const SECOND: u64 = 1000 * MS;
 /// Short, so that those who vanish are gone soon.
 const IDLE: u64 = 5 * SECOND;
 /// Time for whatever was sent to arrive before a session ends in an orderly way.
@@ -48,17 +50,6 @@ const LEFT: u16 = 3;
 
 // ---- the traffic ----
 
-#[derive(Clone, Copy, PartialEq)]
-enum Promise {
-    /// Never older than what came before.
-    Newest,
-    /// At most once.
-    Once,
-    /// Exactly once, in any order.
-    All,
-    /// Exactly once and in order.
-    InOrder,
-}
 struct Class {
     name: &'static str,
     promise: Promise,
@@ -84,8 +75,6 @@ const EVENTS: usize = 2;
 const FILES: usize = 5;
 /// Every so many video frames is a key frame, which is larger.
 const KEY_FRAME: u64 = 60;
-/// Session, number, time of sending and length.
-const HEAD: usize = 32;
 
 fn channels() -> Vec<ChannelConfig> {
     let age = |class: usize| Duration::from_micros(CLASSES[class].late);
@@ -99,76 +88,18 @@ fn channels() -> Vec<ChannelConfig> {
     ]
 }
 
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64) -> Self {
-        let mut rng = Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        rng.next();
-        rng
-    }
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn between(&mut self, from: u64, to: u64) -> u64 {
-        from + (self.next() >> 8) % (to - from).max(1)
-    }
-}
-
 /// Fill `out` with a message whose every byte the receiver can check.
 fn write(out: &mut Vec<u8>, session: u64, way: usize, class: usize, number: u64, at: u64) {
-    let mut rng = Rng::new(session ^ number << 8 ^ (class as u64) << 4 ^ way as u64);
+    let seed = session ^ number << 8 ^ (class as u64) << 4 ^ way as u64;
     let (from, to) = CLASSES[class].size;
-    let mut len = rng.between(from, to) as usize;
+    let mut len = Rng::new(seed ^ 1 << 63).between(from, to);
     if CLASSES[class].name == "video" && number.is_multiple_of(KEY_FRAME) {
         len += 40_000;
     }
-    out.clear();
-    for n in [session, number, at, len as u64] {
-        out.extend(n.to_be_bytes());
-    }
-    while out.len() < len {
-        out.extend(rng.next().to_be_bytes());
-    }
-    out.truncate(len.max(HEAD));
-}
-fn field(message: &[u8], i: usize) -> Option<u64> {
-    let bytes = message.get(8 * i..8 * i + 8)?;
-    Some(u64::from_be_bytes(bytes.try_into().ok()?))
+    measure::write(out, &[session, number, at, len], seed, len as usize);
 }
 
 // ---- what all threads share ----
-
-/// Counts of delays in steps of about 3 %, without a limit on how many.
-struct Delays(Vec<AtomicU64>);
-impl Delays {
-    fn new() -> Self {
-        Self((0..1280).map(|_| AtomicU64::new(0)).collect())
-    }
-    fn add(&self, micros: u64) {
-        let shift = (63 - micros.max(1).leading_zeros()).saturating_sub(5);
-        let i = shift as usize * 32 + (micros >> shift) as usize;
-        self.0[i.min(self.0.len() - 1)].fetch_add(1, Relaxed);
-    }
-    fn counts(&self) -> Vec<u64> {
-        self.0.iter().map(|n| n.load(Relaxed)).collect()
-    }
-}
-/// The delay in milliseconds that this share of the messages stayed below.
-fn below(counts: &[u64], share: f64) -> f64 {
-    let all: u64 = counts.iter().sum();
-    let mut left = (all as f64 * share).ceil() as u64;
-    for (i, n) in counts.iter().enumerate() {
-        if *n >= left && all > 0 {
-            let shift = (i / 32).saturating_sub(1);
-            return (((i - shift * 32 + 1) << shift) - 1) as f64 / 1000.0;
-        }
-        left -= n;
-    }
-    0.0
-}
 
 const TALKING: u8 = 0;
 const LEAVES: u8 = 1;
@@ -207,7 +138,10 @@ impl Ledger {
         let mut missing = vec![];
         for (way, name) in ["up", "down"].into_iter().enumerate() {
             for (i, class) in CLASSES.iter().enumerate() {
-                let (sent, got) = (self.sent[way][i].load(SeqCst), self.got[way][i].load(SeqCst));
+                let (sent, got) = (
+                    self.sent[way][i].load(SeqCst),
+                    self.got[way][i].load(SeqCst),
+                );
                 if matches!(class.promise, Promise::All | Promise::InOrder) && got != sent {
                     missing.push(format!("{} {name}: {got} of {sent}", class.name));
                 }
@@ -222,14 +156,7 @@ impl Ledger {
 }
 
 #[derive(Default)]
-struct Total {
-    sent: AtomicU64,
-    got: AtomicU64,
-    late: AtomicU64,
-}
-#[derive(Default)]
 struct Tally {
-    joined: AtomicU64,
     refused: AtomicU64,
     left: AtomicU64,
     vanished: AtomicU64,
@@ -237,84 +164,24 @@ struct Tally {
     moved: AtomicU64,
 }
 struct Shared {
-    start: Instant,
-    delays: [Delays; KINDS],
-    totals: [Total; KINDS],
+    watch: Watch,
     tally: Tally,
-    bytes: AtomicU64,
-    problems: Mutex<Vec<String>>,
     /// Only the main thread frees them, or the server's heap would look smaller than it is.
     ledgers: Mutex<HashMap<u64, Arc<Ledger>>>,
-    /// Nobody may be on, as a round is over.
-    rest: AtomicBool,
-    stop: AtomicBool,
-    clients_on: AtomicUsize,
-    /// What the server says about itself.
-    server_heap: AtomicIsize,
-    server_sessions: AtomicUsize,
 }
-impl Shared {
-    fn now(&self) -> u64 {
-        self.start.elapsed().as_micros() as u64
-    }
-    fn problem(&self, what: String) {
-        let mut problems = lock(&self.problems);
-        println!("PROBLEM at {:.3} s: {what}", self.now() as f64 / 1e6);
-        if problems.len() < 1000 {
-            problems.push(what);
-        }
+impl std::ops::Deref for Shared {
+    type Target = Watch;
+    fn deref(&self) -> &Watch {
+        &self.watch
     }
 }
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+impl AsRef<Watch> for Shared {
+    fn as_ref(&self) -> &Watch {
+        &self.watch
+    }
 }
 
 // ---- one end of a session ----
-
-/// Which of the latest numbers have arrived.
-struct Seen {
-    next: u64,
-    bits: Vec<u64>,
-}
-impl Seen {
-    const SPAN: u64 = 8192;
-    fn new() -> Self {
-        Self {
-            next: 0,
-            bits: vec![0; Self::SPAN as usize / 64],
-        }
-    }
-    /// Take a number and say what is wrong with it.
-    fn take(&mut self, n: u64, promise: Promise) -> Result<(), &'static str> {
-        let place = |n: u64| ((n % Self::SPAN) as usize / 64, 1 << (n % 64));
-        if n + Self::SPAN < self.next {
-            return Err("far too old");
-        }
-        if n < self.next {
-            let (word, bit) = place(n);
-            if self.bits[word] & bit != 0 {
-                return Err("twice");
-            }
-            self.bits[word] |= bit;
-            return match promise {
-                Promise::Newest | Promise::InOrder => Err("older than the one before"),
-                Promise::Once | Promise::All => Ok(()),
-            };
-        }
-        let gap = n - self.next;
-        for n in self.next.max(n.saturating_sub(Self::SPAN - 1))..n {
-            let (word, bit) = place(n);
-            self.bits[word] &= !bit;
-        }
-        let (word, bit) = place(n);
-        self.bits[word] |= bit;
-        self.next = n + 1;
-        match promise {
-            Promise::InOrder if gap > 0 => Err("after a gap"),
-            _ => Ok(()),
-        }
-    }
-}
 
 struct Talk {
     shared: Arc<Shared>,
@@ -412,10 +279,10 @@ impl Talk {
             self.wrong(format!("{} {number} came {e}", class.name));
         }
         let delay = self.shared.now().saturating_sub(at);
-        self.shared.delays[i].add(delay);
+        let late = self.shared.rows[i].delay(delay);
         self.shared.bytes.fetch_add(message.len() as u64, Relaxed);
         self.ledger.top[way][i].fetch_max(number + 1, SeqCst);
-        self.ledger.late[way][i].fetch_add(u64::from(delay > class.late), SeqCst);
+        self.ledger.late[way][i].fetch_add(u64::from(late), SeqCst);
         self.ledger.got[way][i].fetch_add(1, SeqCst);
     }
 }
@@ -438,7 +305,7 @@ async fn serve(shared: &Arc<Shared>, mut socket: AsyncSocket) -> Result<(), Erro
     let mut beat = tokio::time::interval(Duration::from_millis(2));
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut look = 0;
-    while !shared.stop.load(Relaxed) {
+    while !shared.stopped() {
         let events = |e: Event<'_>| server_event(shared, &mut on, &mut expected, e);
         tokio::select! {
             result = socket.recv(events) => { result?; continue; }
@@ -535,16 +402,16 @@ fn settle(shared: &Shared, talk: &Talk, reason: CloseReason) {
         talk.wrong(format!("ended with {reason:?}, expected way {end}"));
     }
     for way in 0..2 {
-        for (i, total) in shared.totals.iter().enumerate() {
+        for (i, row) in shared.rows.iter().enumerate() {
             let got = ledger.got[way][i].load(SeqCst);
-            // What was on the way when a client vanished is not counted.
+            // What was on the way when a client vanished is not counted, nor what it still
+            // would have sent again.
             let sent = match end {
+                VANISHES if CLASSES[i].promise == Promise::All => got,
                 VANISHES => ledger.top[way][i].load(SeqCst),
                 _ => ledger.sent[way][i].load(SeqCst),
             };
-            total.sent.fetch_add(sent.max(got), Relaxed);
-            total.got.fetch_add(got, Relaxed);
-            total.late.fetch_add(ledger.late[way][i].load(SeqCst), Relaxed);
+            row.count(sent.max(got), got, ledger.late[way][i].load(SeqCst));
         }
     }
 }
@@ -622,7 +489,7 @@ impl Life {
         let Some(since) = self.draining else {
             // At least one event, by which the server learns whose session it is.
             let silent = self.talk.number[EVENTS] == 0;
-            if silent || now < self.until && !shared.rest.load(Relaxed) {
+            if silent || now < self.until && !shared.resting() {
                 self.talk.speak(out, send);
                 if now >= self.next_move {
                     self.next_move = now + self.talk.rng.between(SECOND, 40 * SECOND);
@@ -702,9 +569,9 @@ impl Seat {
 async fn async_client(mut seat: Seat) -> Result<(), Error> {
     let (mut out, mut expected) = (vec![], vec![]);
     let shared = seat.shared.clone();
-    while !shared.stop.load(Relaxed) {
+    while !shared.stopped() {
         tokio::time::sleep(Duration::from_micros(seat.pause())).await;
-        if shared.rest.load(Relaxed) {
+        if shared.resting() {
             continue;
         }
         let _on = Present::new(&shared);
@@ -724,7 +591,7 @@ async fn async_client(mut seat: Seat) -> Result<(), Error> {
                 continue;
             }
         };
-        shared.tally.joined.fetch_add(1, Relaxed);
+        shared.joined.fetch_add(1, Relaxed);
         seat.token = socket.endpoint().resume_token(id);
         let mut beat = tokio::time::interval(Duration::from_millis(4));
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -754,20 +621,6 @@ async fn async_client(mut seat: Seat) -> Result<(), Error> {
     Ok(())
 }
 
-/// Counts a client as long as it is on.
-struct Present(Arc<Shared>);
-impl Present {
-    fn new(shared: &Arc<Shared>) -> Self {
-        shared.clients_on.fetch_add(1, SeqCst);
-        Self(shared.clone())
-    }
-}
-impl Drop for Present {
-    fn drop(&mut self) {
-        self.0.clients_on.fetch_sub(1, SeqCst);
-    }
-}
-
 /// Many clients in the loop of one thread, as a game would run each of them.
 fn blocking_clients(mut seats: Vec<Seat>) -> Result<(), Error> {
     struct On {
@@ -775,16 +628,16 @@ fn blocking_clients(mut seats: Vec<Seat>) -> Result<(), Error> {
         id: ConnId,
         up: bool,
         life: Life,
-        _on: Present,
+        _on: Present<Shared>,
     }
     let mut slots: Vec<Result<On, u64>> = seats.iter_mut().map(|s| Err(s.pause())).collect();
     let (mut out, mut expected) = (vec![], vec![]);
-    while !seats.iter().all(|s| s.shared.stop.load(Relaxed)) {
+    while !seats.iter().all(|s| s.shared.stopped()) {
         for (seat, slot) in seats.iter_mut().zip(&mut slots) {
             let shared = seat.shared.clone();
             let now = shared.now();
             if let Err(at) = slot {
-                if now < *at || shared.rest.load(Relaxed) {
+                if now < *at || shared.resting() {
                     continue;
                 }
                 let present = Present::new(&shared);
@@ -830,7 +683,7 @@ fn blocking_clients(mut seats: Vec<Seat>) -> Result<(), Error> {
                 Step::Close => socket.close(on.id, LEFT)?,
                 Step::Vanish | Step::Over => {}
             }
-            shared.tally.joined.fetch_add(1, Relaxed);
+            shared.joined.fetch_add(1, Relaxed);
             *slot = Err(now + seat.pause());
         }
         thread::sleep(Duration::from_millis(1));
@@ -843,9 +696,9 @@ fn stranger(shared: &Shared, server: SocketAddr, key: PublicKey) -> Result<(), E
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     let mut rng = Rng::new(99);
     let mut turn = 0u64;
-    while !shared.stop.load(Relaxed) {
+    while !shared.stopped() {
         thread::sleep(Duration::from_millis(5));
-        if shared.rest.load(Relaxed) {
+        if shared.resting() {
             continue;
         }
         let mut data = vec![0; rng.between(0, 1400) as usize];
@@ -871,204 +724,19 @@ fn stranger(shared: &Shared, server: SocketAddr, key: PublicKey) -> Result<(), E
     }
     Ok(())
 }
-
-// ---- watching ----
-
-/// Resident memory in bytes, open files, and seconds of CPU time. Linux only.
-fn process() -> Option<(u64, usize, f64)> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
-    let kb: u64 = line.split_whitespace().next()?.parse().ok()?;
-    // One is open to read the list.
-    let files = std::fs::read_dir("/proc/self/fd").ok()?.count() - 1;
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let fields = stat.rsplit(')').next()?.split_whitespace();
-    let ticks: u64 = fields.skip(11).take(2).filter_map(|t| t.parse::<u64>().ok()).sum();
-    Some((kb * 1024, files, ticks as f64 / 100.0))
-}
-
 /// Drop what belongs to sessions that both sides are done with.
 fn bury(shared: &Shared) {
     let old = shared.now().saturating_sub(IDLE + 10 * SECOND);
     let gone = |l: &Arc<Ledger>| Arc::strong_count(l) == 1 && l.gone_at.load(SeqCst) < old;
     lock(&shared.ledgers).retain(|_, l| !gone(l));
 }
-/// Whether `values`, one for each stretch of time, went up for good: the lower half of the
-/// last quarter against that of the second. The first is for warming up.
-fn growth(values: &[u64]) -> Option<(u64, u64)> {
-    let quarter = values.len() / 4;
-    let middle = |part: &[u64]| {
-        let mut part = part.to_vec();
-        part.sort_unstable();
-        part[part.len() / 2]
-    };
-    (quarter >= 5).then(|| {
-        let first = middle(&values[quarter..2 * quarter]);
-        (first, middle(&values[values.len() - quarter..]))
-    })
-}
-
-/// Stops early once `broken` says that one of the threads has ended.
-fn watch(shared: &Shared, minutes: f64, round: f64, broken: impl Fn() -> bool) {
-    let end = (minutes * 60.0 * 1e6) as u64;
-    let round = (round * 60.0 * 1e6) as u64;
-    let (mut rss, mut heaps, mut empty) = (vec![], vec![], vec![]);
-    let mut before: Vec<Vec<u64>> = shared.delays.iter().map(Delays::counts).collect();
-    let mut bytes = 0;
-    println!(
-        "minute  sessions  server kB  RSS MB  files  joined  MB/s  p99 ms: {}",
-        CLASSES.map(|c| c.name).join(" ")
-    );
-    while shared.now() < end && !broken() {
-        let (from, mut lines) = (shared.now(), 0);
-        let until = (from + round).min(end);
-        while shared.now() < until && !broken() {
-            thread::sleep(Duration::from_secs(1));
-            bury(shared);
-            let Some((resident, files, _)) = process() else {
-                continue;
-            };
-            let on = shared.server_sessions.load(SeqCst);
-            let held = shared.server_heap.load(SeqCst);
-            // While a round fills up it says little.
-            if shared.now() > from + 10 * SECOND {
-                rss.push(resident);
-                heaps.push(held.max(0) as u64);
-            }
-            if (shared.now() - from) / (60 * SECOND) > lines {
-                lines += 1;
-                let now: Vec<_> = shared.delays.iter().map(Delays::counts).collect();
-                let p99 = now.iter().zip(&before).map(|(now, before)| {
-                    let since: Vec<_> = now.iter().zip(before).map(|(a, b)| a - b).collect();
-                    format!("{:.1}", below(&since, 0.99))
-                });
-                let p99 = p99.collect::<Vec<_>>().join(" ");
-                let moved = shared.bytes.load(Relaxed) - std::mem::replace(&mut bytes, 0);
-                println!(
-                    "{:>6.1} {on:>9} {:>10} {:>7.1} {files:>6} {:>7} {:>5.1}  {p99}",
-                    shared.now() as f64 / 60e6,
-                    held / 1000,
-                    resident as f64 / 1e6,
-                    shared.tally.joined.load(Relaxed),
-                    moved as f64 / 60e6,
-                );
-                bytes = shared.bytes.load(Relaxed);
-                before = now;
-            }
-        }
-        shared.rest.store(true, SeqCst);
-        let patience = shared.now() + DRAIN + IDLE + 15 * SECOND;
-        let on = || {
-            (
-                shared.clients_on.load(SeqCst),
-                shared.server_sessions.load(SeqCst),
-            )
-        };
-        while on() != (0, 0) && shared.now() < patience {
-            thread::sleep(Duration::from_millis(100));
-        }
-        if on() != (0, 0) {
-            shared.problem(format!("clients and sessions left after a round: {:?}", on()));
-        }
-        // The server looks at itself ten times a second.
-        thread::sleep(Duration::from_secs(2));
-        let held = shared.server_heap.load(SeqCst).max(0) as u64;
-        let (resident, files, _) = process().unwrap_or_default();
-        println!(
-            "all gone after round {}: the server holds {held} B, {:.1} MB resident, {files} files",
-            empty.len() + 1,
-            resident as f64 / 1e6
-        );
-        empty.push((held, files));
-        shared.rest.store(false, SeqCst);
-    }
-
-    for (name, values, slack) in [
-        ("resident memory", &rss, 8 << 20),
-        ("the server's heap", &heaps, 1 << 20),
-    ] {
-        if let Some((first, last)) = growth(values) {
-            println!("{name}: {first} B early, {last} B at the end");
-            if last > first + first / 10 + slack {
-                shared.problem(format!("{name} grew from {first} to {last} B"));
-            }
-        }
-    }
-    if let [(first, files), .., (last, files_last)] = empty[..] {
-        // What it remembers of used tokens lasts an hour, and there is a limit to it.
-        if last > first + (512 << 10) {
-            shared.problem(format!("an empty server grew from {first} to {last} B"));
-        }
-        if files_last > files {
-            shared.problem(format!("open files grew from {files} to {files_last}"));
-        }
-    }
-}
-
-fn report(shared: &Shared) {
-    let t = &shared.tally;
-    let seconds = shared.now() as f64 / 1e6;
-    println!(
-        "\n{} sessions: {} left, {} vanished, {} were ended by the server. {} moves, {} failed dials",
-        t.joined.load(Relaxed),
-        t.left.load(Relaxed),
-        t.vanished.load(Relaxed),
-        t.kicked.load(Relaxed),
-        t.moved.load(Relaxed),
-        t.refused.load(Relaxed),
-    );
-    if let Some((_, _, cpu)) = process() {
-        println!(
-            "{:.1} GB of messages in {seconds:.0} s, with {:.0} % of one core for all",
-            shared.bytes.load(Relaxed) as f64 / 1e9,
-            100.0 * cpu / seconds
-        );
-    }
-    println!("\n| class | sent | in time | late | lost or replaced | p50 ms | p99 ms | p99.9 ms |");
-    println!("|---|--:|--:|--:|--:|--:|--:|--:|");
-    for (i, class) in CLASSES.iter().enumerate() {
-        let total = &shared.totals[i];
-        let [sent, got, late] = [&total.sent, &total.got, &total.late].map(|n| n.load(Relaxed));
-        let delays = shared.delays[i].counts();
-        println!(
-            "| {} | {sent} | {:.3} % | {late} | {} | {:.2} | {:.2} | {:.2} |",
-            class.name,
-            100.0 * got.saturating_sub(late) as f64 / sent.max(1) as f64,
-            sent - got,
-            below(&delays, 0.5),
-            below(&delays, 0.99),
-            below(&delays, 0.999),
-        );
-        if got == 0 {
-            shared.problem(format!("no {} arrived at all", class.name));
-        }
-    }
-}
-
-fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-}
 
 fn main() -> Result<(), Error> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let arg = |i: usize, or: f64| args.get(i).map_or(Ok(or), |a| a.parse::<f64>());
-    let (minutes, clients) = (arg(0, 1.0)?, arg(1, 24.0)? as usize);
-    let (round, seed) = (arg(2, 1.0)?, arg(3, 1.0)? as u64);
+    let (minutes, clients, round, seed) = arguments(24)?;
     let shared = Arc::new(Shared {
-        start: Instant::now(),
-        delays: std::array::from_fn(|_| Delays::new()),
-        totals: Default::default(),
+        watch: Watch::new(CLASSES.map(|c| (c.name, c.late))),
         tally: Tally::default(),
-        bytes: AtomicU64::new(0),
-        problems: Mutex::default(),
         ledgers: Mutex::default(),
-        rest: AtomicBool::new(false),
-        stop: AtomicBool::new(false),
-        clients_on: AtomicUsize::new(0),
-        server_heap: AtomicIsize::new(0),
-        server_sessions: AtomicUsize::new(0),
     });
     let identities = (0..clients)
         .map(|_| Identity::generate())
@@ -1110,7 +778,10 @@ fn main() -> Result<(), Error> {
         .collect();
     let blocking = seats.split_off(clients - clients / 3);
     let mut threads = vec![("server", server)];
-    threads.push(("blocking clients", thread::spawn(|| blocking_clients(blocking))));
+    threads.push((
+        "blocking clients",
+        thread::spawn(|| blocking_clients(blocking)),
+    ));
     let tasks = thread::spawn(move || {
         runtime()?.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
@@ -1125,22 +796,16 @@ fn main() -> Result<(), Error> {
     let noise = shared.clone();
     threads.push(("stranger", thread::spawn(move || stranger(&noise, to, key))));
 
-    let broken = || threads.iter().any(|(_, t)| t.is_finished());
-    watch(&shared, minutes, round, broken);
-    shared.stop.store(true, SeqCst);
-    for (name, thread) in threads {
-        match thread.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => shared.problem(format!("{name}: {e}")),
-            Err(_) => shared.problem(format!("{name}: panicked")),
-        }
-    }
-    report(&shared);
-    let problems = lock(&shared.problems).len();
-    if problems > 0 {
-        println!("\nFAILED: {problems} problems");
-        std::process::exit(1);
-    }
-    println!("\nPASSED");
-    Ok(())
+    let patience = Duration::from_micros(DRAIN + IDLE + 15 * SECOND);
+    shared.run(minutes, round, patience, &threads, || bury(&shared));
+    let t = &shared.tally;
+    println!(
+        "{} left, {} vanished, {} were ended by the server, {} moves, {} failed dials",
+        t.left.load(Relaxed),
+        t.vanished.load(Relaxed),
+        t.kicked.load(Relaxed),
+        t.moved.load(Relaxed),
+        t.refused.load(Relaxed),
+    );
+    shared.finish(threads)
 }
