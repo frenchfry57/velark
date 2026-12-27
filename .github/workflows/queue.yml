@@ -1,0 +1,62 @@
+name: Queue
+on:
+  push:
+    branches: [bench/queue-3]
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [bulk-a, bulk-b, bulk-c, bulk-d, others, rest]
+    name: part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      SIM_SEEDS: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          set -e
+          rustup toolchain install stable --profile minimal
+          git config user.name bench
+          git config user.email bench@users.noreply.github.com
+          true
+          build() {
+            cargo +stable test --release -p velark-native --lib --no-run 2>&1 | grep -E "^error|Finished"
+            cp "$(find target/release -type f -name 'velark_native-*' -executable -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2)" $1
+          }
+          files=$(for f in recovery connection channel unreliable; do echo crates/velark-native/src/$f.rs; done)
+          build new
+          git checkout -q d64b314a2e40a22ff32e8f5ebf811b11e7f4a752 -- $files
+          build old
+          cmp old new && exit 1 || true
+      - run: |
+          run() { for v in $V; do env SIM_ONLY="$2" ./$v $1 --ignored --nocapture 2>&1 | grep -E "^\||panicked|Mbit/s, " | sed "s/^/$v $1: /"; done; }
+          V="old new"
+          case ${{ matrix.part }} in
+            bulk-a) run report_beside_bulk "| 5 | 40 |"; run report_beside_bulk "| 20 | 20 |"; run report_beside_bulk "| 2 | 60 |";;
+            bulk-b) run report_beside_bulk "| 50 | 40 |"; run report_beside_bulk "| 10 | 80 |";;
+            bulk-c) run report_beside_bulk "| 50 | 150 |"; run report_beside_bulk "| 30 | 60 |";;
+            bulk-d) run report_beside_bulk "| 100 | 10 |";;
+            others) export SIM_SEEDS=16; run report_beside_bulk_and_others "";;
+            rest) for r in report_drops report_changes report_joining report_sharing report_lines report_outages; do run $r ""; done;;
+          esac
+          for v in old new; do ./$v messages_are_soon_in_time_again_whenever --nocapture 2>&1 | grep " ms: \|panicked\|test result" | sed "s/^/$v test: /"; ./$v a_small_message_need --nocapture 2>&1 | grep "panicked\|waits\|test result" | sed "s/^/$v test: /"; done
+  tests:
+    name: part tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          true
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          cargo +stable fmt --all --check | sed "s/^/new fmt: /"
+          cargo +stable clippy -p velark-native --all-targets --all-features -- -D warnings 2>&1 | grep -A12 "^error\|^warning" | sed "s/^/new clippy: /"
+          cargo +stable test -p velark-native -p velark-kit --all-features --no-fail-fast 2>&1 | grep "FAILED\|panicked\|test result\|^error" | sed "s/^/new suite: /"
