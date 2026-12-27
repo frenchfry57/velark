@@ -1,0 +1,37 @@
+name: Soak
+on:
+  push:
+    branches: [bench/soak]
+permissions:
+  contents: read
+jobs:
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { crate: native, os: ubuntu-latest, loss: "", run: "285 64 285" }
+          - { crate: native, os: ubuntu-24.04-arm, loss: "", run: "285 64 285" }
+          - { crate: native, os: ubuntu-latest, loss: "delay 10ms 3ms loss 1%", run: "285 48 30" }
+          - { crate: native, os: ubuntu-24.04-arm, loss: "delay 10ms 3ms loss 1%", run: "285 48 30" }
+          - { crate: kit, os: ubuntu-latest, loss: "", run: "8 24 3" }
+          - { crate: kit, os: ubuntu-24.04-arm, loss: "", run: "8 24 3" }
+          - { crate: kit, os: ubuntu-latest, loss: "delay 10ms 3ms loss 1%", run: "8 24 3" }
+          - { crate: kit, os: ubuntu-24.04-arm, loss: "delay 10ms 3ms loss 1%", run: "8 24 3" }
+    name: ${{ matrix.crate }} ${{ matrix.os }} ${{ matrix.run }} ${{ matrix.loss }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked --release -p velark-${{ matrix.crate }} --example soak
+      - if: matrix.loss != ''
+        run: |
+          sudo modprobe sch_netem || { sudo apt-get update -q >/dev/null; sudo apt-get install -y -q linux-modules-extra-$(uname -r) >/dev/null; sudo modprobe sch_netem; }
+          sudo tc qdisc add dev lo root netem limit 100000 ${{ matrix.loss }}
+          tc qdisc show dev lo
+      - run: |
+          nproc; lscpu | grep 'Model name'; date -u
+          target/release/examples/soak ${{ matrix.run }}
