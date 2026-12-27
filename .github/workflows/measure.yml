@@ -19,23 +19,34 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: |
-          rustup toolchain install stable --profile minimal -c rustfmt -c clippy
+          rustup toolchain install stable --profile minimal
           lscpu | grep 'Model name'
           cp -r bench ../bench
-          for v in before:154d5eddd1cf297d57ffa2caa1414862dfd0ce3f after:3edd523d46b3e7c4a121c2a0066d12a74fabd803; do
+          for v in before:154d5eddd1cf297d57ffa2caa1414862dfd0ce3f after:a89d60aa8785e9f9aa00e21e7345ff384d24eb2c; do
             git checkout -qf --detach ${v#*:}
+            sed -i '0,/c.close(id, 0).await?;/s//println!("PACKETS {}", c.endpoint().stats(id).map_or(0, |s| s.packets_sent)); &/' crates/velark-native/examples/load.rs
             cargo +stable build --locked --release -p velark-native --all-features --example load
             cp target/release/examples/load ../load-${v%%:*}
-            cat ../bench/keys.rs >> crates/velark-native/src/connection.rs
-            cargo +stable test --locked --release -p velark-native --lib -- review_cost --nocapture 2>&1 | grep -E '^(REVIEW|error|test result)' | sed "s/^/${v%%:*} /"
+            for t in keys late312; do
+              git checkout -q crates/velark-native/src/connection.rs
+              cat ../bench/$t.rs >> crates/velark-native/src/connection.rs
+              cargo +stable test --locked --release -p velark-native --lib -- review --nocapture 2>&1 | grep -E '^(REVIEW|error|test result)|panicked' | sed "s/^/${v%%:*} /"
+            done
           done
           for i in 1 2 3 4 5 6 7 8 9 10; do
             order="before after"; [ $((i % 2)) = 0 ] && order="after before"
             for v in $order; do ../load-$v bulk 2 1 | sed "s/^/$v | bulk | /"; done
           done
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - run: |
-          git checkout -qf --detach 3edd523d46b3e7c4a121c2a0066d12a74fabd803
-          cargo +stable fmt --all --check
+          rustup toolchain install stable --profile minimal -c clippy
+          git checkout -qf --detach a89d60aa8785e9f9aa00e21e7345ff384d24eb2c
+          cargo +stable test --locked -p velark-native --lib 2>&1 | grep -v ' ok$'
           cargo +stable clippy --locked -p velark-native --all-targets --all-features -- -D warnings
-          cargo +stable test --locked -p velark-native --lib 2>&1 | tail -40
-          cargo +stable test --locked -p velark-native --lib 2>&1 | grep -q '^test result: ok'

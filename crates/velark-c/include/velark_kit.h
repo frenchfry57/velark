@@ -182,6 +182,11 @@ int32_t velark_room_members(velark_node *node, uint64_t room, uint32_t *members,
 /* Server, queued: give an item of the shared state a value of up to 1024 bytes. Every member
  * ends up with the newest, also those who join later. */
 int32_t velark_room_set(velark_node *node, uint64_t room, uint32_t item, const void *data, size_t len);
+/* Server, queued: the same for these members only. To others it is as if there were no such item,
+ * and those who had it see it removed. Every call names all it is for: velark_room_set means
+ * everybody again. Who joins later, or again, has a new number and is not among them. */
+int32_t velark_room_set_for(velark_node *node, uint64_t room, uint32_t item, const void *data,
+                            size_t len, const uint32_t *members, size_t count);
 /* Server, queued: take it away. */
 int32_t velark_room_remove(velark_node *node, uint64_t room, uint32_t item);
 

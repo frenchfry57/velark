@@ -394,6 +394,37 @@ pub unsafe extern "C" fn velark_room_set(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_set_for(
+    node: *mut Node,
+    room: u64,
+    item: u32,
+    data: *const c_void,
+    len: usize,
+    members: *const u32,
+    count: usize,
+) -> i32 {
+    done(|| {
+        let size = count.checked_mul(4).ok_or(VELARK_ERROR_TOO_LARGE)?;
+        // SAFETY: the caller gives a node that no other call uses, `len` bytes and `count`
+        // numbers.
+        let (node, value, members) = unsafe {
+            (
+                change(node)?,
+                bytes(data, len)?,
+                bytes(members.cast(), size)?,
+            )
+        };
+        let (members, _) = members.as_chunks();
+        node.set_for(
+            room,
+            item,
+            value,
+            members.iter().map(|m| u32::from_ne_bytes(*m)),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn velark_room_remove(node: *mut Node, room: u64, item: u32) -> i32 {
     // SAFETY: the caller gives a node that no other call uses.
     done(|| unsafe { change(node) }?.set(room, item, None))

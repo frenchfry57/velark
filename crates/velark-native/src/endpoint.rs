@@ -375,6 +375,16 @@ impl Endpoint {
             Kind::Dialing(_) => None,
         }
     }
+    /// How many more messages a reliable channel takes before [`SendError::Full`], if they are
+    /// small. A large one counts once for each packet it needs, and
+    /// [`ChannelConfig::queue_bytes`] is a limit of its own. With tiny messages this one is
+    /// reached first. `None` without an open session or for another kind of channel.
+    pub fn messages_left(&self, id: ConnId, channel: u8) -> Option<usize> {
+        match &self.entry(id)?.kind {
+            Kind::Open(s) => s.conn.packets_left(channel),
+            Kind::Dialing(_) => None,
+        }
+    }
 
     fn entry(&self, id: ConnId) -> Option<&Entry> {
         self.entries

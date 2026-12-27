@@ -15,6 +15,11 @@
 //!
 //! A client asks for the state with a number that it never uses again, and ignores all that
 //! does not carry it. So nothing from an earlier membership is taken for the present one.
+//!
+//! A key may be for some members only. To each of the others it is one that does not exist, so
+//! a member that may see it no more gets a removal, and clients need not know of any of this.
+//! For that the server remembers for each member which keys turned up or away, and when. The
+//! version of a key is then the later one of its last change and that turn.
 use crate::{
     event::Event,
     handle::{Handle, Room},
@@ -51,6 +56,8 @@ const BURST: usize = 3;
 /// stay below the queue of the reliable channel, which would end the session if it were full.
 const PART: usize = 32 * 1024;
 const WINDOW: u32 = 4;
+/// So many bytes at most, since a part is `PART` long with all in it.
+pub(crate) const MOST_BULK: usize = PART * WINDOW as usize;
 const _: () = assert!(PART <= MAX_ROOM_MESSAGE);
 
 /// Why the state of a room could not be read or changed.
@@ -89,6 +96,22 @@ impl Room {
     pub async fn set(&self, key: u32, value: &[u8]) -> Result<(), StateError> {
         let value = value.to_vec();
         self.on_state(move |state, room| state.set(room, key, &value))
+            .await
+    }
+    /// Give `key` a value that only these members get. Server only. To all others it is as if
+    /// there were no such key, and those who had it see it removed.
+    ///
+    /// Every call says anew whom the key is for, and `set` makes it one for everybody. Somebody
+    /// who joins later is not among them, whatever the list says, and nor is a member that
+    /// lost its session and joined again: it has a new number.
+    pub async fn set_for(
+        &self,
+        key: u32,
+        value: &[u8],
+        members: &[MemberId],
+    ) -> Result<(), StateError> {
+        let (value, members) = (value.to_vec(), members.to_vec());
+        self.on_state(move |state, room| state.set_for(room, key, &value, &members))
             .await
     }
     /// Take `key` away from every member. Server only.
@@ -130,6 +153,14 @@ struct Slot {
     version: u64,
     /// `None` is a removal that is still remembered.
     value: Option<Vec<u8>>,
+    audience: Audience,
+}
+
+/// The members that a key is for, in order, or `None` for all.
+type Audience = Option<Vec<u32>>;
+
+fn includes(audience: &Audience, member: u32) -> bool {
+    (audience.as_ref()).is_none_or(|ids| ids.binary_search(&member).is_ok())
 }
 
 #[derive(Default)]
@@ -142,9 +173,17 @@ struct Table {
     bytes: usize,
     /// Version of the latest change.
     head: u64,
+    /// The same, of keys that are for all.
+    common: u64,
     /// Removals up to this version are forgotten, so an older base is of no use.
     floor: u64,
     members: BTreeMap<PeerId, Member>,
+    /// The numbers of those.
+    ids: BTreeSet<u32>,
+    /// A member waits for something. Only to be believed while `settled`.
+    waits: bool,
+    /// Nothing has changed since `settle`. A busy server asks thousands of times a second.
+    settled: bool,
 }
 
 #[derive(Default)]
@@ -157,6 +196,42 @@ struct Member {
     /// The newest version it could acknowledge.
     sent: u64,
     snapshot: Option<Sending>,
+    /// Version of the latest change to what only some see, and this member is or was one.
+    own: u64,
+    /// Nothing after `acked` and up to this version is of its concern.
+    quiet: u64,
+    turned: Turned,
+}
+
+/// When keys turned up for a member or away from it other than by a change of their value.
+#[derive(Default)]
+struct Turned {
+    keys: BTreeMap<u32, u64>,
+    log: BTreeMap<u64, u32>,
+    /// Turns up to this version are forgotten.
+    floor: u64,
+}
+impl Turned {
+    fn put(&mut self, key: u32, version: u64, most: usize) {
+        if let Some(old) = self.keys.insert(key, version) {
+            self.log.remove(&old);
+        }
+        self.log.insert(version, key);
+        while self.log.len() > most
+            && let Some((version, key)) = self.log.pop_first()
+        {
+            self.keys.remove(&key);
+            self.floor = version;
+        }
+    }
+    /// The member has all up to this version.
+    fn done(&mut self, upto: u64) {
+        while let Some(first) = self.log.first_entry()
+            && *first.key() <= upto
+        {
+            self.keys.remove(&first.remove());
+        }
+    }
 }
 
 struct Sending {
@@ -179,18 +254,50 @@ impl Table {
         self.slots.len() - self.graves.len()
     }
     /// Put a value or a removal in the place of what the key had.
-    fn put(&mut self, key: u32, value: Option<Vec<u8>>, version: u64) {
+    fn put(&mut self, key: u32, value: Option<Vec<u8>>, audience: Audience, version: u64) {
+        match &audience {
+            None => self.common = version,
+            Some(ids) => (self.members.values_mut())
+                .filter(|m| ids.binary_search(&m.id).is_ok())
+                .for_each(|m| m.own = version),
+        }
         self.bytes += value.as_ref().map_or(0, Vec::len);
         if value.is_none() {
             self.graves.insert(version);
         }
-        if let Some(old) = self.slots.insert(key, Slot { version, value }) {
+        let slot = Slot {
+            version,
+            value,
+            audience,
+        };
+        if let Some(old) = self.slots.insert(key, slot) {
             self.log.remove(&old.version);
             self.graves.remove(&old.version);
             self.bytes -= old.value.map_or(0, |v| v.len());
         }
         self.log.insert(version, key);
         self.head = version;
+    }
+    /// Tell the members apart that `key` is no longer for, or is now without a new value.
+    fn turn(&mut self, key: u32, new: &Audience, changed: bool, version: u64, most: usize) {
+        let Some(slot) = self.slots.get(&key) else {
+            return;
+        };
+        for member in self.members.values_mut() {
+            // Its snapshot has yet to begin, and will be right.
+            if member.acked == 0 && member.snapshot.is_none() {
+                continue;
+            }
+            let (before, after) = (
+                includes(&slot.audience, member.id),
+                includes(new, member.id),
+            );
+            let away = before && !after && (slot.value.is_some() || member.acked < slot.version);
+            if away || (after && !before && !changed) {
+                member.turned.put(key, version, most);
+                member.own = version;
+            }
+        }
     }
     fn forget(&mut self, most: usize) {
         while self.graves.len() > most {
@@ -203,15 +310,44 @@ impl Table {
             self.floor = version;
         }
     }
+    /// Note who has all that it may see, so that what it may not is never looked at again,
+    /// and whether anybody waits.
+    fn settle(&mut self) {
+        if self.settled {
+            debug_assert_eq!(self.waits, self.anybody_waits());
+            return;
+        }
+        for member in self.members.values_mut() {
+            if member.acked != 0 && member.acked >= self.common.max(member.own) {
+                member.quiet = self.head;
+            }
+        }
+        self.waits = self.anybody_waits();
+        self.settled = true;
+    }
+    fn anybody_waits(&self) -> bool {
+        let mut members = self.members.values();
+        members.any(|m| m.waiting(self.common, self.floor))
+    }
 }
 
 impl Member {
     fn needs_snapshot(&self, floor: u64) -> bool {
-        self.acked == 0 || self.acked < floor
+        self.acked == 0 || self.acked.max(self.quiet) < floor.max(self.turned.floor)
     }
-    fn waiting(&self, table_head: u64, floor: u64) -> bool {
+    fn waiting(&self, common: u64, floor: u64) -> bool {
         self.nonce != 0
-            && (self.snapshot.is_some() || self.needs_snapshot(floor) || self.acked < table_head)
+            && (self.snapshot.is_some()
+                || self.needs_snapshot(floor)
+                || self.acked < common.max(self.own))
+    }
+    /// The version of a key and its value, as this member shall see them.
+    fn sees<'a>(&self, key: u32, slot: Option<&'a Slot>) -> (u64, Option<&'a [u8]>) {
+        let turned = self.turned.keys.get(&key).copied().unwrap_or(0);
+        match slot.filter(|s| includes(&s.audience, self.id)) {
+            Some(slot) => (slot.version.max(turned), slot.value.as_deref()),
+            None => (turned, None),
+        }
     }
 }
 
@@ -229,15 +365,36 @@ fn entry(message: &mut Vec<u8>, key: u32, length: u16, value: &[u8]) {
 }
 
 /// The changes after `base` that fit in one message, and the version they reach.
-fn update(table: &Table, room: RoomId, nonce: u32, base: u64) -> (Vec<u8>, u64) {
-    let mut message = header(UPDATE, room, nonce);
+fn update(table: &Table, room: RoomId, member: &Member, base: u64) -> (Vec<u8>, u64) {
+    let mut message = header(UPDATE, room, member.nonce);
     message.extend(base.to_be_bytes());
     let at = message.len();
     message.extend([0; 8]);
     let mut upto = base;
     let mut all = true;
-    for (&version, &key) in table.log.range(base.saturating_add(1)..) {
-        let value = table.slots.get(&key).and_then(|s| s.value.as_deref());
+    let mut changes = table.log.range(base.max(member.quiet).saturating_add(1)..);
+    let mut turns = member.turned.log.range(base.saturating_add(1)..);
+    let (mut change, mut turn) = (changes.next(), turns.next());
+    // Both in the order of their versions. Where a key is in both, its later one counts.
+    loop {
+        let first = match (change, turn) {
+            (Some(c), Some(t)) if t.0 < c.0 => &mut turn,
+            (None, Some(_)) => &mut turn,
+            _ => &mut change,
+        };
+        let Some((&version, &key)) = first.take() else {
+            break;
+        };
+        if change.is_none() {
+            change = changes.next();
+        }
+        if turn.is_none() {
+            turn = turns.next();
+        }
+        let (newest, value) = member.sees(key, table.slots.get(&key));
+        if newest != version || version <= upto {
+            continue;
+        }
         if message.len() + 6 + value.map_or(0, <[u8]>::len) > MAX_UPDATE {
             all = false;
             break;
@@ -272,7 +429,7 @@ fn pump(
     flight: &mut Flight,
     out: &mut Out,
 ) {
-    let Some(sending) = &mut member.snapshot else {
+    let Some(mut sending) = member.snapshot.take() else {
         return;
     };
     while let Some(from) = sending.next
@@ -284,10 +441,10 @@ fn pump(
         message.push(if sending.begun { 0 } else { FIRST });
         sending.next = None;
         for (&key, slot) in table.slots.range(from..) {
-            let Some(value) = &slot.value else {
+            let (version, Some(value)) = member.sees(key, Some(slot)) else {
                 continue;
             };
-            let old = slot.version <= sending.at;
+            let old = version <= sending.at;
             if message.len() + 6 + if old { value.len() } else { 0 } > PART {
                 sending.next = Some(key);
                 break;
@@ -304,6 +461,7 @@ fn pump(
         flight.sent = flight.sent.wrapping_add(1);
         out.send(peer, Channel::Bulk, message);
     }
+    member.snapshot = Some(sending);
 }
 
 struct Server {
@@ -317,14 +475,32 @@ struct Server {
 }
 
 impl Server {
-    fn set(&mut self, room: RoomId, key: u32, value: &[u8]) -> Result<(), StateError> {
+    fn set(
+        &mut self,
+        room: RoomId,
+        key: u32,
+        value: &[u8],
+        members: Option<&[MemberId]>,
+    ) -> Result<(), StateError> {
         if value.len() > MAX_VALUE {
             return Err(StateError::TooLarge);
         }
         // Made by the first member. One made here could outlive the room for good.
         let table = self.rooms.get_mut(&room).ok_or(StateError::Gone)?;
-        let old = table.slots.get(&key).and_then(|s| s.value.as_deref());
-        if old == Some(value) {
+        table.settled = false;
+        // Only those who are here, so that no list is longer than the room.
+        let audience = members.map(|members| {
+            let mut ids: Vec<u32> = members.iter().map(|m| m.0).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.retain(|id| table.ids.contains(id));
+            ids
+        });
+        let slot = table.slots.get(&key);
+        let old = slot.and_then(|s| s.value.as_deref());
+        let changed = old != Some(value);
+        let same = slot.is_none_or(|s| s.audience == audience);
+        if !changed && same {
             return Ok(());
         }
         if old.is_none() && table.keys() >= self.caps.keys {
@@ -334,7 +510,15 @@ impl Server {
             return Err(StateError::Full);
         }
         self.version += 1;
-        table.put(key, Some(value.to_vec()), self.version);
+        if !same {
+            table.turn(key, &audience, changed, self.version, self.caps.removals);
+        }
+        if changed {
+            table.put(key, Some(value.to_vec()), audience, self.version);
+        } else if let Some(slot) = table.slots.get_mut(&key) {
+            slot.audience = audience;
+            table.head = self.version;
+        }
         Ok(())
     }
 
@@ -342,9 +526,14 @@ impl Server {
         let Some(table) = self.rooms.get_mut(&room) else {
             return;
         };
-        if table.slots.get(&key).is_some_and(|s| s.value.is_some()) {
+        table.settled = false;
+        if let Some(slot) = table.slots.get(&key)
+            && slot.value.is_some()
+        {
             self.version += 1;
-            table.put(key, None, self.version);
+            // Those who saw it have to hear of this.
+            let audience = slot.audience.clone();
+            table.put(key, None, audience, self.version);
             table.forget(self.caps.removals);
         }
     }
@@ -352,10 +541,13 @@ impl Server {
     /// Drop the member, and the state with the last one, since the room has then ended.
     fn left(&mut self, room: RoomId, peer: PeerId) {
         if let Some(table) = self.rooms.get_mut(&room)
-            && table.members.remove(&peer).is_some()
-            && table.members.is_empty()
+            && let Some(member) = table.members.remove(&peer)
         {
-            self.rooms.remove(&room);
+            table.settled = false;
+            table.ids.remove(&member.id);
+            if table.members.is_empty() {
+                self.rooms.remove(&room);
+            }
         }
     }
 
@@ -373,7 +565,13 @@ impl Server {
             ..Member::default()
         };
         let table = self.rooms.entry(m.room).or_default();
-        table.members.insert(m.peer, member);
+        table.settled = false;
+        table.ids.insert(member.id);
+        if let Some(old) = table.members.insert(m.peer, member)
+            && old.id != m.member.0
+        {
+            table.ids.remove(&old.id);
+        }
     }
 
     fn ack(&mut self, from: PeerId, body: &[u8], out: &mut Out) -> Result<(), Violation> {
@@ -391,6 +589,7 @@ impl Server {
         let Some(table) = self.rooms.get_mut(&room) else {
             return Ok(());
         };
+        table.settled = false;
         let Some(member) = table.members.get_mut(&from) else {
             return Ok(());
         };
@@ -406,6 +605,7 @@ impl Server {
         }
         if version <= member.sent {
             member.acked = member.acked.max(version);
+            member.turned.done(member.acked);
         }
         if member
             .snapshot
@@ -422,8 +622,9 @@ impl Server {
     }
 
     fn tick(&mut self, now: Instant, out: &mut Out) -> Option<Instant> {
-        let waiting = |t: &Table| t.members.values().any(|m| m.waiting(t.head, t.floor));
-        if !self.rooms.values().any(waiting) {
+        // First, since removals that are forgotten by now may not have been of their concern.
+        self.rooms.values_mut().for_each(Table::settle);
+        if !self.rooms.values().any(|t| t.waits) {
             return None;
         }
         if let Some(at) = self.next_tick
@@ -432,11 +633,12 @@ impl Server {
             return Some(at);
         }
         let version = self.version;
-        for (&room, table) in &mut self.rooms {
+        for (&room, table) in self.rooms.iter_mut().filter(|(_, t)| t.waits) {
+            table.settled = false;
             // Taken out so that the table can be read while its members change.
             let mut members = std::mem::take(&mut table.members);
             for (&peer, member) in &mut members {
-                if !member.waiting(table.head, table.floor) {
+                if !member.waiting(table.common, table.floor) {
                     continue;
                 }
                 if member.snapshot.is_none() && member.needs_snapshot(table.floor) {
@@ -455,7 +657,7 @@ impl Server {
                 }
                 let mut base = member.acked;
                 for _ in 0..BURST {
-                    let (message, upto) = update(table, room, member.nonce, base);
+                    let (message, upto) = update(table, room, member, base);
                     out.send(peer, Channel::State, message);
                     member.sent = member.sent.max(upto);
                     base = upto;
@@ -798,7 +1000,19 @@ impl State {
 
     pub fn set(&mut self, room: RoomId, key: u32, value: &[u8]) -> Result<(), StateError> {
         match &mut self.0 {
-            Side::Server(s) => s.set(room, key, value),
+            Side::Server(s) => s.set(room, key, value, None),
+            Side::Client(_) => Err(StateError::NotServer),
+        }
+    }
+    pub fn set_for(
+        &mut self,
+        room: RoomId,
+        key: u32,
+        value: &[u8],
+        members: &[MemberId],
+    ) -> Result<(), StateError> {
+        match &mut self.0 {
+            Side::Server(s) => s.set(room, key, value, Some(members)),
             Side::Client(_) => Err(StateError::NotServer),
         }
     }
@@ -1256,6 +1470,124 @@ mod tests {
         }
     }
 
+    /// What the server was told, kept apart from how it does it.
+    #[derive(Default)]
+    struct Told {
+        keys: BTreeMap<u32, (Vec<u8>, Audience)>,
+        /// All that each client was ever allowed to see.
+        allowed: Vec<BTreeSet<(u32, Vec<u8>)>>,
+    }
+    impl Told {
+        fn sees(&self, key: u32, member: u32) -> bool {
+            self.keys.get(&key).is_some_and(|k| includes(&k.1, member))
+        }
+        fn note(&mut self, g: &Game) {
+            self.allowed.resize_with(g.members.len(), BTreeSet::new);
+            for (i, member) in g.members.iter().enumerate() {
+                let Some(member) = member else { continue };
+                for (&key, (value, audience)) in &self.keys {
+                    if includes(audience, member.0) {
+                        self.allowed[i].insert((key, value.clone()));
+                    }
+                }
+            }
+        }
+        fn check_events(&self, g: &mut Game) {
+            for (i, node) in g.w.nodes.iter().enumerate().skip(1) {
+                for event in &node.events {
+                    if let Event::State { key, value, .. } = event {
+                        // Not even that there is such a key.
+                        let known = self.allowed[i].iter().any(|(k, _)| k == key);
+                        assert!(known, "client {i} heard of {key}");
+                        if let Some(value) = value {
+                            let ok = self.allowed[i].contains(&(*key, value.clone()));
+                            assert!(ok, "client {i} saw {key} = {value:?}");
+                        }
+                    }
+                }
+            }
+            g.read_events();
+        }
+    }
+
+    #[test]
+    fn everybody_ends_with_what_they_may_see_and_never_saw_more() {
+        for seed in crate::sim::seeds(60) {
+            let limits = Limits {
+                state_removals: [2, 8, 4096][seed as usize / 3 % 3],
+                ..Limits::default()
+            };
+            let loss = [0, 10, 30][seed as usize % 3];
+            let mut g = Game::new(seed, 3, Link::bad(loss), limits);
+            let mut told = Told::default();
+            for _ in 0..80 {
+                let i = 1 + g.roll(3) as usize;
+                let key = g.roll(20) as u32;
+                let alone = g.members[i].is_some() && g.members.iter().flatten().count() == 1;
+                match g.roll(24) {
+                    // The last one to leave takes the state along, also to come back.
+                    what @ 0..=1 if alone => {
+                        told.keys.clear();
+                        g.leave(i);
+                        if what == 0 {
+                            g.join(i);
+                        }
+                    }
+                    0 => g.join(i),
+                    1 => g.leave(i),
+                    2..=4 => {
+                        g.remove(key);
+                        told.keys.remove(&key);
+                    }
+                    5..=8 => {
+                        let value = vec![g.roll(3) as u8; [1, 1000][g.roll(2) as usize]];
+                        g.set(key, &value);
+                        told.keys.insert(key, (value, None));
+                    }
+                    9..=17 if g.members.iter().any(Option::is_some) => {
+                        // Often the same value for others, as when somebody walks by.
+                        let value = match told.keys.get(&key) {
+                            Some((value, _)) if g.roll(3) > 0 => value.clone(),
+                            _ => vec![g.roll(9) as u8; [2, 1000][g.roll(2) as usize]],
+                        };
+                        let who = g.roll(8);
+                        let mut who: Vec<u32> = (g.members.iter().flatten())
+                            .map(|m| m.0)
+                            .filter(|m| who >> (m % 3) & 1 == 1)
+                            .collect();
+                        who.sort_unstable();
+                        let ids: Vec<_> = who.iter().map(|&m| MemberId(m)).collect();
+                        let now = g.w.now;
+                        let hub = &mut g.w.nodes[0].hub;
+                        hub.with(now, |p, _, _| p.state.set_for(ROOM, key, &value, &ids))
+                            .unwrap();
+                        told.keys.insert(key, (value, Some(who)));
+                    }
+                    _ => {
+                        let pause = Duration::from_millis(g.roll(120));
+                        g.w.run(pause, |_| false);
+                    }
+                }
+                let all = told.keys.iter().map(|(k, v)| (*k, v.0.clone()));
+                assert_eq!(g.truth(), all.collect());
+                told.note(&g);
+                told.check_events(&mut g);
+            }
+            for i in 1..=3 {
+                let Some(member) = g.members[i] else { continue };
+                let right: Values = (told.keys.iter())
+                    .filter(|(k, _)| told.sees(**k, member.0))
+                    .map(|(k, v)| (*k, v.0.clone()))
+                    .collect();
+                let done = g.w.run(LONG, |w| Game::held(w, i) == right);
+                assert!(done, "client {i}: {:?} {right:?}", Game::held(&mut g.w, i));
+                told.check_events(&mut g);
+                assert_eq!(g.seen[i], right, "events of client {i}");
+            }
+            g.assert_idle();
+        }
+    }
+
     #[test]
     fn a_room_in_which_all_are_up_to_date_sends_nothing() {
         let mut g = Game::new(6, 3, Link::good(), Limits::default());
@@ -1387,6 +1719,211 @@ mod tests {
         let late: Sends = late.into_iter().filter(|s| s.1 == Channel::State).collect();
         let (_, heard) = p.deliver(&late);
         assert!(heard.is_empty(), "{heard:?}");
+    }
+
+    #[test]
+    fn nothing_on_the_network_tells_of_a_key_that_is_for_others() {
+        let mut p = Pair::new(Limits::default());
+        p.set(1, b"all");
+        let (me, other) = (MemberId(1), MemberId(2));
+        let mut out = Out::default();
+        let second = membership(PeerId(3), other.0, true);
+        p.server.moved(p.now, second, &mut out);
+        let key = u32::from_be_bytes(*b"KEY!");
+        let to = |p: &mut Pair, value: &[u8], who: &[MemberId]| {
+            p.server.set_for(ROOM, key, value, who).unwrap();
+        };
+        let quiet = |sends: &Sends| {
+            let said = |what: &[u8]| {
+                (sends.iter()).any(|s| s.0 == CLIENT && s.2.windows(what.len()).any(|w| w == what))
+            };
+            !said(b"KEY!") && !said(b"secret")
+        };
+        // In the snapshot, also while it changes, and after it.
+        to(&mut p, b"secret 1", &[other]);
+        let asked = p.join(me.0);
+        p.deliver(&asked);
+        let first = p.tick();
+        to(&mut p, b"secret 2", &[other]);
+        let (all, heard) = p.settle(first);
+        assert!(quiet(&all));
+        assert_eq!(heard, [event(1, Some(b"all"))]);
+        to(&mut p, b"secret 3", &[other]);
+        // Not even a packet, or its timing would tell.
+        let (all, _) = p.settle(vec![]);
+        assert!(all.is_empty(), "{all:?}");
+        p.server.remove(ROOM, key).unwrap();
+        assert!(p.settle(vec![]).0.is_empty());
+
+        // It turns up, goes on, and turns away, without a change of the value for the last.
+        to(&mut p, b"secret 4", &[other]);
+        to(&mut p, b"secret 4", &[me, other]);
+        assert_eq!(p.settle(vec![]).1, [event(key, Some(b"secret 4"))]);
+        to(&mut p, b"secret 4", &[me]);
+        assert!(p.settle(vec![]).0.is_empty(), "nothing is new to this one");
+        to(&mut p, b"secret 4", &[other]);
+        let (all, heard) = p.settle(vec![]);
+        assert_eq!(heard, [event(key, None)]);
+        assert!(all.iter().all(|s| !s.2.windows(6).any(|w| w == b"secret")));
+        // Who is not here is nobody, also when somebody gets that number later.
+        to(&mut p, b"secret 5", &[MemberId(9)]);
+        let mut out = Out::default();
+        p.server
+            .moved(p.now, membership(CLIENT, me.0, false), &mut out);
+        p.client
+            .moved(p.now, membership(SERVER, me.0, false), &mut out);
+        let asked = p.join(9);
+        assert!(quiet(&p.settle(asked).0));
+        let Side::Server(s) = &p.server.0 else {
+            panic!()
+        };
+        assert_eq!(s.rooms[&ROOM].ids, BTreeSet::from([2, 9]));
+    }
+
+    /// `cargo test -p velark-kit --release --lib report_state -- --ignored --nocapture`:
+    /// things that walk about in a square world, each a key that all see or only who is near.
+    #[test]
+    #[ignore = "prints a table"]
+    fn report_state() {
+        println!(
+            "| members | things | sees | kB/s each | kB/s of the server | CPU of the server |"
+        );
+        println!("| --: | --: | --: | --: | --: | --: |");
+        for (members, things) in [(20u32, 20u32), (100, 100), (100, 1000), (300, 300)] {
+            for near in [false, true] {
+                let limits = Limits::default();
+                let mut server = State::new(Role::Server, &limits);
+                let now = Instant::now();
+                let mut out = Out::default();
+                for m in 1..=members {
+                    server.moved(now, membership(PeerId(m.into()), m, true), &mut out);
+                    let ask = [&ROOM.0.to_be_bytes()[..], &1u32.to_be_bytes(), &[0; 12]].concat();
+                    let from = PeerId(m.into());
+                    assert!(server.receive(now, from, ACK, &ask, &mut out).is_ok());
+                }
+                let mut dice = 7u64;
+                let mut roll = || {
+                    dice ^= dice << 13;
+                    dice ^= dice >> 7;
+                    dice ^= dice << 17;
+                    (dice >> 11) as f32 / (1u64 << 53) as f32
+                };
+                let mut at: Vec<_> = (0..things).map(|_| (roll(), roll())).collect();
+                let (mut bytes, mut sees) = (0, 0);
+                let mut got = vec![0u32; members as usize + 1];
+                let mut busy = Duration::ZERO;
+                let ticks = 200u32;
+                for tick in 0..ticks {
+                    for (x, y) in &mut at {
+                        *x = (*x + (roll() - 0.5) * 0.01).clamp(0.0, 1.0);
+                        *y = (*y + (roll() - 0.5) * 0.01).clamp(0.0, 1.0);
+                    }
+                    let begun = Instant::now();
+                    for (key, &(x, y)) in at.iter().enumerate() {
+                        let mut value = [0; 20];
+                        value[..4].copy_from_slice(&x.to_be_bytes());
+                        value[4..8].copy_from_slice(&y.to_be_bytes());
+                        let key = key as u32;
+                        if !near {
+                            sees += members;
+                            server.set(ROOM, key, &value).unwrap();
+                            continue;
+                        }
+                        // A member is where the thing with its number is.
+                        let close: Vec<_> = (1..=members)
+                            .filter(|&m| {
+                                let (a, b) = at[m as usize - 1];
+                                (a - x).powi(2) + (b - y).powi(2) < 0.18f32.powi(2)
+                            })
+                            .map(MemberId)
+                            .collect();
+                        sees += close.len() as u32;
+                        server.set_for(ROOM, key, &value, &close).unwrap();
+                    }
+                    let mut out = Out::default();
+                    server.tick(now + tick * Duration::from_millis(50), &mut out);
+                    // Everything arrives at once.
+                    let mut upto = BTreeMap::new();
+                    for (to, channel, message) in out.sends {
+                        // After the first ticks, which hold the snapshots.
+                        bytes += if tick < 5 { 0 } else { message.len() };
+                        got[to.0 as usize] += u32::from(channel == Channel::Bulk);
+                        let end = if channel == Channel::Bulk { 7 } else { 15 };
+                        let version = u64::from_be_bytes(message[end..end + 8].try_into().unwrap());
+                        let known = upto.entry(to).or_insert(version);
+                        *known = version.max(*known);
+                    }
+                    for (from, version) in upto {
+                        let mut ack = ROOM.0.to_be_bytes().to_vec();
+                        ack.extend(1u32.to_be_bytes());
+                        ack.extend(version.to_be_bytes());
+                        ack.extend(got[from.0 as usize].to_be_bytes());
+                        let mut out = Out::default();
+                        assert!(server.receive(now, from, ACK, &ack, &mut out).is_ok());
+                    }
+                    busy += begun.elapsed();
+                }
+                let seconds = f64::from(ticks - 5) / 20.0;
+                let all = bytes as f64 / 1000.0 / seconds;
+                println!(
+                    "| {members} | {things} | {:.0} | {:.1} | {all:.0} | {:.1} % |",
+                    f64::from(sees) / f64::from(ticks * members),
+                    all / f64::from(members),
+                    busy.as_secs_f64() / f64::from(ticks) * 20.0 * 100.0,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn removals_that_somebody_never_saw_do_not_cost_them_a_snapshot() {
+        let mut p = Pair::new(Limits {
+            state_removals: 3,
+            ..Limits::default()
+        });
+        p.set(1, b"all");
+        let asked = p.join(1);
+        p.settle(asked);
+        for key in 10..50 {
+            p.server.set_for(ROOM, key, b"x", &[]).unwrap();
+        }
+        for key in 10..50 {
+            p.server.remove(ROOM, key).unwrap();
+        }
+        assert!(p.settle(vec![]).0.is_empty());
+        p.set(1, b"new");
+        let (all, heard) = p.settle(vec![]);
+        assert_eq!(heard, [event(1, Some(b"new"))]);
+        assert!(all.iter().all(|s| s.1 == Channel::State), "{all:?}");
+    }
+
+    #[test]
+    fn turns_that_nobody_asks_for_are_not_kept_for_good() {
+        let mut p = Pair::new(Limits {
+            state_removals: 10,
+            ..Limits::default()
+        });
+        let asked = p.join(1);
+        p.settle(asked);
+        for key in 0..500 {
+            p.server.set_for(ROOM, key, b"x", &[MemberId(1)]).unwrap();
+            p.server.set_for(ROOM, key, b"x", &[]).unwrap();
+            p.server.remove(ROOM, key).unwrap();
+        }
+        p.server.set_for(ROOM, 7, b"y", &[MemberId(1)]).unwrap();
+        let Side::Server(s) = &p.server.0 else {
+            panic!()
+        };
+        let table = &s.rooms[&ROOM];
+        let turned = &table.members[&CLIENT].turned;
+        assert!(turned.log.len() <= 10 && turned.keys.len() <= 10);
+        assert!(table.slots.len() <= 11);
+        assert_eq!(p.settle(vec![]).1, [event(7, Some(b"y"))]);
+        let Side::Server(s) = &p.server.0 else {
+            panic!()
+        };
+        let turned = &s.rooms[&ROOM].members[&CLIENT].turned;
+        assert!(turned.log.is_empty() && turned.keys.is_empty());
     }
 
     #[test]
@@ -1682,5 +2219,8 @@ mod tests {
         room.remove(1).await.unwrap();
         assert_eq!(room.get(1).await.unwrap(), None);
         assert_eq!(room.set(1, &[0; 2000]).await, Err(StateError::TooLarge));
+        // To nobody at all, the server still has it.
+        room.set_for(2, b"b", &[]).await.unwrap();
+        assert_eq!(room.get(2).await.unwrap(), Some(b"b".to_vec()));
     }
 }

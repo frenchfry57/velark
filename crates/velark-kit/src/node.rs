@@ -36,6 +36,9 @@ const FLUSH: Duration = Duration::from_secs(3);
 /// A client that has this much on the way waits before it sends more room messages. Calls
 /// and streams go on.
 const ENOUGH: usize = MESSAGES_WAITING / 2;
+/// The same if the engine takes fewer than this many more, of some 4200. Of tiny messages that
+/// many are on the way long before they are much.
+const FEW_LEFT: usize = 2048;
 /// Stream frames that wait for the application. An old frame is worth nothing, so the oldest
 /// goes first and a busy application does not fill the memory.
 const FRAMES_WAITING: usize = 256;
@@ -772,7 +775,8 @@ fn config(identity: Identity, limits: &Limits) -> Config {
     let mut config = Config::new(identity, channels());
     config.session_queue_bytes = SESSION_WAITING;
     config.max_sessions = limits.sessions;
-    config.max_sessions_per_peer = limits.sessions_per_key;
+    // The hub keeps to the limit, and tells whom it ends. This is for a crowd that comes at once.
+    config.max_sessions_per_peer = limits.sessions_per_key.max(1).saturating_mul(2);
     config.max_strangers = limits.strangers;
     config.max_strangers_per_host = limits.strangers_per_address;
     // Outside this the engine refuses to start, or sessions would end between two probes.
@@ -1061,6 +1065,16 @@ impl Driver {
         self.hub.conns().map(queued).max().unwrap_or(0)
     }
 
+    /// Whether so many room messages are on the way that few more fit.
+    fn few_left(&mut self) -> bool {
+        let Some(socket) = &mut self.socket else {
+            return false;
+        };
+        let endpoint = socket.endpoint();
+        let left = |conn| endpoint.messages_left(conn, Channel::Messages as u8);
+        self.hub.conns().filter_map(left).any(|n| n < FEW_LEFT)
+    }
+
     async fn act(&mut self) -> io::Result<()> {
         while let Some(action) = self.hub.action() {
             match action {
@@ -1109,6 +1123,7 @@ impl Driver {
         if self.role == Role::Client {
             // Pipes have a bound of their own, and must not hold up what people say.
             let much = self.queued().saturating_sub(self.hub.in_pipes()) > ENOUGH;
+            let much = much || self.few_left();
             self.hub.congested(much);
         }
         Ok(())
@@ -1197,6 +1212,57 @@ mod tests {
     /// Reads of the socket beyond the first in a turn, by all servers of this process.
     pub(super) static GATHERED: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
+
+    #[tokio::test]
+    async fn a_client_waits_with_tiny_messages_while_the_server_stands_still() {
+        const ALL: u32 = 20_000;
+        let (host, guest) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (server_key, client_key) = (host.public(), guest.public());
+        let (tell, told) = tokio::sync::oneshot::channel();
+        // On a thread of its own, which can be held up.
+        let serve = async move {
+            let local = "127.0.0.1:0".parse().unwrap();
+            let limits = Limits::default();
+            let mut server = Node::listen(local, host, [client_key], limits)
+                .await
+                .unwrap();
+            tell.send(server.local_addr()).unwrap();
+            let_in(&mut server).await;
+            let mut next = 0;
+            while next < ALL {
+                match server.next().await.unwrap() {
+                    Event::Message { body, .. } => {
+                        if next == 0 {
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                        assert_eq!(body[..], next.to_be_bytes());
+                        next += 1;
+                    }
+                    Event::Disconnected { reason, .. } => panic!("{reason:?} after {next}"),
+                    _ => {}
+                }
+            }
+        };
+        let server = std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            runtime.enable_all().build().unwrap().block_on(soon(serve));
+        });
+        let addr = told.await.unwrap();
+        let client = Node::connect(addr, server_key, guest, Limits::default());
+        let client = soon(client).await.unwrap();
+        let room = soon(client.join("a", b"")).await.unwrap();
+        soon(async {
+            for n in 0..ALL {
+                room.send(&n.to_be_bytes()).await.unwrap();
+            }
+        })
+        .await;
+        // The last ones are still on the way.
+        while !server.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        server.join().unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_flooded_server_loses_nothing_and_keeps_the_order() {
@@ -2070,6 +2136,61 @@ mod tests {
         .await;
         new.send(b"new").await.unwrap();
         until(&mut server, |e| matches!(e, Event::Message { .. })).await;
+    }
+
+    /// It used to hear nothing, took itself for lost after the idle timeout, came back and took
+    /// the place of the next one, for ever.
+    #[tokio::test]
+    async fn a_client_that_was_replaced_hears_so_and_stays_away() {
+        let limits = Limits {
+            sessions_per_key: 2,
+            ..Limits::default()
+        };
+        let (s, secret) = (Identity::generate().unwrap(), [9; 32]);
+        let (key, client) = (s.public(), || Identity::from_private(secret));
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let server = Node::listen(local, s, [client().public()], limits);
+        let mut server = soon(server).await.unwrap();
+        let at = server.local_addr();
+        let ended = |e: &Event| match e {
+            Event::Disconnected { peer, reason, .. } => Some((*peer, *reason)),
+            _ => None,
+        };
+        let (mut devices, mut gone) = (vec![], vec![]);
+        for _ in 0..3 {
+            let device = Node::connect(at, key, client(), limits);
+            let mut device = soon(device).await.unwrap();
+            until(&mut device, |e| matches!(e, Event::Connected { .. })).await;
+            loop {
+                match soon(server.next()).await.unwrap() {
+                    Event::Connected { .. } => break,
+                    e => gone.extend(ended(&e)),
+                }
+            }
+            devices.push(device);
+        }
+        let told = until(&mut devices[0], |e| matches!(e, Event::Disconnected { .. })).await;
+        let Event::Disconnected {
+            reason,
+            reconnecting,
+            ..
+        } = told
+        else {
+            unreachable!()
+        };
+        assert_eq!((reason, reconnecting), (Reason::Replaced, false));
+        let end = soon(devices[0].next()).await;
+        assert!(
+            matches!(end, Err(Error::Ended(Reason::Replaced))),
+            "{end:?}"
+        );
+        while gone.is_empty() {
+            gone.extend(ended(&soon(server.next()).await.unwrap()));
+        }
+        assert_eq!(gone, [(PeerId(1), Reason::Replaced)]);
+        // The others stay.
+        let sessions = server.handle.ask(|hub| hub.sessions()).await.unwrap();
+        assert_eq!(sessions, 2);
     }
 
     #[tokio::test]
