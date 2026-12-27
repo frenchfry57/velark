@@ -641,6 +641,75 @@ fn equal_channels_share_a_full_link() {
     assert_eq!(bytes(4), 0, "a lower priority still waits");
 }
 
+/// At this speed 40 ms are more packets than one acknowledgement can report.
+#[test]
+fn packets_that_come_very_late_are_not_taken_for_lost() {
+    let link = Link {
+        rate: Some(10e6),
+        queue: 100 * MS,
+        jitter: 40 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let channel = ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20);
+    let mut net = Net::new(&[channel], link, 1);
+    let mut i = 0;
+    for _ in 0..500 {
+        while net.send(0, 1, &numbered(i, 1100)) {
+            i += 1;
+        }
+        net.run_for(10 * MS);
+    }
+    let stats = net.conn(0).stats();
+    let lost = stats.packets_lost as f64 / stats.packets_tracked as f64;
+    assert!(lost < 0.02, "{lost} called lost, and nothing was");
+    let got: usize = net.inbox[1].iter().map(|m| m.len).sum();
+    assert!(got > 38_000_000, "{got} of 50 MB");
+}
+
+#[test]
+fn a_channel_with_patience_gets_its_share_of_a_line_that_is_too_slow() {
+    // What channels 1 to 4 get out of a line that voice alone could fill, in bytes.
+    let shares = |patience: [u8; 2]| {
+        let link = Link {
+            rate: Some(100e3),
+            queue: 50 * MS,
+            ..Link::clean(10 * MS)
+        };
+        let channels = [
+            ChannelConfig::unordered(1)
+                .max_age((150 * MS).into())
+                .priority(0),
+            ChannelConfig::reliable(2).priority(1).patience(patience[0]),
+            ChannelConfig::reliable(3).priority(2).patience(patience[1]),
+            ChannelConfig::reliable(4).priority(3),
+        ];
+        let mut net = Net::new(&channels, link, 5);
+        for i in 0..1000 {
+            net.send(0, 1, &numbered(i, 1100));
+            net.send(0, 1, &numbered(i, 1100));
+            for channel in 2..=4 {
+                while net.send(0, channel, &numbered(i, 1100)) {}
+            }
+            net.run_for(10 * MS);
+        }
+        [1, 2, 3, 4].map(|channel| -> usize {
+            let of = net.inbox[1].iter().filter(|m| m.channel == channel);
+            of.map(|m| m.len).sum()
+        })
+    };
+    let strict = shares([0, 0]);
+    let rest: usize = strict[1..].iter().sum();
+    assert!(rest * 50 < strict[0], "a lower priority waits: {strict:?}");
+    let [voice, second, third, last] = shares([9, 9]);
+    // One packet in ten or eleven each.
+    for share in [second, third] {
+        let part = share as f64 / (voice + second + third) as f64;
+        assert!((0.07..0.13).contains(&part), "{part}");
+    }
+    assert!(last * 50 < voice, "it has no patience, so it waits: {last}");
+    assert!(voice * 4 > strict[0] * 3, "{voice} of {}", strict[0]);
+}
+
 #[test]
 fn a_blackout_ends_quickly_once_the_link_is_back() {
     let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 3);
@@ -1082,8 +1151,13 @@ fn sums_cannot_smuggle_other_frames() {
 }
 
 /// Every last fragment announces a message of its own, so each makes an older one give way.
+/// The room of a message that gives way serves one of the same size, but not one twice as large.
 #[test]
 fn small_fragments_of_large_messages_are_cheap() {
+    small_fragments(&[1024]);
+    small_fragments(&[1024, 511]);
+}
+fn small_fragments(counts: &[u16]) {
     const LARGEST: usize = 1024 * MAX_FRAGMENT;
     let channel = ChannelConfig::unordered(1)
         .max_message(LARGEST)
@@ -1099,9 +1173,10 @@ fn small_fragments_of_large_messages_are_cheap() {
             end: MAX_DATAGRAM - 25,
         };
         while w.room() > 14 {
+            let count = counts[seq as usize % counts.len()];
             let shard = Shard::Data {
-                index: 1023,
-                count: 1024,
+                index: count - 1,
+                count,
             };
             Data {
                 mode: 1,
@@ -1122,7 +1197,10 @@ fn small_fragments_of_large_messages_are_cheap() {
     }
     // The fastest one: a busy machine delays many, but slow code delays all.
     let fastest = took.iter().min().unwrap();
-    assert!(*fastest < std::time::Duration::from_millis(3), "{took:?}");
+    assert!(
+        *fastest < std::time::Duration::from_millis(3),
+        "{counts:?}: {took:?}"
+    );
 }
 
 /// A change of keys leaves out up to a million packet numbers, while packets and

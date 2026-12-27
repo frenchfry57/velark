@@ -515,6 +515,10 @@ impl Outbox {
     }
 }
 
+/// Room for reassembly costs time to clear. Each byte that arrives pays for this many.
+/// Messages of which a quarter arrives pay for themselves. Lone fragments do not.
+const PAYS: usize = 4;
+
 /// A message in reassembly.
 struct Partial {
     seq: u64,
@@ -543,6 +547,8 @@ pub(crate) struct Inbox {
     /// Sequence numbers already delivered, or too old to tell. 2 kB that a channel which
     /// has received nothing does without, as a reliable one always does.
     seen: Option<Box<Window<256>>>,
+    /// Bytes of room that no arrived ones have paid for, see `PAYS`.
+    unpaid: usize,
     newest: u64,
     /// Messages completed with the help of parity.
     pub rebuilt: u64,
@@ -562,6 +568,7 @@ impl Inbox {
             partials: Vec::new(),
             bytes: 0,
             seen: None,
+            unpaid: 0,
             newest: 0,
             rebuilt: 0,
         }
@@ -621,6 +628,7 @@ impl Inbox {
         if !len_ok {
             return Err(Violation);
         }
+        self.unpaid = self.unpaid.saturating_sub(PAYS * d.payload.len());
         if !self.fresh(seq) {
             return Ok(());
         }
@@ -628,6 +636,12 @@ impl Inbox {
         let i = match self.partials.iter().position(|p| p.seq == seq) {
             Some(i) => i,
             None => {
+                // Twice of what may be held at once is free. Beyond that the message is
+                // lost, or tiny fragments of ever new ones would keep us busy.
+                if self.unpaid + size > 2 * self.budget {
+                    self.newest = self.newest.max(seq);
+                    return Ok(());
+                }
                 // Room of a message that gives way. Clearing it would cost more than all else
                 // here, and nothing is read before a fragment or a repair has written it.
                 let mut data = Vec::new();
@@ -643,6 +657,7 @@ impl Inbox {
                 if data.capacity() > 2 * size {
                     data = Vec::new(); // The budget would not count the rest.
                 }
+                self.unpaid += size;
                 data.resize(size, 0);
                 self.newest = self.newest.max(seq);
                 self.bytes += size;
@@ -1068,5 +1083,58 @@ mod tests {
         assert_eq!((next(&mut o), next(&mut o)), (Some(0), Some(1)));
         o.lost(0, 0);
         assert_eq!(next(&mut o), Some(2));
+    }
+
+    /// Hand over one fragment and return the room that it took for a new message.
+    fn offer(i: &mut Inbox, seq: u32, index: u16, count: u16, payload: &[u8]) -> usize {
+        let d = Data {
+            mode: Mode::Unordered as u8,
+            channel: 1,
+            seq,
+            short: false,
+            shard: Some(Shard::Data { index, count }),
+            more: false,
+            payload,
+        };
+        let held = |i: &Inbox| i.partials.iter().any(|p| p.seq == u64::from(seq));
+        let before = held(i);
+        i.receive(&d, |_| {}).unwrap();
+        usize::from(!before && held(i)) * usize::from(count) * MAX_FRAGMENT
+    }
+
+    #[test]
+    fn tiny_fragments_of_many_messages_make_little_work() {
+        let cfg = ChannelConfig::unordered(1).max_message(256 * 1024);
+        let most = cfg.max_message.div_ceil(MAX_FRAGMENT) as u16;
+        let mut i = Inbox::new(&cfg);
+        let mut room = 0;
+        for n in 0..1000 {
+            let count = [most, most / 2 - 1][n as usize % 2];
+            room += offer(&mut i, n, count - 1, count, &[1]);
+        }
+        assert!(room <= 2 * Inbox::budget(&cfg) + 1000 * PAYS, "{room}");
+        // An honest sender is heard again soon.
+        let whole = |i: &mut Inbox, n| {
+            (0..most - 1).for_each(|index| _ = offer(i, n, index, most, &[2; MAX_FRAGMENT]));
+            offer(i, n, most - 1, most, &[2]);
+            !i.fresh(n.into())
+        };
+        whole(&mut i, 1000);
+        assert!(whole(&mut i, 1001));
+    }
+
+    #[test]
+    fn messages_that_lose_most_of_their_fragments_are_all_taken_up() {
+        let cfg = ChannelConfig::unordered(1).max_message(64 * 1024);
+        let most = cfg.max_message.div_ceil(MAX_FRAGMENT) as u16;
+        let mut i = Inbox::new(&cfg);
+        for n in 0..500 {
+            // Three of ten arrive, the last one first.
+            let mut taken = offer(&mut i, n, most - 1, most, &[1]);
+            for index in (0..most - 1).filter(|index| index % 10 < 3) {
+                taken += offer(&mut i, n, index, most, &[1; MAX_FRAGMENT]);
+            }
+            assert_eq!(taken, usize::from(most) * MAX_FRAGMENT, "message {n}");
+        }
     }
 }

@@ -347,7 +347,7 @@ impl Room {
     /// From a client to the application of the server. From the server to every member.
     ///
     /// A client waits here while much of what it sent is still on the way. A server never
-    /// waits for its members: one that falls 1 MiB behind is disconnected.
+    /// waits for its members: one that falls 1 MiB or some 4000 messages behind is disconnected.
     pub async fn send(&self, body: &[u8]) -> Result<(), RoomError> {
         loop {
             let body = body.to_vec();
@@ -1011,6 +1011,24 @@ impl Rooms {
         Ok(())
     }
 
+    /// To one member, however many there are.
+    fn tell(
+        &self,
+        id: RoomId,
+        from: MemberId,
+        to: MemberId,
+        body: &[u8],
+        out: &mut Out,
+    ) -> Result<(), RoomError> {
+        let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
+        let &peer = room.members.get(&to).ok_or(RoomError::NoSuchMember)?;
+        if body.len() > self.message {
+            return Err(RoomError::TooLarge);
+        }
+        send(out, peer, said(id, from, body));
+        Ok(())
+    }
+
     fn send(&mut self, id: RoomId, body: &[u8], out: &mut Out) -> Result<(), RoomError> {
         if self.role == Role::Server {
             return self.relay(id, MemberId::SERVER, body, |_| true, out);
@@ -1036,11 +1054,7 @@ impl Rooms {
         out: &mut Out,
     ) -> Result<(), RoomError> {
         self.only(Role::Server)?;
-        let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
-        if !room.members.contains_key(&member) {
-            return Err(RoomError::NoSuchMember);
-        }
-        self.relay(id, MemberId::SERVER, body, |m| m == member, out)
+        self.tell(id, MemberId::SERVER, member, body, out)
     }
 
     fn pass_on(
@@ -1054,10 +1068,10 @@ impl Rooms {
         self.only(Role::Server)?;
         let room = self.server.rooms.get(&id).ok_or(RoomError::Gone)?;
         let never = from == MemberId::SERVER || from.0 >= room.next_member;
-        if never || from == to || !room.members.contains_key(&to) {
+        if never || from == to {
             return Err(RoomError::NoSuchMember);
         }
-        self.relay(id, from, body, |m| m == to, out)
+        self.tell(id, from, to, body, out)
     }
 
     fn send_to_others(
@@ -1635,6 +1649,135 @@ mod tests {
         };
         events.iter().filter_map(message).collect()
     }
+    /// A client says something 60 times a second, and the server answers each at once with
+    /// 200 bytes: what a player presses, and what the world does with it. In messages, or in
+    /// a data stream each way. Returns how long each took.
+    fn play(
+        seed: u64,
+        link: Link,
+        streams: bool,
+        hz: u32,
+        count: u32,
+    ) -> (Vec<Duration>, (u64, u64)) {
+        let mut w = world(seed, 1, link);
+        let (room, me) = enter(&mut w, 1, "a");
+        let now = w.now;
+        let (data, all) = (StreamKind::Data, None);
+        let input = w.nodes[1].hub.with(now, |p, now, out| {
+            p.streams.start(now, room, all, data, out).unwrap()
+        });
+        let world = w.nodes[0].hub.with(now, |p, now, out| {
+            p.streams.hear(room, data, crate::Hear::Alone).unwrap();
+            p.streams.start(now, room, Some(me), data, out).unwrap()
+        });
+        settle(&mut w);
+        let say = |w: &mut World, node: usize, number: u32| {
+            let mut body = [0; 200];
+            body[..4].copy_from_slice(&number.to_be_bytes());
+            let body = &body[..if node == 0 { 200 } else { 30 }];
+            let (slot, _, over, _) = if node == 0 { &world } else { &input };
+            let now = w.now;
+            w.nodes[node].hub.with(now, |p, now, out| match streams {
+                true => p
+                    .streams
+                    .push(now, *slot, over, (number, 0, None), body, out),
+                false => p.rooms.send(room, body, out).unwrap(),
+            });
+        };
+        let said = |w: &mut World, node: usize| -> Vec<u32> {
+            let body = |e: Event| match e {
+                Event::Message { body, .. } => Some(body),
+                Event::Stream { frame, .. } => Some(frame.data),
+                _ => None,
+            };
+            (events(w, node).into_iter().filter_map(body))
+                .map(|b| u32::from_be_bytes(b[..4].try_into().unwrap()))
+                .collect()
+        };
+        let (start, mut took) = (w.now, vec![]);
+        let every = Duration::from_secs(1) / hz;
+        let before = w.sent;
+        for number in 0..count + 2 * hz {
+            if number < count {
+                say(&mut w, 1, number);
+            }
+            let end = start + every * (number + 1);
+            while w.now < end {
+                let left = end - w.now;
+                w.run(left, |w| w.nodes.iter().any(|n| !n.events.is_empty()));
+                for number in said(&mut w, 0) {
+                    say(&mut w, 0, number);
+                }
+                for number in said(&mut w, 1) {
+                    took.push(w.now - (start + every * number));
+                }
+            }
+        }
+        (took, (w.sent.0 - before.0, w.sent.1 - before.1))
+    }
+
+    #[test]
+    fn a_lost_input_does_not_hold_up_the_next_ones() {
+        let late = |streams| {
+            let mut took = vec![];
+            for seed in 1..=4 {
+                let link = Link {
+                    loss: 5,
+                    ..Link::good()
+                };
+                took.extend(play(seed, link, streams, 60, 3000).0);
+            }
+            assert!(took.len() > 11_980, "{}", took.len());
+            took.sort();
+            took[took.len() * 99 / 100]
+        };
+        // Until some are lost, nobody knows that the way loses any.
+        let (messages, streams) = (late(false), late(true));
+        assert!(streams * 5 < messages * 4, "{streams:?} {messages:?}");
+        assert!(streams < Duration::from_millis(55), "{streams:?}");
+    }
+
+    /// `cargo test -p velark-kit --release --lib report_input -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn report_input() {
+        println!(
+            "| a second | RTT | loss | way | came back | p50 | p95 | p99 | p99.9 | packets | bytes |"
+        );
+        println!("|--:|--:|--:|---|--:|--:|--:|--:|--:|--:|--:|");
+        let paths = [(20, 0), (20, 2), (40, 5), (60, 2), (60, 10), (120, 5)];
+        for (hz, (rtt, loss)) in [60, 20].into_iter().flat_map(|hz| paths.map(|p| (hz, p))) {
+            for streams in [false, true] {
+                let (mut took, mut sent) = (vec![], (0, 0));
+                let (seeds, count) = (10, 100 * hz);
+                for seed in 1..=seeds {
+                    let link = Link {
+                        delay: Duration::from_millis(rtt / 2),
+                        loss,
+                        ..Link::good()
+                    };
+                    let (each, cost) = play(seed, link, streams, hz, count);
+                    took.extend(each);
+                    sent = (sent.0 + cost.0, sent.1 + cost.1);
+                }
+                took.sort();
+                let at = |p: f64| took[(took.len() as f64 * p) as usize].as_secs_f64() * 1e3;
+                let all = seeds as f64 * f64::from(count);
+                println!(
+                    "| {hz} | {rtt} ms | {loss} % | {} | {:.2} % | {:.0} | {:.0} | {:.0} | {:.0} | {:.1} | {:.0} |",
+                    if streams { "streams" } else { "messages" },
+                    100.0 * took.len() as f64 / all,
+                    at(0.5),
+                    at(0.95),
+                    at(0.99),
+                    at(0.999),
+                    sent.0 as f64 / all,
+                    sent.1 as f64 / all
+                );
+            }
+        }
+    }
+
     #[test]
     fn both_sides_name_the_same_members() {
         let mut w = world(3, 3, Link::good());

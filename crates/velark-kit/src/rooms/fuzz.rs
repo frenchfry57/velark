@@ -5,7 +5,7 @@
 //! `FUZZ_COUNT` search further, as in `velark-native`.
 use super::*;
 use crate::{
-    Reason,
+    Hear, Reason, StreamKind,
     hub::Parts,
     sim::{Link, World},
     wire::Area,
@@ -101,7 +101,7 @@ fn run(seed: u64) -> [u64; 3] {
     });
     w.run(Duration::from_secs(2), |_| false);
     let mut asked: Vec<JoinRequest> = vec![];
-    let mut answers = vec![];
+    let (mut answers, mut own) = (vec![], vec![]);
     let [mut joined, mut cut, mut said] = [0; 3];
     let steps = 100 + d.below(500);
     for step in 0..steps {
@@ -137,12 +137,42 @@ fn run(seed: u64) -> [u64; 3] {
                 let (peer, serial) = (ask.0.peer, ask.0.serial);
                 let ok = with(&mut w, 0, |p, out| p.rooms.accept(peer, serial, out));
                 joined += u64::from(ok.is_ok());
+                // Every other time the server listens and speaks as well. No dice, so that a
+                // seed that found something still does the same.
+                if let (&Ok(room), 0) = (&ok, seed % 2) {
+                    let now = w.now;
+                    with(&mut w, 0, |p, out| {
+                        let _ = p.streams.hear(
+                            room,
+                            StreamKind::Data,
+                            [Hear::Alone, Hear::Too][step % 2],
+                        );
+                        let _ = p.streams.hear(
+                            room,
+                            StreamKind::Voice,
+                            [Hear::Off, Hear::Alone][step % 2],
+                        );
+                        let _ = p.streams.hear(room, StreamKind::Video, Hear::Too);
+                        let to = (step % 2 == 0).then_some(member);
+                        for kind in [StreamKind::Data, StreamKind::Voice] {
+                            own.extend(p.streams.start(now, room, to, kind, out));
+                        }
+                    });
+                }
             }
             5 => {
                 let _ = with(&mut w, client, |p, out| p.rooms.send(room, &value, out));
             }
             6 => {
                 let _ = with(&mut w, 0, |p, out| p.rooms.send(room, &value, out));
+                let now = w.now;
+                for (slot, _, over, _) in &own {
+                    let meta = (step as u32, 0, None);
+                    let data = &value[..value.len().min(1000)];
+                    with(&mut w, 0, |p, out| {
+                        p.streams.push(now, *slot, over, meta, data, out)
+                    });
+                }
             }
             7 => {
                 let _ = with(&mut w, client, |p, out| p.rooms.leave(room, None, out));
@@ -151,7 +181,10 @@ fn run(seed: u64) -> [u64; 3] {
                 let _ = with(&mut w, 0, |p, out| p.rooms.kick(room, member, 1, out));
             }
             9 => {
-                let _ = with(&mut w, 0, |p, _| p.state.set(room, key, &value));
+                let _ = with(&mut w, 0, |p, _| match step % 2 {
+                    0 => p.state.set(room, key, &value),
+                    _ => p.state.set_for(room, key, &value, &[member]),
+                });
             }
             10 => {
                 let _ = with(&mut w, 0, |p, _| p.state.remove(room, key));

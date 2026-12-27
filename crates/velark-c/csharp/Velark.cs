@@ -19,7 +19,9 @@ namespace Velark
     {
         Priority = 1, MaxMessage = 2, QueueBytes = 3, MaxAgeMs = 4, Window = 5, Ordered = 6, Repair = 7,
         /// <summary>1 allows ConnectEarly. Both ends need it.</summary>
-        Early = 8
+        Early = 8,
+        /// <summary>1 repairs lost unordered messages at once, for input.</summary>
+        Prompt = 9
     }
     public enum Setting : uint
     {

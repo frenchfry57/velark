@@ -5,13 +5,23 @@ on:
 permissions:
   contents: read
 jobs:
-  with-278:
+  pipe:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo +stable clippy --locked -p velark-demo -p velark-sys --all-targets -- -D warnings
-      - run: cargo +stable test --locked -p velark-demo
+      - run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release -p velark-demo && cp target/release/velark-demo ../after
+          git fetch -q --depth 50 https://github.com/YVL113/velark main
+          git checkout -q -f a26cbd5e27cb97a5c54e3fca5cdccb33ef11ad99
+          cargo +stable build --locked --release -p velark-demo && cp target/release/velark-demo ../before
+      - run: |
+          cd ..; for v in before after; do ./$v host 127.0.0.1:0 > $v.txt & done; sleep 2; cat before.txt after.txt
+          for round in 1 2 3 4 5; do for loss in "20 40 10" "5 40 10" "1 40 10" "0 40 10"; do for v in before after; do
+            set -- $loss; line=$(grep -o '[0-9.:]*/[0-9a-f]\{64\}' $v.txt | head -1)
+            ./$v bots 8 $line --seconds 20 --loss $1 --delay $2 --jitter $3 --rate 20 --file > out.txt 2>&1 || true
+            echo "@ $v loss=$1 | $(grep -E '^file|^calls|later|^sessions|^positions' out.txt | tr -s ' ' | tr '\n' '|')"
+          done; done; done

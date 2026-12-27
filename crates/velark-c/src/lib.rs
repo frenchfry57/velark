@@ -259,6 +259,7 @@ pub unsafe extern "C" fn velark_config_channel_set(
             VELARK_CHANNEL_ORDERED => c.ordered = switch(value)?,
             VELARK_CHANNEL_REPAIR => c.repair = switch(value)?,
             VELARK_CHANNEL_EARLY => c.early = switch(value)?,
+            VELARK_CHANNEL_PROMPT => c.prompt = switch(value)?,
             _ => return Err(VELARK_ERROR_ARGUMENT),
         }
         Ok(())

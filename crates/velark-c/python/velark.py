@@ -28,7 +28,7 @@ BY_US, BY_PEER, IDLE, HANDSHAKE_TIMEOUT, PROTOCOL, SUPERSEDED = 1, 2, 3, 4, 5, 6
 
 _NOT_CONNECTED, _FULL = -5, -8
 _CHANNEL = {"priority": 1, "max_message": 2, "queue_bytes": 3, "max_age_ms": 4, "window": 5,
-            "ordered": 6, "repair": 7, "early": 8}
+            "ordered": 6, "repair": 7, "early": 8, "prompt": 9}
 _SOCKET = {"max_sessions": 1, "max_sessions_per_peer": 2, "max_strangers": 3,
            "max_strangers_per_host": 4, "session_queue_bytes": 5, "idle_timeout_ms": 6,
            "keepalive_ms": 7, "padding": 8}
@@ -116,7 +116,7 @@ def public_key(secret):
 
 class Channel:
     """How a channel delivers, and any of: priority, max_message, queue_bytes, max_age_ms,
-    window, ordered, repair, early. velark.h explains them."""
+    window, ordered, repair, early, prompt. velark.h explains them."""
 
     def __init__(self, mode, **settings):
         self.mode = mode

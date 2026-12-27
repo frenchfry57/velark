@@ -59,6 +59,7 @@ extern "C" {
 #define VELARK_CHANNEL_ORDERED 6     /* 0 lets reliable messages overtake each other. 1 */
 #define VELARK_CHANNEL_REPAIR 7      /* 0 turns repair of unreliable messages off. 1 */
 #define VELARK_CHANNEL_EARLY 8       /* 1 allows velark_connect_early, on both ends. 0 */
+#define VELARK_CHANNEL_PROMPT 9      /* 1 repairs lost unordered messages at once, for input. 0 */
 
 /* ---- settings of a socket ---- */
 #define VELARK_MAX_SESSIONS 1           /* 1 to 65535. 1024 */

@@ -5,7 +5,7 @@ use crate::{
     hello::Limits,
     hub::{Action, Hub},
     part::Role,
-    wire::{Channel, MANY, SESSION_WAITING, channels},
+    wire::{Channel, channels, session_waiting},
 };
 use std::{
     collections::BTreeMap,
@@ -17,6 +17,10 @@ use velark_native::{
 };
 
 mod memory;
+mod tamper;
+
+/// Changes what a node sends: a message comes in, and any number of them go out.
+pub type Tamper = Box<dyn FnMut(&mut Vec<(Channel, Vec<u8>)>)>;
 
 /// The seeds of a test that tries `count` of them. `SEED_TIMES=100` tries a hundred times as
 /// many, and `SEED_FROM` others. A test that fails shows the seed as the last one it named.
@@ -103,12 +107,18 @@ pub struct World {
     pub now: Instant,
     pub nodes: Vec<SimNode>,
     pub link: Link,
+    /// Bytes that anybody sent, lost or not.
+    pub posted: u64,
     key: PublicKey,
     /// What each node was made from, to start one anew.
     configs: Vec<Config>,
+    /// The node whose messages are changed, and how.
+    pub tamper: Option<(usize, Tamper)>,
     wire: BTreeMap<(Instant, u64), (usize, SocketAddr, Vec<u8>)>,
     serial: u64,
     dice: u64,
+    /// Packets and bytes that all nodes have sent.
+    pub sent: (u64, u64),
 }
 impl World {
     pub fn new(seed: u64, clients: usize, link: Link) -> Self {
@@ -119,8 +129,9 @@ impl World {
         let keys: Vec<_> = ids.iter().map(Identity::public).collect();
         let configs: Vec<Config> = (ids.into_iter().enumerate())
             .map(|(i, id)| {
-                let mut config = Config::new(id, channels());
-                config.session_queue_bytes = SESSION_WAITING;
+                let role = if i == 0 { Role::Server } else { Role::Client };
+                let mut config = Config::new(id, channels(role));
+                config.session_queue_bytes = session_waiting(role);
                 if i == 0 {
                     config.allowed_peers.extend(&keys[1..]);
                 }
@@ -147,10 +158,13 @@ impl World {
             nodes: nodes.collect(),
             configs,
             link,
+            posted: 0,
             key: keys[0],
             wire: BTreeMap::new(),
             serial: 0,
+            sent: (0, 0),
             dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            tamper: None,
         }
     }
     /// The sessions of a node end at once, as if its network had been gone for long. The
@@ -192,8 +206,10 @@ impl World {
         let Some(i) = self.nodes.iter().position(|n| n.addr == to) else {
             return;
         };
+        self.sent = (self.sent.0 + 1, self.sent.1 + data.len() as u64);
         let sender = self.nodes.iter().position(|n| n.addr == from);
         let mut through = self.now;
+        self.posted += data.len() as u64;
         if let Some(s) = sender {
             if let Some(pipe) = &mut self.nodes[s].up {
                 let Some(done) = pipe.pass(through, data.len()) else {
@@ -239,10 +255,20 @@ impl World {
                     Action::Admit(key, true) => n.end.allow(key),
                     Action::Admit(key, false) => n.end.revoke(&key),
                     Action::Send(conn, channel, message) => {
-                        match n.end.send(now, conn, channel as u8, &message, &mut out) {
-                            Ok((Sent::Datagram(k), to)) => leaving.push((to, out[..k].to_vec())),
-                            Ok(_) => {}
-                            Err(e) => n.hub.refused(conn, channel, e),
+                        let mut sends = vec![(channel, message)];
+                        let mut honest = true;
+                        if let Some((_, f)) = self.tamper.as_mut().filter(|t| t.0 == i) {
+                            honest = false;
+                            f(&mut sends);
+                        }
+                        for (channel, message) in sends {
+                            match n.end.send(now, conn, channel as u8, &message, &mut out) {
+                                Ok((Sent::Datagram(k), to)) => {
+                                    leaving.push((to, out[..k].to_vec()));
+                                }
+                                Err(e) if honest => n.hub.refused(conn, channel, e),
+                                _ => {}
+                            }
                         }
                     }
                     Action::Close(conn, code) => n.end.close(conn, code),
@@ -255,8 +281,8 @@ impl World {
                         }
                     }
                     Action::Stop(reason) => n.stopped = Some(reason),
-                    Action::Widen(conn) => {
-                        let wide = n.end.set_window(conn, Channel::Messages as u8, MANY);
+                    Action::Widen(conn, channel, segments) => {
+                        let wide = n.end.set_window(conn, channel as u8, segments);
                         n.wide += usize::from(wide);
                     }
                 }
@@ -369,7 +395,7 @@ mod tests {
         assert!(w.run(LONG, met));
         assert_eq!(
             w.nodes.iter().map(|n| n.wide).collect::<Vec<_>>(),
-            [1, 0, 1]
+            [2, 0, 1]
         );
     }
 

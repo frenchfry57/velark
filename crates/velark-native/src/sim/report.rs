@@ -822,6 +822,109 @@ fn lone_events_survive_loss_without_waiting_for_a_round_trip() {
     }
 }
 
+/// Pieces of 40 bytes, so many a second, that are of use for 150 ms. How long each took, with the
+/// packets and bytes that both ends sent for it.
+fn input(channel: ChannelConfig, link: Link, seed: u64, hz: u32, count: u32) -> (Flow, [f64; 2]) {
+    let mut net = Net::new(&[channel], link, seed);
+    net.run_for(MS * 100);
+    let (every, start) = (Duration::from_secs(1) / hz, net.now);
+    let before = (net.packets.clone(), net.bytes.clone());
+    for i in 0..count {
+        net.run(start + every * i).expect("session stays healthy");
+        assert!(net.send(0, 1, &numbered(i, 40)));
+    }
+    net.run_for(Duration::from_secs(2));
+    let cost = [
+        net.packets[0] + net.packets[1] - before.0[0] - before.0[1],
+        net.bytes[0] + net.bytes[1] - before.1[0] - before.1[1],
+    ];
+    let mut flow = Flow::default();
+    for m in &net.inbox[1] {
+        flow.delays.push(m.at - (start + every * m.number));
+    }
+    flow.sent = count.into();
+    flow.lost = flow.sent - flow.delays.len() as u64;
+    (flow, cost.map(|c| c as f64 / f64::from(count)))
+}
+fn kinds_of_input() -> [(&'static str, ChannelConfig); 3] {
+    let unordered = ChannelConfig::unordered(1).max_age((150 * MS).into());
+    [
+        ("unordered", unordered.clone()),
+        ("prompt", unordered.prompt(true)),
+        ("reliable", ChannelConfig::reliable(1)),
+    ]
+}
+
+/// A lost piece used to come a round trip later, since that was still in time.
+#[test]
+fn prompt_messages_do_not_wait_for_a_retransmission() {
+    for (rtt, loss, hz) in [(40, 5.0, 60), (40, 5.0, 20), (60, 2.0, 60)] {
+        let link = Link {
+            loss: Loss::Random(loss),
+            ..Link::clean(rtt * MS / 2)
+        };
+        let [usual, prompt, _] = kinds_of_input().map(|(_, channel)| {
+            let mut all = Flow::default();
+            for seed in 1..=5 {
+                all.add(input(channel.clone(), link, seed, hz, 2000).0);
+            }
+            (all.percentile(0.99), all.lost)
+        });
+        let best = f64::from(rtt) / 2.0;
+        assert!(usual.0 > best * 2.0, "{usual:?}");
+        assert!(prompt.0 < best + 10.0 && prompt.1 <= 2, "{prompt:?}");
+    }
+}
+
+/// It costs nothing where nothing is lost.
+#[test]
+fn prompt_messages_cost_no_more_on_a_clean_path() {
+    let link = Link::clean(20 * MS);
+    let [usual, prompt, _] = kinds_of_input().map(|(_, c)| input(c, link, 1, 60, 2000).1);
+    assert_eq!(usual, prompt);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn report_input() {
+    println!(
+        "| a second | RTT ms | loss | channel | lost | p50 | p95 | p99 | p99.9 ms | packets | bytes |"
+    );
+    println!("|--:|--:|--:|---|--:|--:|--:|--:|--:|--:|--:|");
+    let paths = [
+        (20, 0.0),
+        (20, 2.0),
+        (40, 5.0),
+        (60, 2.0),
+        (60, 10.0),
+        (120, 5.0),
+    ];
+    for (hz, (rtt, loss)) in [60, 20].into_iter().flat_map(|hz| paths.map(|p| (hz, p))) {
+        let link = Link {
+            loss: Loss::Random(loss),
+            ..Link::clean(rtt * MS / 2)
+        };
+        for (name, channel) in kinds_of_input() {
+            let (mut all, mut cost) = (Flow::default(), [0.0; 2]);
+            for seed in 1..=10 {
+                let (flow, each) = input(channel.clone(), link, seed, hz, hz * 100);
+                all.add(flow);
+                cost = [0, 1].map(|i| cost[i] + each[i] / 10.0);
+            }
+            println!(
+                "| {hz} | {rtt} | {loss} % | {name} | {:.2} % | {:.0} | {:.0} | {:.0} | {:.0} | {:.1} | {:.0} |",
+                all.missed(),
+                all.percentile(0.5),
+                all.percentile(0.95),
+                all.percentile(0.99),
+                all.percentile(0.999),
+                cost[0],
+                cost[1]
+            );
+        }
+    }
+}
+
 /// Voice and events used to cost 2.44 times their size, since every packet had a separate
 /// acknowledgement.
 #[test]

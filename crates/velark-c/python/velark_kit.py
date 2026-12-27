@@ -1,5 +1,5 @@
-"""Rooms, shared state, calls and streams for Python. Needs velark.py beside it, and a library
-built with `cargo build --release -p velark-c --features kit`.
+"""Rooms, shared state, calls, streams and pipes for Python. Needs velark.py beside it, and a
+library built with `cargo build --release -p velark-c --features kit`.
 
     import velark, velark_kit as kit
 
@@ -27,7 +27,11 @@ MESSAGE, MEMBER_JOINED, MEMBER_LEFT, REMOVED, REJOINED, REJOIN_FAILED = 8, 9, 10
 STATE, RESYNCED = 14, 15
 CALL, ANSWER, CALL_FAILED = 16, 17, 18
 STREAM_OPENED, STREAM, STREAM_CLOSED, BITRATE, KEY_WANTED, QUALITY = 19, 20, 21, 22, 23, 24
+PIPE_OFFERED, PIPE_DATA, PIPE_WRITABLE, PIPE_ENDED = 25, 26, 27, 28
+INTRODUCED = 29
 VOICE, VIDEO, DATA = 0, 1, 2
+HEAR_OFF, HEAR_TOO, HEAR_ALONE = 0, 1, 2
+ROUTE_EVERYONE, ROUTE_ONLY = 0, 1
 KEY, DELTA, DISPOSABLE = 0, 1, 2
 SERVER = 0
 
@@ -68,10 +72,19 @@ def _declare():
         ("room_send_to_others", any_, u64, u32, text, size), ("room_kick", any_, u64, u32, u32),
         ("room_leave", any_, u64), ("room_members", any_, u64, out32, size),
         ("room_set", any_, u64, u32, text, size), ("room_remove", any_, u64, u32),
+        ("room_set_for", any_, u64, u32, text, size, out32, size),
         ("node_call", any_, u64, u32, text, size, u32, out32),
         ("node_answer", any_, u32, text, size), ("node_refuse", any_, u32, u32),
-        ("room_open_stream", any_, u64, u32, out32),
+        ("room_open_stream", any_, u64, u32, out32), ("room_hear", any_, u64, u32, u32),
+        ("room_open_stream_to", any_, u64, u32, u32, out32),
+        ("room_route", any_, u64, u32, u32, any_, size),
+        ("room_route_stream", any_, u64, u32, u32, u32, any_, size),
         ("stream_push", any_, u32, u64, u32, text, size), ("stream_close", any_, u32),
+        ("node_open_pipe", any_, u64, text, size, out32), ("pipe_accept", any_, u32),
+        ("pipe_write", any_, u32, any_, size, c.POINTER(size)), ("pipe_finish", any_, u32),
+        ("pipe_stop", any_, u32, u32),
+        ("node_introduce", any_, u64, u64), ("node_decline", any_, u32),
+        ("node_meet", any_, u32, any_, c.POINTER(any_)),
     ]:
         f = getattr(_lib, "velark_" + function)
         f.argtypes, f.restype = arguments, i32
@@ -167,7 +180,7 @@ class Node:
                 event.kind,
                 c.string_at(event.data, event.len) if event.len else b"",
                 c.string_at(event.name, event.name_len).decode() if event.name_len else "",
-                bytes(event.key) if event.kind in (CONNECTED, JOIN_REQUEST) else b"",
+                bytes(event.key) if event.kind in (CONNECTED, JOIN_REQUEST, INTRODUCED) else b"",
                 VelarkError(event.error) if event.error else None,
                 *(getattr(event, name) for name in _NUMBERS))
 
@@ -184,6 +197,25 @@ class Node:
 
     def disconnect(self, peer, code=0):
         self._do(_lib.velark_node_disconnect, peer, code)
+
+    # ---- straight to another client ----
+
+    def introduce(self, host, guest):
+        """Server: suggest a direct connection to two clients, which both get INTRODUCED. In that
+        connection `host` is the server, and `guest` its client."""
+        self._do(_lib.velark_node_introduce, host, guest)
+
+    def meet(self, request):
+        """Client: go along with an INTRODUCED. This tells the other the address of this device.
+        Returns a new node for the two, with the settings of this one. A CONNECTED event says that
+        it is there, and ENDED that nothing comes of it. After a DISCONNECTED it is of no more use."""
+        at = c.c_void_p()
+        self._do(_lib.velark_node_meet, request, None, at)
+        return Node(at)
+
+    def decline(self, request):
+        """Client: do not let the other wait."""
+        self._do(_lib.velark_node_decline, request)
 
     # ---- rooms ----
 
@@ -225,10 +257,15 @@ class Node:
         count = self._do(_lib.velark_room_members, room, found, len(found))
         return found[:count]
 
-    def set(self, room, item, value):
-        """Give an item of the shared state a value, or take it away with None."""
+    def set(self, room, item, value, members=None):
+        """Give an item of the shared state a value, or take it away with None. Only the given
+        members learn of it, or all without any given."""
         if value is None:
             self._do(_lib.velark_room_remove, room, item)
+        elif members is not None:
+            value, members = bytes(value), list(members)
+            numbers = (c.c_uint32 * len(members))(*members)
+            self._do(_lib.velark_room_set_for, room, item, value, len(value), numbers, len(members))
         else:
             value = bytes(value)
             self._do(_lib.velark_room_set, room, item, value, len(value))
@@ -250,10 +287,28 @@ class Node:
 
     # ---- streams ----
 
-    def open_stream(self, room, kind):
+    def open_stream(self, room, kind, to=None):
+        """To the members of a room. A server may give one member that alone hears of it."""
         stream = c.c_uint32()
-        self._do(_lib.velark_room_open_stream, room, kind, stream)
+        if to is None:
+            self._do(_lib.velark_room_open_stream, room, kind, stream)
+        else:
+            self._do(_lib.velark_room_open_stream_to, room, to, kind, stream)
         return stream.value
+
+    def hear(self, room, kind, hear=HEAR_ALONE):
+        """Server: get what members send in streams of this kind, by default alone."""
+        self._do(_lib.velark_room_hear, room, kind, hear)
+
+    def route(self, room, member, listeners=None, stream=None):
+        """Server: only these members hear what `member` sends, nobody if there are none, and
+        with None everyone does again. With the `stream` of an event only that one, and with
+        SERVER as the member one of your own."""
+        to = list(listeners or ())
+        how = ROUTE_EVERYONE if listeners is None else ROUTE_ONLY
+        where = (room, member) if stream is None else (room, member, stream)
+        function = _lib.velark_room_route if stream is None else _lib.velark_room_route_stream
+        self._do(function, *where, how, (c.c_uint32 * len(to))(*to), len(to))
 
     def push(self, stream, captured, data, frame=KEY):
         """Send a frame that was captured at so many seconds of a clock of your own. False if it
@@ -269,3 +324,34 @@ class Node:
 
     def close_stream(self, stream):
         self._do(_lib.velark_stream_close, stream)
+
+    # ---- pipes: files and all else that is large ----
+
+    def open_pipe(self, label=b"", peer=0):
+        """Returns the `request` that every event of this pipe will have. The other side gets
+        PIPE_OFFERED with the label."""
+        label, pipe = bytes(label), c.c_uint32()
+        self._do(_lib.velark_node_open_pipe, peer, label, len(label), pipe)
+        return pipe.value
+
+    def accept_pipe(self, pipe):
+        """Take what PIPE_OFFERED offers. PIPE_DATA follows until PIPE_ENDED."""
+        self._do(_lib.velark_pipe_accept, pipe)
+
+    def write_pipe(self, pipe, data, start=0):
+        """Send `data` from `start` on, as much as there is room for. Returns where to go on. If
+        that is not the end, do so at the next PIPE_WRITABLE."""
+        data, taken = bytes(data), c.c_size_t()
+        if not 0 <= start <= len(data):
+            raise ValueError("start is outside the data")
+        at = c.cast(c.c_char_p(data), c.c_void_p).value + start
+        self._do(_lib.velark_pipe_write, pipe, at, len(data) - start, taken)
+        return start + taken.value
+
+    def finish_pipe(self, pipe):
+        """That was all. PIPE_ENDED follows, without an error once the other side has all of it."""
+        self._do(_lib.velark_pipe_finish, pipe)
+
+    def stop_pipe(self, pipe, code=0):
+        """Refuse an offer, or stop reading or writing."""
+        self._do(_lib.velark_pipe_stop, pipe, code)

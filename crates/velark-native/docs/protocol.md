@@ -307,8 +307,8 @@ reconstructed. A sender can always use 32 bits.
   the first missing number. A message that starts within another one is a violation, at the
   latest when its turn comes.
 
-Both peers need identical channel settings, agreed out of band. `repair`, `max_age`,
-`priority` and `queue_bytes` only affect the sender. Nothing compares the settings when a session
+Both peers need identical channel settings, agreed out of band. `repair`, `prompt`,
+`max_age`, `priority` and `queue_bytes` only affect the sender. Nothing compares the settings when a session
 begins. A difference shows with the first message that it concerns, which is not delivered.
 A `window` larger than that of the peer may go unnoticed until something is lost.
 
@@ -434,6 +434,9 @@ Sums ride in packets that leave anyway if there is room. The sender chooses thei
   follow each such message, enough that less than 0.8 % need a retransmission. The first
   comes after a sixteenth of the round trip, 1 to 6 ms, the next after twice that. If no
   other packet leaves by then, the sum gets one of its own.
+* **For small unordered messages** of a channel with `ChannelConfig::prompt` the same as for
+  small reliable ones, for what is worth more the sooner it comes. Without it a lost message
+  whose retransmission is in time for `max_age` takes a round trip longer.
 
 ## Loss detection, congestion and pacing
 
@@ -496,7 +499,7 @@ An authenticated peer can make the other side hold state. It is bounded per sess
 
 | State | Bound |
 | --- | --- |
-| Reassembly, per unreliable channel | Four times the largest message, rounded up to whole fragments, and 64 messages. The oldest is evicted |
+| Reassembly, per unreliable channel | Four times the largest message, rounded up to whole fragments, and 64 messages. The oldest is evicted. A new message is ignored while more than twice this has been set aside for others that did not pay for it, at 4 bytes for each that arrived |
 | Duplicate detection, per channel | One fixed window |
 | Reliable receive, per channel | `window` segments of up to 1400 bytes and one message |
 | Sent messages awaiting acknowledgement, per unreliable channel | `queue_bytes` and 4096 messages |
