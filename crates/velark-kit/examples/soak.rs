@@ -526,7 +526,7 @@ impl Client {
             && video
         {
             key_frame |= stream.next_number().is_multiple_of(60);
-            let kind = if key {
+            let kind = if key_frame {
                 FrameKind::Key
             } else {
                 FrameKind::Delta
