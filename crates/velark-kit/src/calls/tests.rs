@@ -17,7 +17,7 @@ fn world(seed: u64, link: Link, limits: Limits) -> World {
     w.nodes[0].hub = Hub::new(Role::Server, &limits);
     w.nodes[1].hub = Hub::new(Role::Client, &limits);
     w.dial(1);
-    assert!(w.run(LONG, |w| w.nodes.iter().all(|n| !n.events.is_empty())));
+    assert!(w.meet(LONG, |w| w.nodes.iter().all(|n| !n.events.is_empty())));
     w.nodes.iter_mut().for_each(|n| n.events.clear());
     w
 }

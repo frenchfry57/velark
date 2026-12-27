@@ -96,6 +96,8 @@ pub struct SimNode {
     pub stopped: Option<Reason>,
     /// Peers that may be sent more room messages at once.
     pub wide: usize,
+    /// A handshake took too long, and nobody has dialed again.
+    pub gave_up: bool,
 }
 
 /// Node 0 is the server and accepts all the others.
@@ -138,6 +140,7 @@ impl World {
             wake: None,
             stopped: None,
             wide: 0,
+            gave_up: false,
             up: None,
             down: None,
             extra: Duration::ZERO,
@@ -229,8 +232,8 @@ impl World {
         let mut out = [0; MAX_DATAGRAM];
         let mut leaving = vec![];
         let n = &mut self.nodes[i];
-        let hub = &mut n.hub;
-        n.end.on_timeout(now, |e| tell(hub, now, e));
+        let (hub, gave_up) = (&mut n.hub, &mut n.gave_up);
+        n.end.on_timeout(now, |e| tell(hub, gave_up, now, e));
         n.hub.measure(now, |conn| n.end.stats(conn));
         n.wake = n.hub.tick(now);
         loop {
@@ -265,10 +268,10 @@ impl World {
                 leaving.push((to, out[..k].to_vec()));
             }
             // Sessions that we closed are reported here.
-            let (hub, mut any) = (&mut n.hub, false);
+            let (hub, gave_up, mut any) = (&mut n.hub, &mut n.gave_up, false);
             n.end.on_timeout(now, |e| {
                 any = true;
-                tell(hub, now, e);
+                tell(hub, gave_up, now, e);
             });
             if !any {
                 break;
@@ -279,6 +282,18 @@ impl World {
         for (to, data) in leaving {
             self.post(from, to, &data);
         }
+    }
+    /// `run`, in which clients dial again. A handshake ends after five seconds, and with a
+    /// fifth of all datagrams lost about one in a hundred thousand is not done by then.
+    pub fn meet(&mut self, most: Duration, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+        self.run(most, |w| {
+            for i in 1..w.nodes.len() {
+                if std::mem::take(&mut w.nodes[i].gave_up) {
+                    w.dial(i);
+                }
+            }
+            done(w)
+        })
     }
     /// Run until `done`, or for `most`. Returns whether it was done.
     pub fn run(&mut self, most: Duration, mut done: impl FnMut(&mut Self) -> bool) -> bool {
@@ -311,17 +326,17 @@ impl World {
     fn arrive(&mut self, i: usize, from: SocketAddr, data: &mut [u8]) {
         let (now, mut out) = (self.now, [0; MAX_DATAGRAM]);
         let n = &mut self.nodes[i];
-        let hub = &mut n.hub;
+        let (hub, gave_up) = (&mut n.hub, &mut n.gave_up);
         let reply = n
             .end
-            .receive(now, from, data, &mut out, |e| tell(hub, now, e));
+            .receive(now, from, data, &mut out, |e| tell(hub, gave_up, now, e));
         if let Some(k) = reply {
             let addr = n.addr;
             self.post(addr, from, &out[..k]);
         }
     }
 }
-fn tell(hub: &mut Hub, now: Instant, event: Engine<'_>) {
+fn tell(hub: &mut Hub, gave_up: &mut bool, now: Instant, event: Engine<'_>) {
     match event {
         Engine::Connected { conn, peer } => hub.connected(now, conn, peer),
         Engine::Message {
@@ -330,6 +345,7 @@ fn tell(hub: &mut Hub, now: Instant, event: Engine<'_>) {
             payload,
         } => hub.message(now, conn, channel, payload),
         Engine::Closed { conn, reason } => {
+            *gave_up |= reason == CloseReason::HandshakeTimeout;
             hub.closed(now, conn, reason);
         }
     }
@@ -377,7 +393,7 @@ mod tests {
     fn everyone_says_hello_on_a_terrible_link() {
         for seed in crate::sim::seeds(39) {
             let mut w = world(seed, 5, Link::bad(20));
-            assert!(w.run(LONG, met), "seed {seed}");
+            assert!(w.meet(LONG, met), "seed {seed}");
             for n in &w.nodes {
                 assert!(
                     n.events

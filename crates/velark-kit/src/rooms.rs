@@ -1562,7 +1562,7 @@ mod tests {
         let met = |w: &mut World| {
             w.nodes[0].events.len() >= n && w.nodes[1..].iter().all(|n| !n.events.is_empty())
         };
-        assert!(w.run(LONG, met), "seed {seed}");
+        assert!(w.meet(LONG, met), "seed {seed}");
         for node in &mut w.nodes {
             node.events.clear();
         }

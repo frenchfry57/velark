@@ -1706,7 +1706,7 @@ mod tests {
                 w.dial(i);
                 let met =
                     |w: &mut World| w.nodes[0].events.len() == i && !w.nodes[i].events.is_empty();
-                assert!(w.run(Duration::from_secs(20), met));
+                assert!(w.meet(Duration::from_secs(20), met));
                 let there = connected(&w.nodes[0].events[i - 1]).unwrap();
                 peers.push((there, connected(&w.nodes[i].events[0]).unwrap()));
             }
