@@ -161,7 +161,10 @@ mod tests {
     fn an_invite_is_read_as_it_was_written() {
         for addr in ["192.0.2.7:7000", "[2001:db8::1]:7000"] {
             let addr = addr.parse().unwrap();
-            let invite = Invite { addr, key: [0xa5; 32] };
+            let invite = Invite {
+                addr,
+                key: [0xa5; 32],
+            };
             assert_eq!(format!(" {invite}\n").parse(), Ok(invite));
         }
         let key = "a5".repeat(32);

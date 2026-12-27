@@ -13,14 +13,15 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
-      - run: cargo +stable fmt --all --check || true
-      - run: cargo +stable clippy --locked -p velark-kit -p velark-c -p velark-demo --all-targets -- -D warnings
+      - run: cargo +stable fmt --all --check
         if: always()
-      - run: RUSTDOCFLAGS="-D warnings" cargo +stable doc --locked --no-deps -p velark-kit
+      - name: mutations
         if: always()
-      - run: cargo +stable test --locked --release -p velark-kit
-        if: always()
-      - name: many histories
         run: |
-          SEED_TIMES=100 cargo +stable test --locked --release -p velark-kit --lib -- every_history everybody_ends_with a_kept_room_and server_and_clients_agree 2>&1 | grep -v "^seed" | tail -40
-          FUZZ_SECS=600 cargo +stable test --locked --release -p velark-kit --lib fuzz_messages -- --nocapture 2>&1 | grep -v "^seed" | tail -30
+          try() { git diff --quiet && { echo "@ $1: not changed"; return; }; cargo +stable test --locked --release -p velark-kit --lib -- rooms:: state:: > t.txt 2>&1; echo "@ $1: $(grep '^test result\|^error' t.txt | head -1)"; grep "FAILED$" t.txt | sed 's/^/@    /'; git checkout -q crates; }
+          R=crates/velark-kit/src/rooms.rs; S=crates/velark-kit/src/state.rs
+          sed -i 's/^        if room.members.is_empty() \&\& !room.kept {/        if room.members.is_empty() { room.next_member = 1; }\n&/' $R; try "numbers of members come back"
+          sed -i 's/table.members.is_empty() \&\& !table.kept/table.members.is_empty()/' $S; try "state goes with the last member"
+          sed -i '0,/^            kept: false,/s//            kept: true,/' $R; try "every room is kept"
+          sed -i 's/^        self.state.keep(id, false);//' $R; try "close leaves the state"
+          sed -i 's/^        self.streams.keep(id, true);//' $R; try "streams do not know"

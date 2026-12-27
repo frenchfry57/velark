@@ -342,7 +342,12 @@ impl Parts {
         self.streams.keep(id, true);
         Ok((id, self.rooms.era(id)))
     }
-    pub(crate) fn close_room(&mut self, id: RoomId, code: u8, out: &mut Out) -> Result<(), RoomError> {
+    pub(crate) fn close_room(
+        &mut self,
+        id: RoomId,
+        code: u8,
+        out: &mut Out,
+    ) -> Result<(), RoomError> {
         self.rooms.close(id, code, out)?;
         // If there are members, it ends for these when they hear that the last one is out.
         self.state.keep(id, false);
@@ -2860,7 +2865,12 @@ mod tests {
                 });
                 assert_eq!(seen, right, "seed {seed}, round {round}");
                 with(&mut w, 1, |r, out| r.leave(id, None, out)).unwrap();
-                w.run(LONG, |w| w.nodes[0].events.iter().any(|e| matches!(e, Event::MemberLeft { .. })));
+                w.run(LONG, |w| {
+                    w.nodes[0]
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, Event::MemberLeft { .. }))
+                });
                 w.nodes[0].events.clear();
             }
             // They still count against the limit of the room, until the server removes them.
@@ -2909,7 +2919,9 @@ mod tests {
         // Without members it is gone at once.
         let (empty, _) = parts(&mut w, |p, _| p.open_room("b")).unwrap();
         parts(&mut w, |p, out| p.close_room(empty, 0, out)).unwrap();
-        let left = parts(&mut w, |p, _| p.rooms.server.rooms.len() + p.rooms.server.names.len());
+        let left = parts(&mut w, |p, _| {
+            p.rooms.server.rooms.len() + p.rooms.server.names.len()
+        });
         assert_eq!(left, 0);
         // A client has no say in this.
         let now = w.now;
