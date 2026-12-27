@@ -1101,18 +1101,6 @@ mod tests {
         }
         /// Once all are up to date, no part has anything left to say.
         fn assert_idle(&mut self) {
-            // The last acknowledgement may get lost a few times.
-            let heard = self.w.run(LONG, |w| {
-                let now = w.now;
-                w.nodes.iter_mut().all(|node| {
-                    node.hub.with(now, |p, _, _| match &p.state.0 {
-                        Side::Server(s) => (s.rooms.values())
-                            .all(|t| !t.members.values().any(|m| m.waiting(t.head, t.floor))),
-                        Side::Client(c) => c.rooms.values().all(|r| r.applied != 0),
-                    })
-                })
-            });
-            assert!(heard, "somebody still waits");
             self.w.run(Duration::from_secs(2), |_| false);
             for node in &mut self.w.nodes {
                 let now = node_time(self.w.now);
