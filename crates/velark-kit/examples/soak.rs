@@ -504,6 +504,7 @@ impl Client {
             self.is_due(DATA, now, 33 * MS),
         );
         let video = self.is_due(VIDEO, now, 33 * MS);
+        let mut key_frame = video && std::mem::take(&mut self.key_frame);
         let Some(streams) = &self.streams else { return };
         let push = |stream: &Stream, row: usize, kind| {
             let number = stream.next_number().into();
@@ -524,7 +525,7 @@ impl Client {
         if let Some(stream) = &streams.video
             && video
         {
-            let key = std::mem::take(&mut self.key_frame) || stream.next_number() % 60 == 0;
+            key_frame |= stream.next_number().is_multiple_of(60);
             let kind = if key {
                 FrameKind::Key
             } else {
@@ -641,8 +642,7 @@ impl Client {
                 let fetching = self.fetching.clone();
                 self.tasks.spawn(async move {
                     read_pipe(shared, ledger, offer, "client").await;
-                    let one_less = |n: usize| Some(n.saturating_sub(1));
-                    let _ = fetching.fetch_update(SeqCst, SeqCst, one_less);
+                    fetching.fetch_sub(1, SeqCst);
                 });
             }
             Event::Disconnected {
@@ -718,7 +718,7 @@ impl Client {
         }
         self.heard.clear();
         self.streams = None;
-        self.fetching.store(0, SeqCst);
+        self.fetching = Arc::default();
     }
     /// Every key is set 20 times a second, so none may stand still.
     fn state_moves(&self) {
