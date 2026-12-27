@@ -5,10 +5,14 @@ on:
 permissions:
   contents: read
 jobs:
-  pipes:
-    name: offers of pipes that are withdrawn
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  flood:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    name: flood ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -17,6 +21,19 @@ jobs:
       - run: |
           rustup toolchain install stable --profile minimal
           cp -r bench ../bench
-          git checkout -qf --detach 4fa0f448648a99afca4d012da86446df06777142
-          git apply ../bench/pipes298.patch
-          cargo +stable test --locked --release -p velark-c --features kit --lib -- review_offers --nocapture
+          for v in main:a26cbd5e27cb97a5c54e3fca5cdccb33ef11ad99 308+316:245069b1be34ee8f72b4fd6a25f3aaead7d4f461 297:38d8ccd4b764cd3a90ce42ad8a22e405ef142b34 all:431833d4dad673631804225a77bb116c518a36e5; do
+            git checkout -qf --detach ${v#*:}
+            cp ../bench/load-flood.rs crates/velark-kit/examples/load.rs
+            cargo +stable build --locked --release -p velark-kit --example load
+            cp target/release/examples/load ../load-${v%%:*}
+            git checkout -q crates/velark-kit/examples/load.rs
+          done
+      - run: |
+          lscpu | grep 'Model name'; nproc
+          for i in 1 2 3; do
+            order="main 308+316 297 all"; [ $((i % 2)) = 0 ] && order="all 297 308+316 main"
+            for v in $order; do
+              LOAD_FLOOD=joined LOAD_CORES=1 taskset -c 2,3 ../load-$v 64 256 2>&1 | grep -v '^|--' | sed "s/^/$i | joined | $v /"
+              LOAD_FLOOD=0 LOAD_CORES=1,2 taskset -c 3 ../load-$v 64 128 2>&1 | grep -v '^|--' | sed "s/^/$i | two | $v /"
+            done
+          done

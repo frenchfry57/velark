@@ -191,7 +191,11 @@ impl Drop for Server {
 
 /// Send garbage to `addr` for `seconds`, `rate` a second or as fast as it goes with 0. Prints
 /// how many a second left.
-fn flood(addr: SocketAddr, rate: u64, seconds: f64) -> Result<(), Failure> {
+fn flood(addr: SocketAddr, rate: &str, seconds: f64) -> Result<(), Failure> {
+    if rate == "joined" {
+        return flood_joined(addr, seconds);
+    }
+    let rate: u64 = rate.parse()?;
     let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
     let begun = std::time::Instant::now();
     let (mut sent, mut x, mut data) = (0u64, 0x9e37_79b9_7f4a_7c15u64, [0u8; 64]);
@@ -214,6 +218,28 @@ fn flood(addr: SocketAddr, rate: u64, seconds: f64) -> Result<(), Failure> {
         let _ = socket.send_to(&data, addr);
         sent += 1;
     }
+}
+
+/// The same with as many datagrams in a call as the system takes, all of 64 bytes.
+fn flood_joined(addr: SocketAddr, seconds: f64) -> Result<(), Failure> {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let batch = velark_sys::udp::Batch::new(&socket);
+    let many = batch.segments().min(64);
+    let begun = std::time::Instant::now();
+    let (mut sent, mut x, mut data) = (0u64, 0x9e37_79b9_7f4a_7c15u64, vec![0u8; 64 * many]);
+    while begun.elapsed().as_secs_f64() < seconds {
+        for part in data.chunks_exact_mut(16) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            part[..8].copy_from_slice(&x.to_ne_bytes());
+        }
+        if batch.send(&socket, &data, 64, addr).is_ok() {
+            sent += many as u64;
+        }
+    }
+    println!("{:.0}", sent as f64 / begun.elapsed().as_secs_f64());
+    Ok(())
 }
 
 /// Datagrams that the kernel dropped because the socket on this port was full.
@@ -455,16 +481,15 @@ async fn measure(clients: usize, seconds: u64) -> Result<(), Failure> {
         sleep(Duration::from_millis(ms) + AFTER_STALL).await;
     }
     let rate = std::env::var("LOAD_FLOOD").unwrap_or("none".into());
-    let flooder = match rate.as_str() {
-        "none" => None,
-        rate => {
-            let mut c = Command::new("taskset");
-            c.args(["-c", "1"]).arg(std::env::current_exe()?);
-            c.args(["flood", &server.addr.to_string(), rate]);
-            c.arg((seconds + 2).to_string()).stdout(Stdio::piped());
-            Some(c.spawn()?)
-        }
-    };
+    let cores = std::env::var("LOAD_CORES").unwrap_or("1".into());
+    let mut flooders = vec![];
+    for core in cores.split(',').filter(|_| rate != "none") {
+        let mut c = Command::new("taskset");
+        c.args(["-c", core]).arg(std::env::current_exe()?);
+        c.args(["flood", &server.addr.to_string(), &rate]);
+        c.arg((seconds + 2).to_string()).stdout(Stdio::piped());
+        flooders.push(c.spawn()?);
+    }
     sleep(Duration::from_secs(1)).await;
     let drops = dropped(server.addr.port());
     let (server_pid, own_pid) = (server.child.id(), std::process::id());
@@ -478,10 +503,10 @@ async fn measure(clients: usize, seconds: u64) -> Result<(), Failure> {
     sleep(Duration::from_secs(1)).await;
     let drops = (dropped(server.addr.port()) - drops) / (seconds + 1);
     let reasons = server.lost()?;
-    let flooded = match flooder {
-        Some(f) => String::from_utf8(f.wait_with_output()?.stdout)?.trim().to_owned(),
-        None => "0".into(),
-    };
+    let mut flooded = 0u64;
+    for f in flooders {
+        flooded += String::from_utf8(f.wait_with_output()?.stdout)?.trim().parse::<u64>()?;
+    }
     stop.send(true)?;
     while let Some(done) = tasks.join_next().await {
         done??;
@@ -551,7 +576,7 @@ async fn main() -> Result<(), Failure> {
     if let [word, addr, rate, seconds] = &args[..]
         && word == "flood"
     {
-        return flood(addr.parse()?, rate.parse()?, seconds.parse()?);
+        return flood(addr.parse()?, rate, seconds.parse()?);
     }
     let mut sizes = args
         .iter()
