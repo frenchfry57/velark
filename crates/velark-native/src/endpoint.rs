@@ -1308,6 +1308,11 @@ impl Endpoint {
     pub(crate) fn at_rest(&self, now: Instant) -> bool {
         self.active.is_empty() && self.next_timeout_at() > now
     }
+    /// Something may be left to transmit.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn has_due(&self) -> bool {
+        !self.active.is_empty()
+    }
     pub(crate) fn clock(&self) -> Clock {
         self.clock
     }

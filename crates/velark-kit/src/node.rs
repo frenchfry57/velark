@@ -77,6 +77,15 @@ const WINDOW: Duration = Duration::from_millis(100);
 /// From this many in a window it is. A look that finds nothing waiting costs a quiet
 /// server more than it saves, and on Windows delayed some voice frames by 50 ms.
 const BUSY: u32 = 500;
+/// How long after others on the thread of a node had their turn they get the next one, as far as
+/// it can stop. Short waits count as well: leaving them out made calls beside a large pipe two to
+/// three times slower.
+const TURN: Duration = Duration::from_micros(100);
+/// A wait this long gave everybody a turn, and only a node that then goes on for as long gives
+/// way again. A quiet client used to do so for each packet, for about a tenth more CPU.
+const REST: Duration = Duration::from_millis(1);
+/// How often a server that works without a pause reads once more in a turn.
+const A_FEW: usize = 4;
 
 /// How many datagrams come in.
 struct Load {
@@ -835,6 +844,8 @@ struct Driver {
     /// Queued in the engine, or received, and not yet flushed.
     unflushed: bool,
     load: Load,
+    /// Whether the last turns followed each other without a pause.
+    restless: bool,
     /// How often to read the next time, `AT_ONCE` or `BEHIND`.
     reads: usize,
     /// When it last stopped reading.
@@ -852,21 +863,32 @@ impl Driver {
             last_end: None,
             unflushed: false,
             load: Load::new(Instant::now()),
+            restless: false,
             reads: AT_ONCE,
             read_at: Instant::now(),
         }
     }
 
     async fn run(mut self, mut outside: Outside, inbox: Arc<Inbox>) {
+        let mut last = Instant::now();
+        let mut next = last + REST;
         loop {
             match self.turn(Some(&mut outside)).await {
                 Ok(true) => {
                     self.deliver(&inbox);
-                    // A busy server always finds something to read, so the runtime would
-                    // take this task off its thread only after many turns. An application
-                    // that shares the thread waits all that time, and so does every call.
-                    if self.load.busy {
+                    // A busy server and a client with a large pipe always find something to
+                    // read, so the runtime would take this task off its thread only after
+                    // many turns. An application that shares the thread waits all that time,
+                    // and so does every call.
+                    let now = Instant::now();
+                    if now - last >= REST {
+                        next = now + REST;
+                    }
+                    last = now;
+                    self.restless = now >= next;
+                    if self.load.busy || self.restless {
                         yield_now().await;
+                        next = Instant::now() + TURN;
                     }
                 }
                 Ok(false) => break,
@@ -1053,8 +1075,11 @@ impl Driver {
     /// Take what else has arrived, so that what it leads to is sent together. Only for
     /// a server: a client sends little, and its acknowledgements should not wait.
     fn gather(&mut self) -> io::Result<()> {
-        if self.role != Role::Server || !self.load.busy(Instant::now(), 1) {
+        if self.role != Role::Server {
             return Ok(());
+        }
+        if !self.load.busy(Instant::now(), 1) {
+            return self.catch_up();
         }
         let Self {
             socket,
@@ -1081,6 +1106,22 @@ impl Driver {
         tests::GATHERED.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
         self.unflushed |= taken > 0;
         self.load.busy(Instant::now(), taken as u32);
+        Ok(())
+    }
+
+    /// Read a little more on a server that works without a pause but is not busy with reading. It
+    /// may send so much a turn that what arrives waits ever longer in the kernel.
+    fn catch_up(&mut self) -> io::Result<()> {
+        let Some(socket) = self.socket.as_mut().filter(|_| self.restless) else {
+            return Ok(());
+        };
+        let (hub, last_end) = (&mut self.hub, &mut self.last_end);
+        for _ in 0..A_FEW {
+            if !socket.try_recv(|event| hear(hub, last_end, event))? {
+                break;
+            }
+            self.unflushed = true;
+        }
         Ok(())
     }
 
@@ -1226,6 +1267,76 @@ mod tests {
         let server = Node::listen(local, s, [client_key], limits).await.unwrap();
         let client = Node::connect(server.local_addr(), server_key, c, limits);
         (server, soon(client).await.unwrap(), client_key)
+    }
+
+    /// Calls beside a large pipe, with a single thread for each node:
+    /// `cargo test --release -p velark-kit report_calls_beside -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn report_calls_beside_a_large_pipe() {
+        let one = || {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(1).enable_all().build().unwrap()
+        };
+        let (at_server, at_client) = (one(), one());
+        let (s, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (server_key, client_key) = (s.public(), c.public());
+        let limits = Limits::default();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let listen = Node::listen(local, s, [client_key], limits);
+        let mut server = at_server.block_on(listen).unwrap();
+        let connect = Node::connect(server.local_addr(), server_key, c, limits);
+        let mut client = at_client.block_on(connect).unwrap();
+        at_server.spawn(async move {
+            while let Ok(event) = server.next().await {
+                match event {
+                    Event::Pipe(offer) => {
+                        let mut reader = offer.accept().unwrap();
+                        tokio::spawn(async move { while let Ok(Some(_)) = reader.read().await {} });
+                    }
+                    Event::Call(call) => call.answer(b"").await.unwrap(),
+                    _ => {}
+                }
+            }
+        });
+        let opening = client.open_pipe(b"");
+        const SIZE: usize = 400 << 20;
+        let done = at_client.spawn(async move {
+            let (mut pipe, part) = (opening.await.unwrap(), vec![7; 64 * 1024]);
+            let begun = Instant::now();
+            for _ in 0..SIZE / part.len() {
+                pipe.write(&part).await.unwrap();
+            }
+            pipe.finish().await.unwrap();
+            begun.elapsed()
+        });
+        let times = at_client.spawn(async move {
+            let mut times = vec![];
+            while !done.is_finished() {
+                let begun = Instant::now();
+                let call = client.call(1, b"", Duration::from_secs(5));
+                tokio::pin!(call);
+                loop {
+                    tokio::select! {
+                        answer = &mut call => break drop(answer.unwrap()),
+                        event = client.next() => drop(event.unwrap()),
+                    }
+                }
+                times.push(begun.elapsed());
+            }
+            (times, done.await.unwrap())
+        });
+        let (mut times, took) = at_client.block_on(times).unwrap();
+        times.sort_unstable();
+        let at = |percent: usize| times[(times.len() - 1) * percent / 100];
+        println!(
+            "{:.0} MB/s, {} calls: median {:?}, p99 {:?}, longest {:?}",
+            SIZE as f64 / 1e6 / took.as_secs_f64(),
+            times.len(),
+            at(50),
+            at(99),
+            at(100)
+        );
     }
 
     /// Reads of the socket beyond the first in a turn, by all servers of this process.
@@ -1631,8 +1742,14 @@ mod tests {
         // It is over, so the same one leads nowhere.
         let met = soon(a.meet(again, limits)).await;
         assert!(matches!(met, Err(MeetError::Declined)));
-        // The sessions with the server are as before.
-        assert_eq!(server.handle.ask(|hub| hub.sessions()).await.unwrap(), 2);
+        // The sessions with the server are as before, once it has heard that the one for the
+        // attempt is over.
+        let as_before = async {
+            while server.handle.ask(|hub| hub.sessions()).await.unwrap() != 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        soon(as_before).await;
     }
 
     #[tokio::test]
