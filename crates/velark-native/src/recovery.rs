@@ -445,6 +445,7 @@ pub(crate) struct Recovery {
     congested_at: Option<Instant>,
     drain: Option<Drain>,
     contended: Option<Instant>,
+    suspected: Option<Instant>,
     /// When a message last overtook less important data that was waiting to be sent.
     hurried: Option<Instant>,
     /// Only while that is set.
@@ -525,6 +526,7 @@ impl Recovery {
             congested_at: None,
             drain: None,
             contended: None,
+            suspected: None,
             hurried: None,
             cubic: None,
             climb: None,
@@ -894,7 +896,8 @@ impl Recovery {
             || rate > self.arrival.max(self.earlier) * slower
             || holds as f64 * cut > self.window as f64
             || self.contended(now)
-            || self.largest_acked.is_none_or(|pn| pn < self.followed)
+            || (self.largest_acked.is_none_or(|pn| pn < self.followed)
+                && !(hurried && K.recut > 0.0 && rate < self.arrival * K.recut))
         {
             return;
         }
@@ -1023,7 +1026,8 @@ impl Recovery {
             if let Some(climb) = self.climb.filter(|c| empty && self.window < c.top()) {
                 self.follow(climb, now, bytes);
             }
-            if empty && self.empty >= ROOM {
+            let rounds = if self.target(now) < DELAY_TARGET { K.roomn as u32 } else { ROOM };
+            if empty && self.empty >= rounds {
                 self.window += self.room(now) * bytes / self.window;
             }
         }
@@ -1033,7 +1037,12 @@ impl Recovery {
     /// How much to add in this round trip because the path seems to carry more, such as after
     /// its rate went up or somebody else stopped. Twice as much each time.
     fn room(&self, now: Instant) -> u64 {
-        let more = (MTU << (self.empty - ROOM).min(20)).min(self.window / 8);
+        let more = if self.target(now) < DELAY_TARGET {
+            let first = MTU.max((self.window as f64 / K.room0) as u64);
+            (first << (self.empty - K.roomn as u32).min(20)).min((self.window as f64 / K.roommax) as u64)
+        } else {
+            (MTU << (self.empty - ROOM).min(20)).min(self.window / 8)
+        };
         let settling = self
             .congested_at
             .is_some_and(|t| now.saturating_duration_since(t) < self.min_rtt.0 * SETTLED);
@@ -1168,10 +1177,11 @@ impl Recovery {
         if round_rtt == Duration::MAX {
             return;
         }
+        let hurried = self.target(now) < DELAY_TARGET;
         if let Some(d) = &mut self.drain {
             d.floor = d.floor.min(round_rtt);
             d.rounds += 1;
-            if d.rounds < 3 {
+            if d.rounds < if hurried { K.rounds as u8 } else { 3 } {
                 return;
             }
             let (d, queue) = (*d, d.floor.saturating_sub(self.min_rtt.0));
@@ -1186,6 +1196,28 @@ impl Recovery {
             } else if queue > (d.queue / 2).max(DELAY_TARGET / 2) {
                 // It is not our queue. Holding back would only starve us.
                 // Less than that may also be what a line that got slower has left of ours.
+                if hurried
+                    && K.twice > 0.0
+                    && self.cubic.is_none()
+                    && self.suspected.is_none_or(|t| {
+                        now.saturating_duration_since(t) > d.floor * K.twice as u32
+                    })
+                {
+                    // It may also have got slower only now, so look once more.
+                    self.suspected = Some(now);
+                    let holds = self.arrival * (self.min_rtt.0 + ms(K.extra)).as_secs_f64();
+                    let target = (holds as u64).max(MIN_WINDOW).min(self.window);
+                    self.drain = Some(Drain {
+                        queue,
+                        ours: (Duration::from_secs_f64(d.floor.as_secs_f64() * 0.75), self.arrival * 0.75),
+                        floor: Duration::MAX,
+                        rounds: 0,
+                        ..d
+                    });
+                    self.window = target;
+                    self.threshold = self.threshold.min(target);
+                    return;
+                }
                 self.contended = Some(now);
                 if self.cubic.is_some() && queue + DELAY_TARGET < d.queue {
                     // But what came on top of it was. Or the path only became longer.
@@ -1981,6 +2013,12 @@ pub(crate) struct Knobs {
     pub cut: f64,
     pub extra: f64,
     pub hurried: f64,
+    pub recut: f64,
+    pub twice: f64,
+    pub room0: f64,
+    pub roomn: f64,
+    pub roommax: f64,
+    pub rounds: f64,
 }
 pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let get = |name: &str, default: f64| {
@@ -1994,12 +2032,21 @@ pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         cut: get("K_CUT", 2.0),
         extra: get("K_EXTRA", 10.0),
         hurried: get("K_HURRIED", 10.0),
+        recut: get("K_RECUT", 0.0),
+        twice: get("K_TWICE", 0.0),
+        room0: get("K_ROOM0", 1e9),
+        roomn: get("K_ROOMN", 2.0),
+        roommax: get("K_ROOMMAX", 8.0),
+        rounds: get("K_ROUNDS", 3.0),
     }
 });
 fn ms(x: f64) -> Duration {
     Duration::from_secs_f64(x / 1e3)
 }
 impl Recovery {
+    pub fn rivalled(&self, now: Instant) -> bool {
+        self.contended(now)
+    }
     pub fn can_overtake(&self) -> bool {
         K.ahead >= 0.0
             && self.timeouts == 0

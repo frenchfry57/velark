@@ -1367,7 +1367,7 @@ const MOVES: [(&str, Move); 6] = [
     ("walk 1 s", Move::Walk(1000)),
 ];
 /// As `beside_bulk`, with 99.9 % as well. `rival` adds a CUBIC flow, whose rate comes last.
-fn moving(link: Link, movement: Move, seed: u64, rival: bool, trace: bool) -> [f64; 5] {
+fn moving(link: Link, movement: Move, seed: u64, rival: bool, trace: bool) -> [f64; 6] {
     let channels = [
         ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
         ChannelConfig::reliable(2).priority(0),
@@ -1378,6 +1378,7 @@ fn moving(link: Link, movement: Move, seed: u64, rival: bool, trace: bool) -> [f
     (0..8).for_each(|_| _ = walk.next());
     let mut factor: f64 = 1.0;
     let (mut i, mut sent, mut could, mut sunk) = (0, vec![], 0.0, 0);
+    let mut believed = 0;
     let mut lines = vec![];
     for step in 0..4000u32 {
         while net.send(0, 1, &numbered(i, 1100)) {
@@ -1397,6 +1398,8 @@ fn moving(link: Link, movement: Move, seed: u64, rival: bool, trace: bool) -> [f
             sunk = sink.map_or(0, |s| net.sunk(s));
         }
         could += if step >= 500 { factor / 3500.0 } else { 0.0 };
+        let now = net.now;
+        believed += u32::from(step >= 500 && net.conn(0).recovery.rivalled(now));
         if step % 2 == 0 {
             if trace {
                 let now = net.now;
@@ -1443,6 +1446,7 @@ fn moving(link: Link, movement: Move, seed: u64, rival: bool, trace: bool) -> [f
         at(0.99),
         at(0.999),
         sink.map_or(0.0, |s| (net.sunk(s) - sunk) as f64 / line * 100.0),
+        f64::from(believed) / 35.0,
     ]
 }
 fn number_from(name: &str, default: u64) -> u64 {
@@ -1488,11 +1492,12 @@ fn report_moving() {
         let mean = |i: usize| runs.iter().map(|r| r[i]).sum::<f64>() / runs.len() as f64;
         let most = runs.iter().map(|r| r[2]).fold(0.0, f64::max);
         format!(
-            "{name} | {:5.1} | {:6.1} | {:6.1} | {most:6.1} | {:6.1}",
+            "{name} | {:5.1} | {:6.1} | {:6.1} | {most:6.1} | {:6.1} | {:5.1}",
             mean(0),
             mean(1),
             mean(2),
-            mean(3)
+            mean(3),
+            mean(5)
         )
     });
 }
