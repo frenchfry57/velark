@@ -1,18 +1,20 @@
 diff --git a/crates/velark-c/src/kit/node.rs b/crates/velark-c/src/kit/node.rs
-index cc3da0e..9fbd1da 100644
+index cc3da0e..eba908c 100644
 --- a/crates/velark-c/src/kit/node.rs
 +++ b/crates/velark-c/src/kit/node.rs
-@@ -100,7 +100,7 @@ pub struct Node {
-     calls: HashMap<u32, Call>,
-     streams: HashMap<u32, (u64, Stream)>,
-     /// With the peer at the other end.
--    pipes: BTreeMap<u32, (u64, Pipe)>,
-+    pub(super) pipes: BTreeMap<u32, (u64, Pipe)>,
-     /// The pipe that had news last. The one after it is looked at first.
-     turn: u32,
-     /// Why the node ended. Said after the end of every pipe, which may still hold data.
+@@ -135,6 +135,10 @@ fn now<T>(f: impl Future<Output = T>) -> Option<T> {
+ }
+ 
+ impl Node {
++    #[cfg(test)]
++    pub(super) fn held(&self) -> usize {
++        self.pipes.len()
++    }
+     fn start() -> Outcome<(Runtime, mpsc::Sender<Job>)> {
+         let runtime = Builder::new_multi_thread()
+             .worker_threads(1)
 diff --git a/crates/velark-c/src/kit/tests.rs b/crates/velark-c/src/kit/tests.rs
-index 064920e..a69baec 100644
+index 064920e..91bb2d4 100644
 --- a/crates/velark-c/src/kit/tests.rs
 +++ b/crates/velark-c/src/kit/tests.rs
 @@ -774,3 +774,29 @@ fn mistakes_with_pipes_are_refused() {
@@ -24,7 +26,7 @@ index 064920e..a69baec 100644
 +fn review_offers_that_are_withdrawn() {
 +    let (mut server, clients) = nodes(1);
 +    let label = "x".repeat(1000);
-+    let held = |s: &Owned| unsafe { (*s.node).pipes.len() };
++    let held = |s: &Owned| unsafe { (*s.node).held() };
 +    let look = |s: &mut Owned| {
 +        let start = Instant::now();
 +        for _ in 0..20 {
