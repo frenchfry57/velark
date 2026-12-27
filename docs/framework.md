@@ -81,14 +81,15 @@ declares these for every session. Applications do not use the engine's channels 
 | Id | Mode | Priority | Carries |
 | ---: | --- | ---: | --- |
 | 0 | reliable | 0 | Hello, join, leave, errors, introductions |
-| 1 | reliable | 32 | Calls and answers |
 | 2 | reliable | 32 | Room messages |
+| 1 | reliable | 32 | Answers about pipes. Calls and answers with a peer that lacks feature bit 7 |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
 | 6 | reliable | 160 | Large state snapshots |
 | 7 | reliable | 192 | Pipes, only with a peer that has feature bit 2 |
 | 8 | unordered, 150 ms | 40 | Frames of data, only with a peer that has feature bit 3 |
+| 9 | reliable, any order | 32 | Calls and answers, only with a peer that has feature bit 7 |
 
 * **Voice comes first, but not at any price.** Where voices alone are more than the line can
   carry, calls and room messages still get at least about one packet in nine each. The other
@@ -97,8 +98,9 @@ declares these for every session. Applications do not use the engine's channels 
   newer value of one key would throw away the value of another. State has versions of its own.
 * **Calls and room messages take turns,** since they have the same priority. A client that keeps
   many calls going would otherwise get no message, and lose its session once too many wait.
-* **A slow call delays later calls to the same peer only while its bytes are in transit.**
-  Answers may return in any order.
+* **Calls do not wait for each other.** They have a channel without order, so a lost one holds up
+  no other. Two calls that are made at once may arrive in either order, and answers too. Who needs
+  an order waits for the first answer.
 
 ## Wire format
 
@@ -111,7 +113,8 @@ largest room message accepted (4), most calls in flight accepted (2). Peers use 
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored. Feature bit 2 says that
 a node knows pipes and their channel, and bit 3 the same for streams of data, see below. Bit 1
-says that it takes 512 segments of room messages at once and not only 128. Bit 6 says that
+says that it takes 512 segments of room messages at once and not only 128. Bit 7 says that
+it knows the channel for calls in any order. Bit 6 says that
 pipes from a server to a client may be further ahead, see pipes. Bit 0,
 video feedback, is for the message kinds `0x44`, `0x45`, `0x4c`, `0x4d` and `0x4e`. A kind that
 a peer does not know ends its session, so it is only sent what it has the bit for. An older
@@ -151,7 +154,8 @@ of any of this. The versions count the changes of all rooms, so the number itsel
 many there were.
 
 **Calls.** A request holds an id (4), a method (2), the time the caller will still wait in
-milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
+milliseconds (4), and up to 60,000 bytes. Ids count up from 0 without gaps, and each comes once.
+One that is still missing counts as a call in flight. An answer holds the id, a status and a body. The
 server drops requests whose time ran out before they started, and says so. A cancelled call
 may still have run.
 
@@ -319,7 +323,7 @@ disconnected, and never slows down others.
 | Rooms joined | 8 |
 | Calls in flight | 64 |
 | Open streams | 8 |
-| Waiting to be sent | 3.8 MiB, 6.5 MiB to a client, of these 1 MiB of room messages |
+| Waiting to be sent | 4.1 MiB, 6.8 MiB to a client, of these 1 MiB of room messages |
 
 | Per room | Default |
 | --- | ---: |
@@ -339,7 +343,7 @@ chooses who hears whom, for example the nearest speakers, with `room.route(membe
   members, and the documentation must say so wherever it talks about voice.
 * Early messages stay off. Anything that has an effect must not travel with a handshake.
 
-The kit sets `Config::session_queue_bytes` to 3.8 MiB on a client and 6.5 MiB on a server. The limit includes payloads
+The kit sets `Config::session_queue_bytes` to 4.1 MiB on a client and 6.8 MiB on a server. The limit includes payloads
 retained for repair across all channels. If the queue cannot admit a reliable
 message, the session closes. Calls, snapshots and pipes never cause that. Each keeps to a
 window of its own, and the queue holds that window and one of the engine, since after a loss

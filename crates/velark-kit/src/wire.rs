@@ -26,6 +26,9 @@ pub(crate) enum Channel {
     Pipes = 7,
     /// Streams of data, only with a peer that has `hello::DATA`.
     Data = 8,
+    /// Calls to and from a peer that has `hello::LOOSE_CALLS`, in place of `Calls`. A lost one
+    /// holds up no other.
+    LooseCalls = 9,
 }
 
 /// Largest room message with its header.
@@ -55,7 +58,7 @@ const fn pipes_waiting(role: Role) -> usize {
 /// All channels together, with what the others below may hold. If it were less, much video could
 /// make the engine refuse a part of a pipe.
 pub(crate) const fn session_waiting(role: Role) -> usize {
-    CALLS_WAITING + SNAPSHOT_WAITING + pipes_waiting(role) + MESSAGES_WAITING + 928 * 1024
+    2 * CALLS_WAITING + SNAPSHOT_WAITING + pipes_waiting(role) + MESSAGES_WAITING + 928 * 1024
 }
 
 /// Segments of room messages that every version takes, and those that a peer with
@@ -125,6 +128,13 @@ pub(crate) fn channels(role: Role) -> Vec<ChannelConfig> {
             .priority(40)
             .prompt(true)
             .queue_bytes(64 * KB),
+        reliable(LooseCalls)
+            .ordered(false)
+            .max_message(MAX_ROOM_MESSAGE)
+            .priority(32)
+            .queue_bytes(CALLS_WAITING)
+            .window(USUAL)
+            .patience(PATIENCE),
     ]
 }
 
@@ -146,7 +156,7 @@ impl Area {
             (0, 0) => Self::Session,
             (1, 0 | 2) => Self::Rooms,
             (2, 4 | 6) => Self::State,
-            (3, 1) => Self::Calls,
+            (3, 1 | 9) => Self::Calls,
             // Opens and closes keep the order of joins and leaves. Frames have a channel
             // for their kind of media.
             (4, 2) if matches!(kind, 0x40 | 0x41 | 0x45 | 0x48 | 0x49 | 0x4d | 0x4e) => {
@@ -200,7 +210,7 @@ mod tests {
         for (role, most) in [(Role::Server, 4 << 20), (Role::Client, 5 << 20)] {
             let all = channels(role);
             let ids: Vec<_> = all.iter().map(|c| c.id).collect();
-            assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
             let identity = velark_native::Identity::generate().unwrap();
             let config = velark_native::Config::new(identity, all);
             let held = config.receive_memory_per_session();
@@ -246,6 +256,7 @@ mod tests {
             let all = channels(role);
             for (channel, window, segments) in [
                 (Channel::Calls, calls::WINDOW, USUAL),
+                (Channel::LooseCalls, calls::WINDOW, USUAL),
                 (Channel::Bulk, state::MOST_BULK, USUAL),
                 (Channel::Pipes, pipes, segments),
             ] {

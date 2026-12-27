@@ -42,7 +42,7 @@ guest.close().await;
 | You have | Use | Why |
 | --- | --- | --- |
 | Chat, commands, anything under 64 kB that must arrive | `room.send` | In order, once |
-| A question with an answer | `node.call` | Runs at most once |
+| A question with an answer | `node.call` | Runs at most once. Calls made at the same time may arrive in any order |
 | Values that everybody should agree on: scores, doors, settings | `room.set` on the server | Everybody ends up with the newest |
 | The same for some of them: cards in a hand, who is near | `room.set_for` on the server | Nobody else learns of it |
 | Positions, pointers, input, sensors | a stream of `StreamKind::Data` | At once or not at all |
