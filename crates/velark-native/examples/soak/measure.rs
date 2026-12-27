@@ -74,8 +74,12 @@ pub struct Seen {
 impl Seen {
     const SPAN: u64 = 8192;
     pub fn new() -> Self {
+        Self::starting(0)
+    }
+    /// The first number may be a later one.
+    pub fn starting(next: u64) -> Self {
         Self {
-            next: 0,
+            next,
             bits: vec![0; Self::SPAN as usize / 64],
         }
     }
