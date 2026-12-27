@@ -30,9 +30,11 @@ jobs:
           done
       - run: |
           lscpu | grep 'Model name'; nproc
+          taskset -c 0 sh -c 'while :; do :; done' &
           for i in 1 2 3; do
             order="main 308+316 297 all"; [ $((i % 2)) = 0 ] && order="all 297 308+316 main"
             for v in $order; do
+              taskset -c 2,3 ../load-$v 64 256 2>&1 | grep -v '^|--' | sed "s/^/$i | none | $v /"
               LOAD_FLOOD=joined LOAD_CORES=1 taskset -c 2,3 ../load-$v 64 256 2>&1 | grep -v '^|--' | sed "s/^/$i | joined | $v /"
               LOAD_FLOOD=0 LOAD_CORES=1,2 taskset -c 3 ../load-$v 64 128 2>&1 | grep -v '^|--' | sed "s/^/$i | two | $v /"
             done
