@@ -4,9 +4,7 @@ use crate::{
     calls::Calls,
     direct::{Direct, IntroduceError, write},
     event::{Event, Reason, SHUTDOWN},
-    hello::{
-        Agreed, FAR_PIPES, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME,
-    },
+    hello::{Agreed, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME},
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     pipes::Pipes,
     quality::{EVERY, Meters},
@@ -14,7 +12,7 @@ use crate::{
     rooms::Rooms,
     state::State,
     streams::Streams,
-    wire::{Area, Channel, FAR, MANY, Reader},
+    wire::{Area, Channel, Reader},
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
@@ -37,8 +35,7 @@ fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     /// Have more room messages on the way than usual.
-    /// The peer takes this many segments on that channel.
-    Widen(ConnId, Channel, usize),
+    Widen(ConnId),
     Send(ConnId, Channel, Vec<u8>),
     /// Admit the owner of this key from now on, or no longer.
     Admit(PublicKey, bool),
@@ -163,21 +160,6 @@ impl Hub {
         let hello = self.hello.write();
         self.actions
             .push_back(Action::Send(conn, Channel::Control, hello));
-        self.replace(key);
-    }
-    /// End the oldest session of a key that has one too many, and say so. The engine would
-    /// only forget it, and the client would talk to nobody until it takes itself for lost.
-    fn replace(&mut self, key: PublicKey) {
-        if self.role != Role::Server {
-            return;
-        }
-        let its = |s: &Session| s.key == key && s.closing.is_none();
-        let its = || self.sessions.iter().filter(|(_, s)| its(s));
-        if its().count() > self.sessions_per_key.max(1)
-            && let Some((&oldest, _)) = its().min_by_key(|(_, s)| s.peer.0)
-        {
-            self.close(oldest, Reason::Replaced);
-        }
     }
 
     pub fn message(&mut self, now: Instant, conn: ConnId, channel: u8, message: &[u8]) {
@@ -215,12 +197,7 @@ impl Hub {
                     };
                     s.agreed = Some(agreed);
                     if agreed.features & LONG_WAYS != 0 {
-                        let widen = Action::Widen(conn, Channel::Messages, MANY);
-                        self.actions.push_back(widen);
-                    }
-                    if self.role == Role::Server && agreed.features & FAR_PIPES != 0 {
-                        let widen = Action::Widen(conn, Channel::Pipes, FAR);
-                        self.actions.push_back(widen);
+                        self.actions.push_back(Action::Widen(conn));
                     }
                     let welcome = vec![WELCOME];
                     self.actions
@@ -490,7 +467,6 @@ impl Hub {
             if let Some(stats) = stats(conn) {
                 self.parts.meters.sample(peer, &stats, &mut self.out);
                 self.parts.streams.measured(now, peer, &stats);
-                self.parts.pipes.measured(peer, &stats);
             }
         }
         self.parts.streams.advise(now, &mut self.out);
@@ -634,10 +610,6 @@ impl Hub {
     /// Pretend to know no optional abilities, as a node of before them does.
     pub fn without_features(&mut self) {
         self.hello.features = 0;
-    }
-    /// Pretend not to know one of them.
-    pub fn without(&mut self, feature: u32) {
-        self.hello.features &= !feature;
     }
     /// Pretend to be another version.
     pub fn speak(&mut self, version: u16) {

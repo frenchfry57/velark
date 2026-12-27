@@ -4,7 +4,6 @@ use super::*;
 use crate::{
     event::Reason,
     handle::Command,
-    hub::Parts,
     sim::{Link, Pipe, World},
 };
 use std::{
@@ -22,8 +21,7 @@ struct App {
     peer: Option<PeerId>,
     offers: VecDeque<PipeOffer>,
     lost: Option<Reason>,
-    /// What else happened.
-    others: Vec<Event>,
+    messages: usize,
 }
 struct Rig {
     w: World,
@@ -54,7 +52,7 @@ impl Rig {
                 peer: None,
                 offers: VecDeque::new(),
                 lost: None,
-                others: vec![],
+                messages: 0,
             }
         };
         let apps = (0..2).map(app).collect();
@@ -97,7 +95,8 @@ impl Rig {
                         Event::Connected { peer, .. } => app.peer = Some(peer),
                         Event::Disconnected { reason, .. } => app.lost = Some(reason),
                         Event::Pipe(offer) => app.offers.push_back(offer),
-                        other => app.others.push(other),
+                        Event::Message { .. } => app.messages += 1,
+                        _ => {}
                     }
                 }
             }
@@ -276,67 +275,6 @@ fn each_side_hears_how_the_other_let_go() {
                     .all(|p| p.r#in.is_empty() && p.out.is_empty() && p.known == 0)
             );
         });
-    }
-}
-
-/// For a program with a loop of its own.
-#[test]
-fn writing_without_waiting_loses_nothing_and_hears_of_the_end() {
-    let mut rig = Rig::new(3, Link::bad(10));
-    let (all, opening) = (bytes(4, 1_000_000), rig.open(0, b""));
-    let much = all.clone();
-    let sent = rig.start(async move {
-        let mut pipe = opening.await?;
-        assert_eq!(pipe.try_write(&[]), Ok(0));
-        let (mut at, mut short) = (0, 0);
-        while at < much.len() {
-            let taken = pipe.try_write(&much[at..])?;
-            at += taken;
-            if at < much.len() {
-                assert_eq!(pipe.try_write(&much[at..]), Ok(0), "it took all it could");
-                pipe.writable().await?;
-                assert!(pipe.shared.lock().staged.len() <= STAGED / 2);
-                short += 1;
-            }
-        }
-        assert!(short > 5, "{short}");
-        pipe.finish().await
-    });
-    let read = rig.offer(1).accept().unwrap().read_to_end(1 << 20);
-    let read = rig.start(read);
-    assert!(rig.run(LONG, |_| got(&sent).is_some()));
-    assert_eq!(got(&sent), Some(Ok(())));
-    assert!(got(&read) == Some(Ok(all)));
-
-    // Refused while there is nothing to write, and while there is no room.
-    for full in [false, true] {
-        let opening = rig.open(0, b"");
-        let told = rig.start(async move {
-            let mut pipe = opening.await.unwrap();
-            let why = match full {
-                true => {
-                    while pipe.try_write(&[0; 5000]).unwrap() > 0 {}
-                    // Data that nobody accepts stops at the window.
-                    loop {
-                        match pipe.writable().await {
-                            Ok(()) => while pipe.try_write(&[0; 5000]) == Ok(5000) {},
-                            Err(e) => break e,
-                        }
-                    }
-                }
-                false => pipe.stopped().await,
-            };
-            assert_eq!(pipe.try_write(b"x"), Err(why));
-            assert_eq!(pipe.writable().await, Err(why));
-            assert_eq!(pipe.stopped().await, why);
-            why
-        });
-        let offer = rig.offer(1);
-        rig.run(Duration::from_secs(3), |_| false);
-        assert_eq!(got(&told), None);
-        offer.refuse(8);
-        assert!(rig.run(LONG, |_| got(&told).is_some()));
-        assert_eq!(got(&told), Some(PipeError::Stopped(8)));
     }
 }
 
@@ -524,127 +462,6 @@ fn a_pipe_fills_the_line() {
     }
 }
 
-/// To repair a loss takes a round trip, in which nothing arrives. That is no full line.
-#[test]
-fn losses_on_a_long_way_do_not_slow_a_pipe_down() {
-    for (delay, jitter, least) in [(150, 0, 400.0), (150, 15, 300.0), (30, 30, 900.0)] {
-        let (mut sum, size) = (0.0, 5_000_000);
-        for seed in 1..5 {
-            let link = Link {
-                delay: Duration::from_millis(delay),
-                jitter: Duration::from_millis(jitter),
-                loss: 3,
-                repeat: 0,
-            };
-            let mut rig = Rig::new(seed, link);
-            rig.w.nodes[1].up = Some(Pipe::new(10_000_000, 2_000_000));
-            let start = rig.w.now;
-            let sent = rig.send(1, b"", bytes(1, size));
-            let reader = rig.offer(0).accept().unwrap();
-            rig.start(reader.read_to_end(size));
-            assert!(rig.run(LONG, |_| got(&sent).is_some()));
-            assert_eq!(got(&sent), Some(Ok(())));
-            sum += size as f64 / 1e3 / (rig.w.now - start).as_secs_f64();
-        }
-        let speed = sum / 4.0;
-        println!("{delay} ms, jitter {jitter} ms: {speed:.0} kB/s");
-        assert!(speed > least, "{speed:.0} kB/s at {delay} ms");
-    }
-}
-
-/// A client takes more at once from its server than a server from a client. If one of them is
-/// from before that, both keep to what it knows.
-#[test]
-fn a_download_fills_a_fast_line_over_a_long_way() {
-    let speed = |from: usize, old: Option<usize>| {
-        let link = Link {
-            delay: Duration::from_millis(50),
-            ..Link::good()
-        };
-        let mut rig = Rig::unmet(12, link);
-        if let Some(old) = old {
-            rig.w.nodes[old].hub.without(FAR_PIPES);
-        }
-        assert!(rig.run(LONG, |r| r.apps.iter().all(|a| a.peer.is_some())));
-        rig.w.nodes[1].up = Some(Pipe::new(20_000_000, 2_000_000));
-        rig.w.nodes[1].down = Some(Pipe::new(20_000_000, 2_000_000));
-        let (start, data) = (rig.w.now, bytes(1, 40_000_000));
-        let sent = rig.send(from, b"", data.clone());
-        let reader = rig.offer(1 - from).accept().unwrap();
-        let read = rig.start(reader.read_to_end(data.len()));
-        assert!(rig.run(LONG, |_| got(&sent).is_some()));
-        assert_eq!(got(&sent), Some(Ok(())));
-        assert!(rig.alive() && got(&read) == Some(Ok(data)));
-        40.0 / (rig.w.now - start).as_secs_f64()
-    };
-    let (down, up) = (speed(0, None), speed(1, None));
-    let old = [0, 1].map(|old| speed(0, Some(old)));
-    println!("{down:.1} MB/s down, {up:.1} up, {old:.1?} down if one is old");
-    assert!(down > 12.0, "{down:.1} MB/s");
-    assert!(old.into_iter().chain([up]).all(|s| s > 4.0 && s < 7.0));
-}
-
-/// However much a pipe has on the way, a call beside it takes no more than the round trip.
-#[test]
-fn a_far_download_leaves_room_for_calls() {
-    let link = Link {
-        delay: Duration::from_millis(50),
-        ..Link::good()
-    };
-    let mut rig = Rig::new(12, link);
-    rig.w.nodes[1].down = Some(Pipe::new(60_000_000, 6_000_000));
-    let peer = rig.apps[0].peer;
-    let _sent = rig.send(0, b"", bytes(1, 80_000_000));
-    let reader = rig.offer(1).accept().unwrap();
-    rig.start(reader.read_to_end(80_000_000));
-    let (mut call, mut took) = (None, vec![]);
-    rig.run(Duration::from_secs(4), |r| {
-        let now = r.w.now;
-        let (at, answer) = call.get_or_insert_with(|| {
-            let hub = &mut r.w.nodes[0].hub;
-            let start = |p: &mut Parts, now, out: &mut Out| {
-                p.calls.start(now, peer, 1, b"", now + LONG, out)
-            };
-            (now, hub.with(now, start).unwrap())
-        });
-        if answer.try_recv().is_ok() {
-            took.push(now - *at);
-            call = None;
-        }
-        for event in std::mem::take(&mut r.apps[1].others) {
-            if let Event::Call(call) = event {
-                r.start(async move { call.answer(b"").await });
-            }
-        }
-        false
-    });
-    took.sort();
-    let half = took[took.len() / 2];
-    println!(
-        "{} calls beside a download, half within {half:?}",
-        took.len()
-    );
-    assert!(
-        took.len() > 30 && half < Duration::from_millis(110),
-        "{half:?}"
-    );
-}
-
-/// What a client does not read is bounded as well.
-#[test]
-fn a_client_that_does_not_read_holds_only_so_much() {
-    let mut rig = Rig::new(4, Link::good());
-    let _stuck = rig.send(0, b"stuck", bytes(1, 6_000_000));
-    let _reader = rig.offer(1).accept().unwrap();
-    rig.run(Duration::from_secs(5), |_| false);
-    let held = rig.w.nodes[1].hub.with(Instant::now(), |p, _, _| {
-        let pipes = p.pipes.peers.values().flat_map(|p| p.r#in.values());
-        pipes.map(|p| p.arrived).sum::<u64>()
-    });
-    assert_eq!(held, FAR_WINDOW as u64);
-    assert!(rig.alive());
-}
-
 #[test]
 fn on_a_slow_line_a_new_pipe_gets_its_turn_soon() {
     let mut rig = Rig::new(13, Link::good());
@@ -806,69 +623,4 @@ fn a_peer_that_saw_more_than_was_sent_breaks_nothing() {
     assert_eq!(peer.seen(now, 1), Err(Violation));
     assert_eq!(peer.seen(now, u32::MAX), Err(Violation));
     peer.pump(PeerId(1), now, &mut out);
-}
-
-/// Calls and room messages take turns. If calls always went first, a client that keeps many of
-/// them going would get no message, and the server would end its session once too many wait.
-#[test]
-fn calls_that_fill_the_line_leave_room_for_messages() {
-    // Joining has a time limit, for which it needs a clock.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap();
-    let _inside = runtime.enter();
-    let mut rig = Rig::new(17, Link::good());
-    rig.w.nodes[1].down = Some(Pipe::new(125_000, 12_500));
-    let joining = crate::rooms::join(rig.apps[1].handle.clone(), "r", b"");
-    let joined = rig.start(joining);
-    let asked = |r: &mut Rig| !r.apps[0].others.is_empty();
-    assert!(rig.run(LONG, asked));
-    let Some(Event::JoinRequest(ask)) = rig.apps[0].others.pop() else {
-        panic!("nobody asked");
-    };
-    let admitted = rig.start(async move { ask.admit().await.unwrap().0 });
-    assert!(rig.run(LONG, |_| got(&joined).is_some()));
-    let room = got(&admitted).unwrap();
-
-    let (mut waiting, mut answered) = (vec![], 0);
-    let (mut said, mut longest) = (VecDeque::new(), Duration::ZERO);
-    let (begun, mut next) = (rig.w.now, rig.w.now);
-    rig.run(Duration::from_secs(10), |r| {
-        let now = r.w.now;
-        while waiting.len() < 50 {
-            let hub = &mut r.w.nodes[1].hub;
-            let call = hub.with(now, |p, now, out| {
-                p.calls.start(now, None, 1, b"more", now + LONG, out)
-            });
-            waiting.push(call.unwrap());
-        }
-        waiting.retain_mut(|call| {
-            let over = call.try_recv().is_ok();
-            answered += usize::from(over);
-            !over
-        });
-        if now >= next && now < begun + Duration::from_secs(9) {
-            next += Duration::from_millis(200);
-            said.push_back(now);
-            let room = room.clone();
-            r.start(async move { room.send(&[1; 1000]).await.unwrap() });
-        }
-        for event in std::mem::take(&mut r.apps[0].others) {
-            if let Event::Call(call) = event {
-                r.start(async move { call.answer(&[2; 1000]).await });
-            }
-        }
-        for event in std::mem::take(&mut r.apps[1].others) {
-            if let Event::Message { .. } = event {
-                longest = longest.max(now - said.pop_front().unwrap());
-            }
-        }
-        false
-    });
-    println!("{answered} calls, the slowest message took {longest:?}");
-    assert!(rig.alive());
-    assert!(answered > 700, "{answered}");
-    assert!(said.is_empty(), "{} messages did not come", said.len());
-    assert!(longest < Duration::from_millis(300), "{longest:?}");
 }

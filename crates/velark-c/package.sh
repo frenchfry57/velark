@@ -161,7 +161,7 @@ Runs on: $needs
 | \`lib\` | The transport alone: \`velark.h\` |
 | \`lib-kit\` | The transport and the kit: \`velark.h\` and \`velark_kit.h\` |
 | \`csharp\`, \`python\` | Files to put into your program: one for \`lib\`, and a second one for the kit |
-| \`examples\` | \`echo.c\` for either library, \`room.c\` and \`file.c\` for the one with the kit |
+| \`examples\` | \`echo.c\` for either library, \`room.c\` for the one with the kit |
 
 Take one of the two libraries, not both. Both have a shared and a static library.
 A program with the static one also needs what \`static-needs.txt\` beside it lists.

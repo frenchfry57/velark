@@ -216,8 +216,7 @@ pub enum Reason {
     Violation,
     /// More had to be sent than the peer took.
     Slow,
-    /// A newer session of the same key took its place, see `Limits::sessions_per_key`. A client
-    /// that hears this does not connect again, or it would take the place of the next one.
+    /// A newer session of the same key took its place.
     Replaced,
     /// The server stopped.
     Shutdown,
@@ -227,7 +226,6 @@ const VERSION: u16 = 0xff01;
 const VIOLATION: u16 = 0xff02;
 const SLOW: u16 = 0xff03;
 pub(crate) const SHUTDOWN: u16 = 0xff04;
-const REPLACED: u16 = 0xff05;
 
 impl Reason {
     /// What to tell the peer.
@@ -237,9 +235,8 @@ impl Reason {
             Self::Violation => VIOLATION,
             Self::Slow => SLOW,
             Self::Shutdown => SHUTDOWN,
-            Self::Replaced => REPLACED,
             Self::Remote(code) => code.into(),
-            Self::Local | Self::Lost => 0,
+            Self::Local | Self::Lost | Self::Replaced => 0,
         }
     }
     pub(crate) fn from_engine(reason: CloseReason) -> Self {
@@ -248,10 +245,10 @@ impl Reason {
             CloseReason::Peer(VERSION) => Self::Version,
             CloseReason::Peer(SLOW) => Self::Slow,
             CloseReason::Peer(SHUTDOWN) => Self::Shutdown,
-            CloseReason::Superseded | CloseReason::Peer(REPLACED) => Self::Replaced,
             CloseReason::Peer(code) => u8::try_from(code).map_or(Self::Violation, Self::Remote),
             CloseReason::Idle | CloseReason::HandshakeTimeout => Self::Lost,
             CloseReason::Protocol => Self::Violation,
+            CloseReason::Superseded => Self::Replaced,
             // A reason that came after this was written.
             _ => Self::Lost,
         }

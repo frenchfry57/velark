@@ -3,20 +3,33 @@ use crate::{
     Failure,
     arena::{
         COINS, GRAB, HEIGHT, Invite, MAX_CHAT, MAX_NAME, NOT_UNDERSTOOD, NOT_WELCOME, PING, ROLL,
-        ROOM, TOO_LATE, WIDTH, clean, coin_value, player_key, player_value,
+        ROOM, SPEED, Spot, TOO_FAR, TOO_LATE, WIDTH, clean, coin_value, player_key, player_value,
     },
 };
-use std::{collections::HashMap, net::SocketAddr, time::Instant};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 use tokio::{sync::oneshot, task::JoinHandle};
 use velark_kit::{
-    Call, Error, Event, Identity, JoinRequest, Limits, MemberId, Node, PeerId, PipeOffer,
-    PublicKey, Room,
+    Call, Error, Event, Hear, Identity, JoinRequest, Limits, MemberId, Node, PeerId, PipeOffer,
+    PublicKey, Room, StreamKind,
 };
 
 /// Players at the same time. Anybody with the invite gets in, so this is the only bound.
 const MOST_PLAYERS: usize = 64;
-/// Scores of players who left that are kept, in case they come back.
+/// Players who left that are remembered, in case they come back.
 const MOST_SCORES: usize = 1000;
+
+/// Cells a second that a player can make. A bit more than they need, to catch up with those
+/// of whom some positions came late.
+const FASTEST: f32 = SPEED * 1.15;
+/// And no jump for those who stood still before.
+const LONGEST: Duration = Duration::from_secs(1);
+/// Cells that a player may be away from a coin that it takes. The newest position may be lost,
+/// and the call may take longer than those after it.
+const LEEWAY: f32 = 4.0;
 
 /// A server that runs until this is dropped or stopped.
 pub struct Host {
@@ -81,6 +94,9 @@ async fn serve(
             Event::Message { room, from, body } if body.len() <= MAX_CHAT * 4 => {
                 let _ = room.send_to_others(from, &body).await;
             }
+            Event::Stream {
+                room, from, frame, ..
+            } => arena.follow(&room, from, &frame.data),
             Event::Call(call) => arena.answer(call).await,
             Event::Pipe(offer) => {
                 if let Some((room, name)) = arena.who(offer.peer()) {
@@ -100,6 +116,9 @@ struct Seat {
     key: PublicKey,
     name: String,
     score: u32,
+    /// Where we believe the player to be, and since when.
+    at: Spot,
+    seen: Instant,
 }
 #[derive(Default)]
 struct Arena {
@@ -107,8 +126,8 @@ struct Arena {
     room: Option<Room>,
     seats: Vec<Seat>,
     coins: [(u8, u8); COINS as usize],
-    /// Of players who left, by their key.
-    scores: HashMap<PublicKey, u32>,
+    /// Scores and places of players who left, by their key.
+    left: HashMap<PublicKey, (u32, Spot)>,
 }
 impl Arena {
     async fn enter(&mut self, ask: JoinRequest) -> Option<String> {
@@ -122,9 +141,11 @@ impl Arena {
         let same = |old: &Room| old.number() == room.number();
         if !self.room.as_ref().is_some_and(same) {
             self.seats.drain(..).for_each(|seat| {
-                self.scores.insert(seat.key, seat.score);
+                self.left.insert(seat.key, (seat.score, seat.at));
             });
             self.room = Some(room.clone());
+            // The others get the positions as well, without waiting for us.
+            let _ = room.hear(StreamKind::Data, Hear::Too).await;
             for coin in 0..COINS {
                 self.place(coin).await;
             }
@@ -132,11 +153,12 @@ impl Arena {
         // Whoever lost the connection may be back before we have noticed the loss.
         if let Some(i) = self.seats.iter().position(|s| s.key == ask.key()) {
             let old = self.seats.swap_remove(i);
-            self.scores.insert(old.key, old.score);
+            self.left.insert(old.key, (old.score, old.at));
             let _ = room.remove(player_key(old.member)).await;
             let _ = room.kick(old.member, 0).await;
         }
-        let score = self.scores.remove(&ask.key()).unwrap_or(0);
+        // Whoever is new begins in the corner, as `Player` does.
+        let (score, at) = self.left.remove(&ask.key()).unwrap_or_default();
         let _ = room
             .set(player_key(member), &player_value(&name, score))
             .await;
@@ -146,6 +168,8 @@ impl Arena {
             key: ask.key(),
             name: name.clone(),
             score,
+            at,
+            seen: Instant::now(),
         });
         Some(name)
     }
@@ -154,12 +178,26 @@ impl Arena {
         self.room.as_ref().filter(|r| r.number() == room.number())?;
         let i = self.seats.iter().position(|s| s.member == member)?;
         let seat = self.seats.swap_remove(i);
-        if self.scores.len() >= MOST_SCORES {
-            self.scores.clear();
+        if self.left.len() >= MOST_SCORES {
+            self.left.clear();
         }
-        self.scores.insert(seat.key, seat.score);
+        self.left.insert(seat.key, (seat.score, seat.at));
         let _ = room.remove(player_key(member)).await;
         Some(seat.name)
+    }
+    /// A player says where it is. We believe that it is on the way there, as far as it can
+    /// have got. So whoever is honest is soon where it says, and nobody jumps.
+    fn follow(&mut self, room: &Room, member: MemberId, place: &[u8]) {
+        let ours = self
+            .room
+            .as_ref()
+            .is_some_and(|r| r.number() == room.number());
+        let seat = self.seats.iter_mut().find(|s| ours && s.member == member);
+        if let (Some(seat), Some(to)) = (seat, Spot::read(place)) {
+            let time = seat.seen.elapsed().min(LONGEST);
+            seat.at = seat.at.towards(to.inside(), FASTEST * time.as_secs_f32());
+            seat.seen = Instant::now();
+        }
     }
     fn who(&self, peer: PeerId) -> Option<(Room, String)> {
         let seat = self.seats.iter().find(|s| s.peer == peer)?;
@@ -181,12 +219,12 @@ impl Arena {
             return;
         };
         let _ = match (call.method(), call.body()) {
-            // The first who asks gets it. Where the player is, the server does not know: it
-            // passes streams on without showing them to its application. A real game would
-            // send positions in a way that lets the server check this.
+            // The first who asks gets it, if it can be there.
             (GRAB, &[coin, x, y]) => {
                 if self.coins.get(usize::from(coin)) != Some(&(x, y)) {
                     call.refuse(TOO_LATE).await
+                } else if !seat.at.near((x, y), LEEWAY) {
+                    call.refuse(TOO_FAR).await
                 } else {
                     seat.score += 1;
                     let value = player_value(&seat.name, seat.score);

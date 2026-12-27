@@ -37,10 +37,11 @@ pub(crate) const LAZY_ACK_DELAY: Duration = Duration::from_millis(50);
 /// sender asks again before this has passed, but calls nothing lost for silence until it
 /// has. Otherwise it shrinks its window on a path that lost nothing.
 const PEER_TIMER: Duration = Duration::from_millis(16);
-/// A packet that nothing was heard of is remembered for so long, unless a later one is
-/// acknowledged. Until then it may have arrived: the acknowledgements may be what got lost, as
-/// when the peer sends more than we keep up with, or the round trip may have become longer.
-/// By default a session that hears nothing for so long ends anyway.
+/// After this many timeouts in a row, the round trip may have become longer than we think.
+/// Only a late acknowledgement can tell, so lost packets are then remembered for longer.
+/// Doing so earlier would delay what they teach about loss.
+const DOUBT: u32 = 5;
+/// This long, since by default a session that hears nothing for so long ends anyway.
 const LONGEST_RTT: Duration = Duration::from_secs(15);
 /// A timer that runs this late means that the application did not let us listen. What waited
 /// in the socket meanwhile would make the round trip look longer than it is.
@@ -389,8 +390,6 @@ pub(crate) struct Recovery {
     pub skipped: Option<u64>,
 
     srtt: Option<Duration>,
-    /// What stands in for it before the first sample.
-    first: Duration,
     rttvar: Duration,
     latest: Duration,
     min_rtt: (Duration, Instant),
@@ -489,7 +488,6 @@ impl Recovery {
             larger: Doubt::default(),
             skipped: None,
             srtt: None,
-            first: INITIAL_RTT,
             rttvar: INITIAL_RTT / 2,
             latest: INITIAL_RTT,
             min_rtt: (Duration::MAX, now),
@@ -549,13 +547,6 @@ impl Recovery {
             lost: 0,
         }
     }
-    /// The handshake took this long, so what is lost before the first acknowledgement need not
-    /// wait as on a long path. A longer time proves nothing: the application may have been slow.
-    pub fn expect(&mut self, rtt: Duration) {
-        self.first = rtt.min(INITIAL_RTT);
-        self.rttvar = self.first / 2;
-        self.latest = self.first;
-    }
     pub fn rtt(&self) -> Option<Duration> {
         self.srtt
     }
@@ -595,7 +586,7 @@ impl Recovery {
         Capacity {
             now: self.window.saturating_sub(self.in_flight) as usize,
             per_second: self.window as f64
-                / self.srtt.unwrap_or(self.first).as_secs_f64().max(1e-6),
+                / self.srtt.unwrap_or(INITIAL_RTT).as_secs_f64().max(1e-6),
         }
     }
     /// Path conditions, if they moved enough to plan repairs anew.
@@ -641,7 +632,7 @@ impl Recovery {
         } else {
             1.25
         };
-        let srtt = self.srtt.unwrap_or(self.first).as_secs_f64().max(1e-6);
+        let srtt = self.srtt.unwrap_or(INITIAL_RTT).as_secs_f64().max(1e-6);
         gain * self.window as f64 / srtt
     }
     /// Two timer ticks' worth, since timers rarely fire more than once per
@@ -771,7 +762,7 @@ impl Recovery {
                 // A later packet was acknowledged first, so the path reorders.
                 let took = now.saturating_duration_since(p.at);
                 let extra = took.saturating_sub(self.delivered);
-                let limit = self.srtt.unwrap_or(self.first);
+                let limit = self.srtt.unwrap_or(INITIAL_RTT);
                 self.reorder = self.reorder.max(extra * 9 / 8).min(limit);
                 self.reordered_at = now;
             }
@@ -1058,7 +1049,7 @@ impl Recovery {
     /// Grow towards where the curve is a round trip later.
     fn follow(&mut self, cubic: Cubic, now: Instant, bytes: u64) {
         // Spread over the round trip in which the acknowledgements come.
-        let target = cubic.target(now + self.srtt.unwrap_or(self.first));
+        let target = cubic.target(now + self.srtt.unwrap_or(INITIAL_RTT));
         let missing = target.min(self.window * 3 / 2).saturating_sub(self.window);
         self.window = (self.window + missing * bytes / self.window).min(MAX_WINDOW);
     }
@@ -1293,7 +1284,7 @@ impl Recovery {
                 break;
             }
         }
-        self.forget(now, LONGEST_RTT);
+        self.forget(now, Duration::ZERO);
         if let Some(at) = newest
             && self.judged_at.is_none_or(|t| at > t)
         {
@@ -1313,19 +1304,16 @@ impl Recovery {
         }
     }
 
-    /// Drop settled packets in sending order and learn from them. A lost one is kept for a
-    /// while, since it may only be late, and for `unheard` if no later one is acknowledged.
-    fn forget(&mut self, now: Instant, unheard: Duration) {
-        let patience = self.srtt.unwrap_or(self.first) + self.reorder + self.delivered;
+    /// Drop settled packets in sending order and learn from them. A lost one is kept for
+    /// `least` or longer, since it may only be late.
+    fn forget(&mut self, now: Instant, least: Duration) {
+        let patience = self.srtt.unwrap_or(INITIAL_RTT) + self.reorder + self.delivered;
+        let patience = patience.max(least);
         while let Some(p) = self.sent.front() {
             let lost = match p.status {
                 Status::Flying => break,
                 Status::Acked => false,
                 Status::Lost => {
-                    let patience = match self.largest_acked {
-                        Some(a) if p.pn < a => patience,
-                        _ => patience.max(unheard),
-                    };
                     if now.saturating_duration_since(p.at) < patience
                         && self.sent.len() < MAX_TRACKED / 2
                     {
@@ -1361,13 +1349,13 @@ impl Recovery {
 
     fn base_timeout(&self, lazy: bool) -> Duration {
         let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
-        self.srtt.unwrap_or(self.first) + (self.rttvar * 4).max(GRANULARITY) + delay
+        self.srtt.unwrap_or(INITIAL_RTT) + (self.rttvar * 4).max(GRANULARITY) + delay
     }
     /// The wait before silence counts against a packet. On a path that jitters less than a
     /// peer's timer, that is more than the wait before asking again. Elsewhere they are one.
     fn patience(&self, lazy: bool) -> Duration {
         let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
-        let late = self.srtt.unwrap_or(self.first) + delay + PEER_TIMER;
+        let late = self.srtt.unwrap_or(INITIAL_RTT) + delay + PEER_TIMER;
         self.base_timeout(lazy).max(late)
     }
     fn timeout(&self, lazy: bool) -> Duration {
@@ -1450,12 +1438,11 @@ impl Recovery {
         self.timeouts += 1;
         // Only earlier losses. Those of now are old as well, but their acknowledgement may
         // still be on its way.
-        // We may have slept. Then an answer that waited for us says nothing about the path.
-        let unheard = match stalled {
-            true => Duration::ZERO,
-            false => LONGEST_RTT,
+        let least = match self.timeouts >= DOUBT && !stalled {
+            true => LONGEST_RTT,
+            false => Duration::ZERO,
         };
-        self.forget(now, unheard);
+        self.forget(now, least);
         // Everything this old counts as lost, so that it no longer blocks newer
         // data. A late acknowledgement takes that back.
         let old = [false, true].map(|lazy| self.base_timeout(lazy));
@@ -1476,7 +1463,8 @@ impl Recovery {
         }
         self.probed_at = Some(now);
         if stalled {
-            self.forget(now, unheard);
+            // We slept, so an answer that waited for us meanwhile says nothing about the path.
+            self.forget(now, least);
         }
         if self.timeouts == 1 {
             // One silent round trip is no worse than any other loss.
@@ -1826,38 +1814,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!((r.lost, r.window), (0, before));
-    }
-
-    /// As when the peer has more to read than it keeps up with, and drops what we need to hear.
-    #[test]
-    fn lost_acknowledgements_do_not_count_as_lost_packets() {
-        let ms = Duration::from_millis;
-        let mut t = Instant::now();
-        let mut r = Recovery::new(t);
-        let mut lost = 0;
-        for pn in 0..600 {
-            send(&mut r, t, pn);
-            // Everything arrives, but of 12 acknowledgements one gets through.
-            let next = t + ms(10);
-            while let Some(at) = r.deadline().filter(|at| *at < next) {
-                r.on_timeout(at, |_| {});
-                lost += usize::from(r.lost > 0);
-            }
-            t = next;
-            if pn % 12 == 11 {
-                r.on_ack(t, pn + 1, &ack(pn as u32, u64::MAX), |_, _| {})
-                    .unwrap();
-            }
-        }
-        assert!(lost > 0, "nothing was in doubt");
-        assert_eq!((r.loss(), r.lost), (0.0, 0));
-        // But one that is missing when a later one is acknowledged is lost.
-        (600..620).for_each(|pn| send(&mut r, t, pn));
-        t += ms(10);
-        r.on_ack(t, 620, &ack(619, !(1 << 10)), |_, _| {}).unwrap();
-        send(&mut r, t + ms(500), 620);
-        r.on_ack(t + ms(510), 621, &ack(620, 1), |_, _| {}).unwrap();
-        assert!(r.loss() > 0.0);
     }
 
     #[test]

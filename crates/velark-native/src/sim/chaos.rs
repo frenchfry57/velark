@@ -42,7 +42,6 @@ impl Pick {
             c = c.repair(self.below(4) > 0).prompt(self.below(2) == 0);
         }
         c.priority(self.of(&[0, 128, 128, 200]))
-            .patience(self.of(&[0, 0, 1, 8]))
             .max_message(60_000)
             .queue_bytes(200_000)
     }

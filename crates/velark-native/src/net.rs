@@ -697,9 +697,6 @@ mod with_tokio {
             batch::transmit(&self.socket, &self.core.tx[..n], to, connected).await;
         }
         async fn send_due(&mut self, now: Instant) {
-            self.send_out(now, false).await;
-        }
-        async fn send_out(&mut self, now: Instant, all: bool) {
             let Self {
                 core,
                 socket,
@@ -708,7 +705,7 @@ mod with_tokio {
             } = self;
             let connected = core.remote.is_some();
             batch
-                .flush(now, &mut core.endpoint, socket, connected, all)
+                .flush(now, &mut core.endpoint, socket, connected)
                 .await;
         }
 
@@ -750,9 +747,7 @@ mod with_tokio {
                 .map(drop)
                 .map_err(send_error)
         }
-        /// Send what is queued, as far as congestion control allows. With much of it, this
-        /// stops after about 0.1 ms, so that what arrives does not wait. The next call to this or
-        /// to [`AsyncSocket::recv`] goes on.
+        /// Send what is queued, as far as congestion control allows.
         /// Cancelling this future may lose messages on unreliable channels.
         pub async fn flush(&mut self) -> io::Result<()> {
             let now = self.core.clock.now();
@@ -764,9 +759,9 @@ mod with_tokio {
         /// End a session and tell the peer. What was queued is sent first, as far as
         /// congestion control allows.
         pub async fn close(&mut self, id: ConnId, code: u16) -> io::Result<()> {
-            self.send_out(self.core.clock.now(), true).await;
+            self.send_due(self.core.clock.now()).await;
             self.core.endpoint.close(id, code);
-            self.send_out(self.core.clock.now(), true).await;
+            self.send_due(self.core.clock.now()).await;
             Ok(())
         }
 
@@ -778,7 +773,7 @@ mod with_tokio {
         pub async fn recv(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<()> {
             let now = self.core.start();
             let mut told = false;
-            if self.batch.more || !self.core.at_rest(now) {
+            if !self.core.at_rest(now) {
                 let sink = |e: Event<'_>| {
                     told = true;
                     sink(e);
@@ -789,10 +784,7 @@ mod with_tokio {
                 // The caller may be waiting for just this, and nothing else may ever come.
                 return Ok(());
             }
-            let at = match self.batch.more {
-                true => now,
-                false => self.core.deadline(),
-            };
+            let at = self.core.deadline();
             let mut now = None;
             let result = loop {
                 if !self.ready(at).await? {
@@ -878,51 +870,6 @@ mod with_tokio {
                 sleep.as_mut().poll(cx).map(|()| Ok(false))
             })
             .await
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::{ChannelConfig, Identity};
-
-        /// A flush of much stops, and `recv` goes on with it, though nothing arrives that would
-        /// wake it. If it waited, the handshakes would be sent again.
-        #[tokio::test]
-        async fn what_a_flush_leaves_is_sent_without_a_wait() {
-            // They fit into the receive buffer of every system.
-            const SESSIONS: usize = 40;
-            const LONG: time::Duration = time::Duration::from_secs(10);
-            let keys = || Identity::generate().unwrap();
-            let any = SocketAddr::from(([127, 0, 0, 1], 0));
-            let peer = tokio::net::UdpSocket::bind(any).await.unwrap();
-            let config = Config::new(keys(), vec![ChannelConfig::latest(1)]);
-            let mut socket = AsyncSocket::listen(any, config).await.unwrap();
-            socket.batch.share = time::Duration::ZERO;
-            for _ in 0..SESSIONS {
-                let (now, to) = (time::Instant::now(), peer.local_addr().unwrap());
-                let dialed = socket.endpoint().connect(now, to, keys().public());
-                assert!(dialed.is_some());
-            }
-            let (mut buffer, mut count) = ([0; 2048], 0);
-            let mut arrived = || {
-                while peer.try_recv_from(&mut buffer).is_ok() {
-                    count += 1;
-                }
-                count
-            };
-            socket.flush().await.unwrap();
-            assert!(socket.batch.more);
-            while socket.batch.more {
-                assert!(arrived() < SESSIONS);
-                let going_on = tokio::time::timeout(LONG, socket.recv(|_| {}));
-                going_on.await.expect("it waits").unwrap();
-            }
-            while arrived() < SESSIONS {
-                let more = tokio::time::timeout(LONG, peer.readable());
-                more.await.expect("some are missing").unwrap();
-            }
-            assert_eq!(arrived(), SESSIONS);
         }
     }
 }

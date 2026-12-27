@@ -81,26 +81,19 @@ declares these for every session. Applications do not use the engine's channels 
 | Id | Mode | Priority | Carries |
 | ---: | --- | ---: | --- |
 | 0 | reliable | 0 | Hello, join, leave, errors, introductions |
-| 1 | reliable | 32 | Answers about pipes. Calls and answers with a peer that lacks feature bit 7 |
-| 2 | reliable | 32 | Room messages |
+| 1 | reliable | 32 | Calls and answers |
+| 2 | reliable | 64 | Room messages |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
 | 6 | reliable | 160 | Large state snapshots |
 | 7 | reliable | 192 | Pipes, only with a peer that has feature bit 2 |
 | 8 | unordered, 150 ms | 40 | Frames of data, only with a peer that has feature bit 3 |
-| 9 | reliable, any order | 32 | Calls and answers, only with a peer that has feature bit 7 |
 
-* **Voice comes first, but not at any price.** Where voices alone are more than the line can
-  carry, calls and room messages still get at least about one packet in nine each. The other
-  channels wait.
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
-* **Calls and room messages take turns,** since they have the same priority. A client that keeps
-  many calls going would otherwise get no message, and lose its session once too many wait.
-* **Calls do not wait for each other.** They have a channel without order, so a lost one holds up
-  no other. Two calls that are made at once may arrive in either order, and answers too. Who needs
-  an order waits for the first answer.
+* **A slow call delays later calls to the same peer only while its bytes are in transit.**
+  Answers may return in any order.
 
 ## Wire format
 
@@ -113,9 +106,7 @@ largest room message accepted (4), most calls in flight accepted (2). Peers use 
 version and the features both have. Without a common version the session closes with a code
 that says so. Fields that a later version adds at the end are ignored. Feature bit 2 says that
 a node knows pipes and their channel, and bit 3 the same for streams of data, see below. Bit 1
-says that it takes 512 segments of room messages at once and not only 128. Bit 7 says that
-it knows the channel for calls in any order. Bit 6 says that
-pipes from a server to a client may be further ahead, see pipes. Bit 0,
+says that it takes 512 segments of room messages at once and not only 128. Bit 0,
 video feedback, is for the message kinds `0x44`, `0x45`, `0x4c`, `0x4d` and `0x4e`. A kind that
 a peer does not know ends its session, so it is only sent what it has the bit for. An older
 listener gets chained frames as plain video (`0x4b`), and a client of an older server sends
@@ -141,21 +132,8 @@ acknowledges the tick. The server always builds on the newest tick the client ac
 so a lost update needs no repair: the next one contains it. A new member, or one that fell
 behind the oldest remembered removal, gets a full snapshot on channel 6.
 
-Changes that are too much for the line of a member go in pieces. Each piece is an update of its
-own with the next tick, and builds on the piece before it, so clients need not know. How much
-is on the way at once follows from how fast the acknowledgements come. Keys take turns, and
-one that changes again while it waits keeps its place and goes with its newest value. So a line
-that cannot carry every change still gets new values of all keys, only less often.
-
-A key can be for some members only. The others get neither the key nor a message because of it,
-and one that may see it no more gets a removal. The server remembers for each member which keys
-turned to it or away and at which version, as many as it remembers removals. Clients do not know
-of any of this. The versions count the changes of all rooms, so the number itself still tells how
-many there were.
-
 **Calls.** A request holds an id (4), a method (2), the time the caller will still wait in
-milliseconds (4), and up to 60,000 bytes. Ids count up from 0 without gaps, and each comes once.
-One that is still missing counts as a call in flight. An answer holds the id, a status and a body. The
+milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
 server drops requests whose time ran out before they started, and says so. A cancelled call
 may still have run.
 
@@ -173,17 +151,14 @@ session. Every message of the first four kinds and every answer but `0x57` begin
 | `0x56` | stop | reader | 1 | code (2) |
 | `0x57` | seen | reader | 1 | in place of the id: bytes (4) that arrived since the last one |
 
-A pipe begins with a grant of 640 KiB, so data follows its open at once. From a server to a
-client it is 1920 KiB if both have feature bit 6, and the client then takes 1536 segments of
-them and not only 512. A server has many clients, so it takes no more than before. At most 4 pipes of
+A pipe begins with a grant of 640 KiB, so data follows its open at once. At most 4 pipes of
 one writer are open. One is open until its cut, done or stop, and what comes for it after a
 stop is ignored. More pipes, more data than granted, and data after the end are violations.
 
 A grant says what the application has read, `seen` what has arrived on the channel, whatever
 pipe it belongs to. For that every message counts with its kind byte, as 1024 bytes at least,
-and `seen` is sent once 16 KiB are reached. The writer has at most as much unseen as the first
-grant of a pipe, and less if that takes 150 ms and three round trips longer than the shortest
-time of the last 20 to 40 seconds. So the queues
+and `seen` is sent once 16 KiB are reached. The writer has at most 640 KiB unseen, and less if
+that takes 150 ms longer than the shortest time of the last 20 to 40 seconds. So the queues
 stay short, and pipes take turns by the message.
 
 **Introductions.** Only with peers that have feature bit 5, all on channel 0. The server gives
@@ -323,7 +298,7 @@ disconnected, and never slows down others.
 | Rooms joined | 8 |
 | Calls in flight | 64 |
 | Open streams | 8 |
-| Waiting to be sent | 4.1 MiB, 6.8 MiB to a client, of these 1 MiB of room messages |
+| Waiting to be sent | 1 MiB |
 
 | Per room | Default |
 | --- | ---: |
@@ -343,11 +318,9 @@ chooses who hears whom, for example the nearest speakers, with `room.route(membe
   members, and the documentation must say so wherever it talks about voice.
 * Early messages stay off. Anything that has an effect must not travel with a handshake.
 
-The kit sets `Config::session_queue_bytes` to 4.1 MiB on a client and 6.8 MiB on a server. The limit includes payloads
+The kit sets `Config::session_queue_bytes` to 1 MiB. The limit includes payloads
 retained for repair across all channels. If the queue cannot admit a reliable
-message, the session closes. Calls, snapshots and pipes never cause that. Each keeps to a
-window of its own, and the queue holds that window and one of the engine, since after a loss
-the peer can report what arrived before the engine hears of it. A refused media frame is dropped and an unacknowledged
+message, the session closes. A refused media frame is dropped and an unacknowledged
 state change is offered again.
 
 ## What the engine lacks

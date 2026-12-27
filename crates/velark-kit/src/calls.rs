@@ -13,12 +13,12 @@
 use crate::{
     event::Event,
     handle::{Back, Handle},
-    hello::{Agreed, LOOSE_CALLS, Limits},
+    hello::{Agreed, Limits},
     part::{Out, Part, PeerId, Role, Violation},
     wire::{Channel, Reader},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -41,8 +41,8 @@ const NOT_RUN: u8 = 2;
 /// The application let go of the call, after it may have acted on it.
 const DROPPED: u8 = 3;
 
-/// Bytes that may be on their way.
-pub(crate) const WINDOW: usize = 150_000;
+/// Bytes that may be on their way. Well below the 256 KiB that the engine queues.
+const WINDOW: usize = 150_000;
 /// How much arrives before we say so. `WINDOW` less this must hold the largest message.
 const SEEN_EVERY: usize = 16 * 1024;
 /// Tiny messages count as this much, because the engine limits their number too.
@@ -280,14 +280,11 @@ struct Queued {
 struct Peer {
     /// Calls that the peer accepts at once.
     most: u16,
-    /// Whether calls go in any order.
-    loose: bool,
     next_out: u32,
     /// Calls without a response. `None` once nobody waits, though they still count.
     pending: BTreeMap<u32, Option<Pending>>,
-    /// The id after the highest one that the peer used, and those before that did not come yet.
+    /// The lowest id that the peer may use next.
     next_in: u64,
-    missing: BTreeSet<u32>,
     /// Requests that wait for room to hold their answers, oldest first.
     queued: VecDeque<Queued>,
     queued_bytes: usize,
@@ -307,28 +304,7 @@ impl Peer {
     }
     fn send(&mut self, to: PeerId, message: Vec<u8>, out: &mut Out) {
         self.unseen += message.len().max(LEAST);
-        out.send(to, self.channel(), message);
-    }
-    fn channel(&self) -> Channel {
-        match self.loose {
-            true => Channel::LooseCalls,
-            false => Channel::Calls,
-        }
-    }
-    /// Whether the peer may use this id for one more call. A repeat is caught without
-    /// remembering all ids: those that are on the way count against the limit as well, so
-    /// few are missing.
-    fn fresh(&mut self, id: u32, limit: usize) -> bool {
-        let known = self.queued.len() + self.open.len() + self.held.len() + self.missing.len();
-        let Some(ahead) = u64::from(id).checked_sub(self.next_in) else {
-            return self.missing.remove(&id) && known <= limit;
-        };
-        if known as u64 + ahead >= limit as u64 {
-            return false;
-        }
-        self.missing.extend((id - ahead as u32)..id);
-        self.next_in = u64::from(id) + 1;
-        true
+        out.send(to, Channel::Calls, message);
     }
     fn flush(&mut self, to: PeerId, out: &mut Out) {
         while self.held.front().is_some_and(|m| self.fits(m)) {
@@ -379,7 +355,7 @@ impl Peer {
         if self.owed >= SEEN_EVERY {
             let mut message = vec![SEEN];
             message.extend((self.owed as u32).to_be_bytes());
-            out.send(to, self.channel(), message);
+            out.send(to, Channel::Calls, message);
             self.owed = 0;
         }
     }
@@ -499,9 +475,13 @@ impl Calls {
         let id = r.u32().ok_or(Violation)?;
         let method = r.u16().ok_or(Violation)?;
         let ms = r.u32().ok_or(Violation)?;
-        if r.0.len() > MAX_CALL_BODY || !p.fresh(id, limit) {
+        // Ids only rise, so a repeat is caught without remembering them all.
+        let fresh = u64::from(id) >= p.next_in;
+        let counted = p.queued.len() + p.open.len() + p.held.len();
+        if !fresh || r.0.len() > MAX_CALL_BODY || counted >= limit {
             return Err(Violation);
         }
+        p.next_in = u64::from(id) + 1;
         p.saw(from, body.len() + 1, out);
         if p.queued_bytes + r.0.len() > HOLD_REQUESTS {
             p.respond(from, response(id, NOT_RUN, &[]), out);
@@ -610,7 +590,6 @@ impl Part for Calls {
     fn came(&mut self, _now: Instant, peer: PeerId, agreed: &Agreed, _out: &mut Out) {
         let p = Peer {
             most: agreed.calls,
-            loose: agreed.features & LOOSE_CALLS != 0,
             ..Peer::default()
         };
         self.peers.insert(peer, p);

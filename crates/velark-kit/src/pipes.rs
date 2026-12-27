@@ -11,7 +11,7 @@
 use crate::{
     event::Event,
     handle::{Back, Handle},
-    hello::{Agreed, FAR_PIPES, PIPES},
+    hello::{Agreed, PIPES},
     part::{Out, Part, PeerId, Role, Violation},
     wire::{Channel, Reader},
 };
@@ -22,7 +22,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
-use velark_native::Stats;
 
 /// Longest label of a pipe.
 pub const MAX_PIPE_LABEL: usize = 1024;
@@ -60,17 +59,11 @@ const POLL: Duration = Duration::from_millis(50);
 
 const FIRST_WINDOW: usize = 64 * 1024;
 const LEAST_WINDOW: usize = 48 * 1024;
-/// `wire::channels` lets the engine hold more than this.
+/// The engine queues 1 MiB for this channel.
 pub(crate) const MOST_WINDOW: usize = 640 * 1024;
-/// The same from a server to a client that has `hello::FAR_PIPES`. A client holds this much for
-/// each pipe that it does not read, as `PIPE_WINDOW`.
-pub(crate) const FAR_WINDOW: usize = 1920 * 1024;
 /// Waiting that is no reason to send less, and waiting that is.
 const PROMPT: Duration = Duration::from_millis(60);
 const LATE: Duration = Duration::from_millis(150);
-/// Neither counts what repairs of lost packets take, which is some round trips of the path.
-/// They hold up all that comes after, and sending less would not make them faster.
-const REPAIRS: u32 = 3;
 /// The way may get longer, so the shortest time is forgotten after one to two of these.
 const REMEMBER: Duration = Duration::from_secs(20);
 
@@ -185,45 +178,6 @@ impl PipeWriter {
             self.touch().await?;
             if bytes.is_empty() {
                 return Ok(());
-            }
-            self.shared.changed.notified().await;
-        }
-    }
-    /// As much of the beginning of `bytes` as there is room for right now, and how much that
-    /// was. Never waits, for programs with a loop of their own. After less than all of it, wait
-    /// for `writable`.
-    pub fn try_write(&mut self, bytes: &[u8]) -> Result<usize, PipeError> {
-        let mut s = self.shared.lock();
-        if let Some(outcome) = s.outcome {
-            return Err(outcome.err().unwrap_or(PipeError::Lost));
-        }
-        let taken = bytes.len().min(STAGED - s.staged.len());
-        s.staged.extend(&bytes[..taken]);
-        drop(s);
-        nudge(&self.handle, self.peer);
-        Ok(taken)
-    }
-    /// Waits until there is room for 64 KiB. Cancelling it loses nothing.
-    pub async fn writable(&mut self) -> Result<(), PipeError> {
-        loop {
-            {
-                let s = self.shared.lock();
-                if let Some(outcome) = s.outcome {
-                    return Err(outcome.err().unwrap_or(PipeError::Lost));
-                }
-                if s.staged.len() <= STAGED / 2 {
-                    return Ok(());
-                }
-            }
-            self.shared.changed.notified().await;
-        }
-    }
-    /// Waits until the pipe takes no more, and says why. So a program that has nothing to write
-    /// at the moment also hears of it. Cancelling it loses nothing.
-    pub async fn stopped(&mut self) -> PipeError {
-        loop {
-            if let Some(outcome) = self.shared.lock().outcome {
-                return outcome.err().unwrap_or(PipeError::Lost);
             }
             self.shared.changed.notified().await;
         }
@@ -428,7 +382,6 @@ pub(crate) fn open(
 /// How much may be on the way to one peer: as long as it arrives promptly, more.
 struct Pace {
     window: usize,
-    most: usize,
     shortest: Duration,
     /// The shortest since `since`, to replace the other one with.
     recent: Duration,
@@ -437,20 +390,16 @@ struct Pace {
     next: u64,
     /// Whether to double, until the line is full for the first time.
     starting: bool,
-    /// Time that repairs may take.
-    repairs: Duration,
 }
 impl Default for Pace {
     fn default() -> Self {
         Self {
             window: FIRST_WINDOW,
-            most: MOST_WINDOW,
             shortest: Duration::MAX,
             recent: Duration::MAX,
             since: None,
             next: 0,
             starting: true,
-            repairs: Duration::ZERO,
         }
     }
 }
@@ -467,7 +416,7 @@ impl Pace {
         if seen < self.next {
             return;
         }
-        let extra = took.saturating_sub(self.shortest + self.repairs);
+        let extra = took.saturating_sub(self.shortest);
         self.starting &= extra < PROMPT;
         if extra > LATE {
             self.window = (self.window / 2).max(LEAST_WINDOW);
@@ -476,7 +425,7 @@ impl Pace {
                 true => self.window,
                 false => (CHUNK / 2).max(self.window / 16),
             };
-            self.window = (self.window + step).min(self.most);
+            self.window = (self.window + step).min(MOST_WINDOW);
         }
         self.next = sent + 1;
     }
@@ -573,14 +522,6 @@ impl Drop for Incoming {
     }
 }
 
-/// How far a pipe may be ahead of its reader.
-fn ahead(far: bool) -> u64 {
-    match far {
-        true => FAR_WINDOW as u64,
-        false => PIPE_WINDOW,
-    }
-}
-
 /// Something on the way.
 struct Flying {
     /// Where it ends among all that was sent, as the peer counts it.
@@ -592,9 +533,6 @@ struct Flying {
 #[derive(Default)]
 struct Peer {
     able: bool,
-    /// Whether `FAR_WINDOW` holds for our pipes, and for those of the peer.
-    far_out: bool,
-    far_in: bool,
     out: BTreeMap<u32, Outgoing>,
     /// Pipes of `out` that the peer knows of.
     known: usize,
@@ -656,7 +594,6 @@ impl Peer {
     }
     /// Say what the application has done with the pipes that it reads.
     fn answer(&mut self, to: PeerId, out: &mut Out) {
-        let ahead = ahead(self.far_in);
         self.r#in.retain(|id, p| {
             let s = p.shared.lock();
             let mut message = vec![GRANT];
@@ -667,7 +604,7 @@ impl Peer {
                 message[0] = STOP;
                 message.extend(code.to_be_bytes());
             } else {
-                let upto = s.read + ahead;
+                let upto = s.read + PIPE_WINDOW;
                 if upto - p.granted < GRANT_EVERY {
                     return true;
                 }
@@ -729,7 +666,7 @@ impl Peer {
             let pipe = Incoming {
                 shared: shared.clone(),
                 arrived: 0,
-                granted: ahead(self.far_in),
+                granted: PIPE_WINDOW,
             };
             self.r#in.insert(id, pipe);
             let inner = Arc::new(Offered {
@@ -798,7 +735,7 @@ impl Peer {
             _ if p.label.is_some() => return Err(Violation),
             GRANT => {
                 let upto = u64::from_be_bytes(body.try_into().map_err(|_| Violation)?);
-                if upto > p.sent + ahead(self.far_out) {
+                if upto > p.sent + PIPE_WINDOW {
                     return Err(Violation);
                 }
                 p.granted = p.granted.max(upto);
@@ -865,7 +802,7 @@ impl Pipes {
             shared: shared.clone(),
             label: Some(label),
             sent: 0,
-            granted: ahead(p.far_out),
+            granted: PIPE_WINDOW,
             ended: false,
         };
         p.out.insert(p.next_out, pipe);
@@ -877,12 +814,6 @@ impl Pipes {
             handle,
         })
     }
-    /// What the engine knows of the path to a peer.
-    pub fn measured(&mut self, peer: PeerId, stats: &Stats) {
-        if let Some(p) = self.peers.get_mut(&peer) {
-            p.pace.repairs = stats.min_rtt.unwrap_or_default() * REPAIRS;
-        }
-    }
     /// Bytes that the engine may still hold for the one peer of a client.
     pub fn on_the_way(&self) -> usize {
         self.peers.values().map(|p| p.flying_bytes).sum()
@@ -891,17 +822,13 @@ impl Pipes {
 impl Part for Pipes {
     fn came(&mut self, _now: Instant, peer: PeerId, agreed: &Agreed, _out: &mut Out) {
         let able = agreed.features & PIPES != 0;
-        let far = agreed.features & FAR_PIPES != 0;
-        let mut p = Peer {
-            able,
-            far_out: far && self.role == Role::Server,
-            far_in: far && self.role == Role::Client,
-            ..Peer::default()
-        };
-        if p.far_out {
-            p.pace.most = FAR_WINDOW;
-        }
-        self.peers.insert(peer, p);
+        self.peers.insert(
+            peer,
+            Peer {
+                able,
+                ..Peer::default()
+            },
+        );
     }
     fn receive(
         &mut self,

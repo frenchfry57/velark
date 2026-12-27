@@ -34,7 +34,7 @@ for folder in lib lib-kit; do
     from=$package/$folder
     needs=$(cat "$from/static-needs.txt")
     programs=("$package/examples/echo.c" header.cpp)
-    [ $folder = lib ] || programs+=("$package"/examples/{room,file}.c)
+    [ $folder = lib ] || programs+=("$package/examples/room.c")
     for program in "${programs[@]}"; do
         rm -rf run && mkdir run
         echo "== ${program##*/} with $folder"

@@ -55,15 +55,6 @@ class Together(unittest.TestCase):
         self.assertEqual(self.wait(a, kit.STATE).value, 1)
         self.assertEqual(sorted(b.members(at_b)), sorted([who_a, who_b]))
 
-        # Only B learns of the first, so the second is what A hears of first.
-        self.server.set(room, 8, b"ace", members=[who_b])
-        card = self.wait(b, kit.STATE)
-        if card.item == 7:
-            card = self.wait(b, kit.STATE)
-        self.assertEqual((card.item, card.data), (8, b"ace"))
-        self.server.set(room, 9, b"two", members=[who_a])
-        self.assertEqual(self.wait(a, kit.STATE).item, 9)
-
         a.send(at_a, b"\0hi")
         said = self.wait(self.server, kit.MESSAGE)
         self.assertEqual((said.room, said.member, said.data), (room, who_a, b"\0hi"))
@@ -80,20 +71,6 @@ class Together(unittest.TestCase):
         self.assertEqual((frame.member, frame.value, frame.data), (who_a, 1_500_000, b"x=1"))
         a.close_stream(stream)
         self.wait(b, kit.STREAM_CLOSED)
-
-        # The server chooses who hears whom.
-        self.server.hear(room, kit.DATA, kit.HEAR_TOO)
-        stream = a.open_stream(at_a, kit.DATA)
-        for data, route, heard in ((b"none", [], False), (b"b", [who_b], True), (b"all", None, True)):
-            self.server.route(room, who_a, route)
-            self.server.hear(room, kit.DATA, kit.HEAR_TOO)  # waits until the route is there
-            self.assertTrue(a.push(stream, 0, data))
-            passed = self.wait(self.server, kit.STREAM)
-            self.assertEqual(passed.data, data)
-            if heard:
-                self.assertEqual(self.wait(b, kit.STREAM).data, data)
-        self.server.route(room, who_a, [], stream=passed.stream)
-        a.close_stream(stream)
 
         # What clients press is for the server alone, and each gets its own answer.
         self.server.hear(room, kit.DATA)
@@ -130,61 +107,6 @@ class Together(unittest.TestCase):
         self.assertEqual((failed.request, failed.code), (request, 500))
         self.assertIsInstance(failed.error, velark.VelarkError)
 
-    def test_two_clients_meet(self):
-        a, b, peers = self.client(), self.client(), []
-        for client in (a, b):
-            client.call(1)
-            peers.append(self.wait(self.server, kit.CALL).peer)
-        self.server.introduce(*peers)
-        to_b, to_a = self.wait(a, kit.INTRODUCED), self.wait(b, kit.INTRODUCED)
-        self.assertEqual((to_b.value, to_a.value), (1, 0))
-        at_a, at_b = a.meet(to_b.request), b.meet(to_a.request)
-        self.addCleanup(at_a.free)
-        self.addCleanup(at_b.free)
-        peer = self.wait(at_a, kit.CONNECTED)
-        self.assertEqual(peer.key, to_b.key)
-        self.assertEqual(self.wait(at_b, kit.CONNECTED).key, to_a.key)
-        self.server.free()
-        at_a.call(5, b"past the server", peer=peer.peer)
-        self.assertEqual(self.wait(at_b, kit.CALL).data, b"past the server")
-        at_a.free()
-        self.assertEqual(self.wait(at_b, kit.DISCONNECTED).value, 0)
-
-        with self.assertRaises(velark.VelarkError):
-            a.decline(to_b.request)
-
-    def test_a_file(self):
-        client = self.client()
-        file = bytes(i * i >> 7 & 255 for i in range(600_000))
-        ours, at = client.open_pipe(b"a file"), 0
-        offer = self.wait(self.server, kit.PIPE_OFFERED)
-        self.assertEqual(offer.data, b"a file")
-        self.server.accept_pipe(offer.request)
-        got, end = b"", time.monotonic() + 20
-        while len(got) < len(file):
-            self.assertLess(time.monotonic(), end)
-            if at < len(file):
-                at = client.write_pipe(ours, file, at)
-                if at == len(file):
-                    client.finish_pipe(ours)
-            self.assertFalse([e for e in client.events() if e.kind == kit.PIPE_ENDED])
-            got += b"".join(e.data for e in self.server.events(0.01) if e.kind == kit.PIPE_DATA)
-        self.assertTrue(got == file)
-        ended = self.wait(client, kit.PIPE_ENDED)
-        self.assertEqual((ended.request, ended.error), (ours, None))
-
-        # And one from the server that nobody wants.
-        ours = self.server.open_pipe(peer=offer.peer)
-        client.stop_pipe(self.wait(client, kit.PIPE_OFFERED).request, 404)
-        ended = self.wait(self.server, kit.PIPE_ENDED)
-        while ended.request != ours:
-            ended = self.wait(self.server, kit.PIPE_ENDED)
-        self.assertEqual(ended.code, 404)
-        with self.assertRaises(velark.VelarkError):
-            self.server.write_pipe(ours, b"x")
-        with self.assertRaises(ValueError):
-            self.server.write_pipe(ours, b"x", 2)
-
     def test_mistakes_are_exceptions(self):
         client = self.client()
         with self.assertRaises(velark.VelarkError):
@@ -206,12 +128,11 @@ class Header(unittest.TestCase):
         numbers = {name: int(value) for name, value in
                    re.findall(r"^#define VELARK_(\w+) (\d+)", header, re.M)}
         kinds = [name for name in numbers if name.startswith("KIT_")]
-        self.assertEqual(len(kinds), 29)
+        self.assertEqual(len(kinds), 24)
         for name in kinds:
             self.assertEqual(getattr(kit, name[4:]), numbers[name], name)
         for prefix, names in (("STREAM_", ("VOICE", "VIDEO", "DATA")),
                               ("", ("HEAR_OFF", "HEAR_TOO", "HEAR_ALONE")),
-                              ("", ("ROUTE_EVERYONE", "ROUTE_ONLY")),
                               ("FRAME_", ("KEY", "DELTA", "DISPOSABLE")), ("", ("SERVER",))):
             for name in names:
                 self.assertEqual(getattr(kit, name), numbers[prefix + name], name)

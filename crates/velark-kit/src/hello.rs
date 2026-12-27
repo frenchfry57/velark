@@ -20,13 +20,8 @@ pub(crate) const PIPES: u32 = 4;
 pub(crate) const DATA: u32 = 8;
 /// It can be introduced to another client.
 pub(crate) const DIRECT: u32 = 32;
-/// Pipes from a server to its client may have `FAR` segments on the way, and grants to match.
-pub(crate) const FAR_PIPES: u32 = 64;
-/// It knows the channel for calls in any order.
-pub(crate) const LOOSE_CALLS: u32 = 128;
 /// Optional abilities, one bit each.
-const FEATURES: u32 =
-    VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS | DIRECT | FAR_PIPES | LOOSE_CALLS;
+const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS | DIRECT;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -47,8 +42,7 @@ pub struct Limits {
     pub sessions: usize,
     /// How long a session lasts without a word from the peer, held to 1 to 60 seconds.
     pub idle_timeout: Duration,
-    /// Sessions at the same time with one key. One more ends the oldest, with
-    /// `Reason::Replaced`.
+    /// Sessions at the same time with one key.
     pub sessions_per_key: usize,
     /// How many of the sessions may have keys that the server does not know. The
     /// application tells them from others by the key in `Event::Connected`. 0 admits none.

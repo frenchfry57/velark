@@ -1,4 +1,4 @@
-/* velark-kit for C and every language that can call it: rooms, shared state, calls, streams and pipes.
+/* velark-kit for C and every language that can call it: rooms, shared state, calls and streams.
  * Only in a library that was built with the feature "kit". See README.md.
  *
  * A node is a server with rooms, or a client of one. It has a thread of its own for the network,
@@ -47,9 +47,6 @@ extern "C" {
 #define VELARK_HEAR_TOO 1   /* the server as well as the members */
 #define VELARK_HEAR_ALONE 2 /* the server and nobody else: what clients tell one that decides */
 
-#define VELARK_ROUTE_EVERYONE 0 /* all other members, as at first */
-#define VELARK_ROUTE_ONLY 1     /* these members, and nobody if there are none */
-
 #define VELARK_FRAME_KEY 0        /* stands alone */
 #define VELARK_FRAME_DELTA 1      /* builds on the key or delta frame before it */
 #define VELARK_FRAME_DISPOSABLE 2 /* the same, and nothing builds on it */
@@ -82,16 +79,6 @@ extern "C" {
 #define VELARK_KIT_BITRATE 22       /* our `stream`, `value` in bits per second */
 #define VELARK_KIT_KEY_WANTED 23    /* our `stream`. Send a VELARK_FRAME_KEY */
 #define VELARK_KIT_QUALITY 24       /* peer, code is 0 good, 1 fair, 2 poor, `value` round trip in us */
-
-/* Pipes. `request` is the pipe. These come after everything else that is there already. */
-#define VELARK_KIT_PIPE_OFFERED 25  /* request, peer, data is the label. Accept or stop it */
-#define VELARK_KIT_PIPE_DATA 26     /* request, peer, data: the next bytes of it */
-#define VELARK_KIT_PIPE_WRITABLE 27 /* request, peer. There is room again */
-#define VELARK_KIT_PIPE_ENDED 28    /* request, peer, error, code. See velark_pipe_finish */
-
-/* Straight to another client. */
-#define VELARK_KIT_INTRODUCED 29    /* client: request, key of the other, `value` is 1 if the new
-                                     * node is the server of the two. Meet it or decline */
 
 /* ---- why a session ended ---- */
 #define VELARK_REASON_LOCAL 1     /* by us */
@@ -163,28 +150,6 @@ int32_t velark_node_revoke(velark_node *node, const uint8_t key[VELARK_KEY_BYTES
 /* Queued: end the session with a peer and tell it `code`, 0 to 255. */
 int32_t velark_node_disconnect(velark_node *node, uint64_t peer, uint32_t code);
 
-/* ---- straight to another client ---- */
-
-/* Server, asks: suggest a direct connection to two of its clients, which both get
- * VELARK_KIT_INTRODUCED. In that connection `host` is the server, and `guest` its client. Fails with
- * VELARK_ERROR_GONE if one has left, VELARK_ERROR_UNSUPPORTED if one is too old for it, and
- * VELARK_ERROR_FULL if one has too much going on. */
-int32_t velark_node_introduce(velark_node *node, uint64_t host, uint64_t guest);
-/* Client: go along with a VELARK_KIT_INTRODUCED, within half a minute. This tells the other the
- * address of this device. `direct` is a new node for the two alone, with a thread of its own. Take
- * events from it, and free it, like from any other. Its first one is
- * - VELARK_KIT_CONNECTED, usually after a few round trips once the other goes along too, or
- * - VELARK_KIT_ENDED if nothing comes of it, with VELARK_ERROR_REFUSED if the other did not come, and
- *   VELARK_ERROR_NOT_CONNECTED if their routers let nothing through. Carry on through the server.
- * What they send goes past the server, encrypted between the two. The other one is who holds the
- * `key` of the event. A lost direct connection is not dialed again: VELARK_KIT_DISCONNECTED is its
- * last event on both sides. Free it then, and ask the server for a new introduction.
- * `config` gives the settings, and only those. Null takes those of this node. */
-int32_t velark_node_meet(velark_node *node, uint32_t request, const velark_node_config *config,
-                         velark_node **direct);
-/* Client: do not let the other wait. */
-int32_t velark_node_decline(velark_node *node, uint32_t request);
-
 /* ---- rooms ---- */
 
 /* Client: ask to join a room by name, of up to 64 bytes, with a ticket of up to 1024 for the
@@ -217,11 +182,6 @@ int32_t velark_room_members(velark_node *node, uint64_t room, uint32_t *members,
 /* Server, queued: give an item of the shared state a value of up to 1024 bytes. Every member
  * ends up with the newest, also those who join later. */
 int32_t velark_room_set(velark_node *node, uint64_t room, uint32_t item, const void *data, size_t len);
-/* Server, queued: the same for these members only. To others it is as if there were no such item,
- * and those who had it see it removed. Every call names all it is for: velark_room_set means
- * everybody again. Who joins later, or again, has a new number and is not among them. */
-int32_t velark_room_set_for(velark_node *node, uint64_t room, uint32_t item, const void *data,
-                            size_t len, const uint32_t *members, size_t count);
 /* Server, queued: take it away. */
 int32_t velark_room_remove(velark_node *node, uint64_t room, uint32_t item);
 
@@ -248,50 +208,12 @@ int32_t velark_room_open_stream_to(velark_node *node, uint64_t room, uint32_t me
 /* Server, asks: get what members send in streams of this kind as VELARK_KIT_STREAM. `hear` is a
  * VELARK_HEAR_*. Off again once the room has ended with its last member. */
 int32_t velark_room_hear(velark_node *node, uint64_t room, uint32_t kind, uint32_t hear);
-/* Server, queued: choose who hears all streams of a member, also those it opens later, for example
- * the players near it. `route` is a VELARK_ROUTE_*, and only one of them looks at the `count`
- * `listeners`. It replaces the route before it and is forgotten when the member leaves. Naming
- * a member that is not there changes nothing. */
-int32_t velark_room_route(velark_node *node, uint64_t room, uint32_t member, uint32_t route,
-                          const uint32_t *listeners, size_t count);
-/* Server, queued: the same for one stream, whatever velark_room_route says of its member. `stream` is
- * that of VELARK_KIT_STREAM_OPENED. For a stream of your own to the whole room, `member` is
- * VELARK_SERVER and `stream` what velark_room_open_stream gave. */
-int32_t velark_room_route_stream(velark_node *node, uint64_t room, uint32_t member, uint32_t stream,
-                                 uint32_t route, const uint32_t *listeners, size_t count);
 /* Send a frame that was captured at `captured_us` of a clock of your own. Never waits. If too
  * much is waiting the frame is dropped, with VELARK_ERROR_FULL. `frame` is a VELARK_FRAME_*, and
  * only counts for video. */
 int32_t velark_stream_push(velark_node *node, uint32_t stream, uint64_t captured_us, uint32_t frame,
                            const void *data, size_t len);
 int32_t velark_stream_close(velark_node *node, uint32_t stream);
-
-/* ---- pipes: bytes of any number, in order, all of them or an error ---- */
-
-/* Asks: start to send a file or anything else that is large. For a client `peer` is 0, the
- * server. The label of up to 1024 bytes says what it is, and only you give it a meaning. The
- * other side gets VELARK_KIT_PIPE_OFFERED. Everything else goes before pipes on the way. Four to
- * one peer run at once, and up to 60 more wait for their turn. */
-int32_t velark_node_open_pipe(velark_node *node, uint64_t peer, const void *label, size_t len,
-                              uint32_t *pipe);
-/* Take what a VELARK_KIT_PIPE_OFFERED offers. VELARK_KIT_PIPE_DATA follows. The writer is held up
- * while you do not call velark_node_next, so nothing piles up. */
-int32_t velark_pipe_accept(velark_node *node, uint32_t pipe);
-/* Send the next bytes, as many as there is room for, which `taken` says. Never waits. If it is
- * less than `len`, go on with the rest at the next VELARK_KIT_PIPE_WRITABLE. */
-int32_t velark_pipe_write(velark_node *node, uint32_t pipe, const void *data, size_t len,
-                          size_t *taken);
-/* That was all. VELARK_KIT_PIPE_ENDED follows once the other side took the last byte out of its
- * node, so wait for it before velark_node_free. Its `error` is
- * - 0 if nothing is missing. The reader gets the same,
- * - VELARK_ERROR_REFUSED if the reader stopped it, with its `code`,
- * - VELARK_ERROR_GONE if the writer stopped it,
- * - VELARK_ERROR_NOT_CONNECTED if the session ended. What came is not all of it.
- * Without velark_pipe_finish it comes only with an error. */
-int32_t velark_pipe_finish(velark_node *node, uint32_t pipe);
-/* Refuse an offer, or stop reading or writing. The other side gets VELARK_KIT_PIPE_ENDED, a writer
- * with `code`, 0 to 65535. We get nothing more of this pipe. */
-int32_t velark_pipe_stop(velark_node *node, uint32_t pipe, uint32_t code);
 
 #ifdef __cplusplus
 }

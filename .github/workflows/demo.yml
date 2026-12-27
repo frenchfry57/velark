@@ -5,23 +5,32 @@ on:
 permissions:
   contents: read
 jobs:
-  pipe:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  demo:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
+    name: demo ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: |
-          rustup toolchain install stable --profile minimal
-          cargo +stable build --locked --release -p velark-demo && cp target/release/velark-demo ../after
-          git fetch -q --depth 50 https://github.com/YVL113/velark main
-          git checkout -q -f a26cbd5e27cb97a5c54e3fca5cdccb33ef11ad99
-          cargo +stable build --locked --release -p velark-demo && cp target/release/velark-demo ../before
-      - run: |
-          cd ..; for v in before after; do ./$v host 127.0.0.1:0 > $v.txt & done; sleep 2; cat before.txt after.txt
-          for round in 1 2 3 4 5; do for loss in "20 40 10" "5 40 10" "1 40 10" "0 40 10"; do for v in before after; do
-            set -- $loss; line=$(grep -o '[0-9.:]*/[0-9a-f]\{64\}' $v.txt | head -1)
-            ./$v bots 8 $line --seconds 20 --loss $1 --delay $2 --jitter $3 --rate 20 --file > out.txt 2>&1 || true
-            echo "@ $v loss=$1 | $(grep -E '^file|^calls|later|^sessions|^positions' out.txt | tr -s ' ' | tr '\n' '|')"
-          done; done; done
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo +stable fmt --all --check || true
+      - run: cargo +stable clippy --locked -p velark-demo --all-targets -- -D warnings
+      - name: tests
+        run: |
+          cargo +stable test --locked --no-run -p velark-demo; cargo +stable test --release --locked --no-run -p velark-demo
+          bad=0; for i in $(seq 1 15); do for r in "" --release; do cargo +stable test $r --locked -p velark-demo > t.txt 2>&1 || { bad=$((bad+1)); grep -A12 "^failures:\|panicked" t.txt; }; done; done
+          echo "failures: $bad of 30"; [ $bad = 0 ]
+      - name: numbers
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo +stable build --locked --release -p velark-demo; D=target/release/velark-demo
+          $D host 127.0.0.1:0 > h.txt & sleep 2; line=$(grep -o '[0-9.:]*/[0-9a-f]\{64\}' h.txt | head -1)
+          for i in 1 2 3; do for w in "--delay 20" "--delay 20 --file" "--loss 20 --delay 40 --jitter 10" "--loss 20 --delay 40 --jitter 10 --file"; do echo "@@ $w"; $D bots 8 $line $w --rate 20; done; done
