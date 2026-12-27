@@ -1,0 +1,24 @@
+name: Soak seeds
+on:
+  push:
+    branches: [bench/soak-try-c]
+permissions:
+  contents: read
+jobs:
+  kit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt && rustup default stable
+      - run: |
+          set +e
+          cargo fmt --check | head -30; cargo clippy --locked --workspace --all-targets --all-features -- -D warnings 2>&1 | grep -A9 "^error\|^warning" | head -60
+          export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+          cargo test --locked --release -p velark-kit --lib --no-run 2> build; path=$(sed -n 's/.*Executable.*(\(.*\))$/\1/p' build); grep -A9 '^error' build | head -40
+          $path 2>&1 | grep "test result\|panicked" -A3
+          for i in $(seq 60); do FUZZ_SEED=502137754 FUZZ_COUNT=1 $path fuzz_messages 2>&1 | grep -a "test result\|Full" | cut -c1-60; done | sort | uniq -c
+          FUZZ_SEED=600000000 FUZZ_SECS=60 $path fuzz_messages --nocapture 2>&1 | grep -a "seeds\|panicked\|test result" -A2
+          SEED_FROM=30548000 SEED_TIMES=40 $path every_outcome_is_true 2>&1 | grep -a "test result\|panicked" -A2
