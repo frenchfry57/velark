@@ -103,6 +103,8 @@ pub struct World {
     pub now: Instant,
     pub nodes: Vec<SimNode>,
     pub link: Link,
+    /// Bytes that anybody sent, lost or not.
+    pub posted: u64,
     key: PublicKey,
     /// What each node was made from, to start one anew.
     configs: Vec<Config>,
@@ -149,6 +151,7 @@ impl World {
             nodes: nodes.collect(),
             configs,
             link,
+            posted: 0,
             key: keys[0],
             wire: BTreeMap::new(),
             serial: 0,
@@ -198,6 +201,7 @@ impl World {
         self.sent = (self.sent.0 + 1, self.sent.1 + data.len() as u64);
         let sender = self.nodes.iter().position(|n| n.addr == from);
         let mut through = self.now;
+        self.posted += data.len() as u64;
         if let Some(s) = sender {
             if let Some(pipe) = &mut self.nodes[s].up {
                 let Some(done) = pipe.pass(through, data.len()) else {

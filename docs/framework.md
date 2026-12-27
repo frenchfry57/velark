@@ -137,6 +137,12 @@ acknowledges the tick. The server always builds on the newest tick the client ac
 so a lost update needs no repair: the next one contains it. A new member, or one that fell
 behind the oldest remembered removal, gets a full snapshot on channel 6.
 
+Changes that are too much for the line of a member go in pieces. Each piece is an update of its
+own with the next tick, and builds on the piece before it, so clients need not know. How much
+is on the way at once follows from how fast the acknowledgements come. Keys take turns, and
+one that changes again while it waits keeps its place and goes with its newest value. So a line
+that cannot carry every change still gets new values of all keys, only less often.
+
 A key can be for some members only. The others get neither the key nor a message because of it,
 and one that may see it no more gets a removal. The server remembers for each member which keys
 turned to it or away and at which version, as many as it remembers removals. Clients do not know
