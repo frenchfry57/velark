@@ -1,12 +1,13 @@
 //! A host and several bots over real sockets, on a good and on a bad line.
 use std::time::Duration;
 use velark_demo::{
-    arena::COINS,
+    arena::{COINS, Spot},
     bots::{Plan, Reports, run},
     host::Host,
     line::Weather,
+    player::{News, Player, STEP},
 };
-use velark_kit::Identity;
+use velark_kit::{Identity, Reason};
 
 async fn play(bots: usize, weather: Option<Weather>) -> Reports {
     let here = "127.0.0.1:0".parse().unwrap();
@@ -63,4 +64,50 @@ async fn a_bad_line() {
     // It was bad: a call takes at least the way there and back.
     let calls = reports.bots.iter().flat_map(|b| &b.calls);
     assert!(calls.min().unwrap() >= &Duration::from_millis(80));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn players_come_back_after_the_server_was_gone() {
+    let identity = Identity::generate().unwrap();
+    let mut again = Some(Identity::from_private(*identity.private()));
+    let here = "127.0.0.1:0".parse().unwrap();
+    let host = Host::start(here, identity, |_| {}).await.unwrap();
+    let invite = host.invite;
+    let mut ann = Player::join(invite, None, "Ann").await.unwrap();
+    let mut news = vec![];
+    let mut host = Some(host);
+    let mut second = None;
+    let mut ben = None;
+    let play = async {
+        loop {
+            tokio::select! {
+                event = ann.event() => news.extend(ann.take(event.unwrap()).await),
+                () = tokio::time::sleep(STEP) => ann.walk(Spot { x: 9.0, y: 5.0 }).await,
+            }
+            if let Some(host) = host.take() {
+                host.stop().await.unwrap();
+                // The same address and key, but it knows nothing of what was before.
+                let host = Host::start(invite.addr, again.take().unwrap(), |_| {});
+                second = Some(host.await.unwrap());
+            }
+            if news.last() == Some(&News::Back) && ben.is_none() {
+                ben = Some(Player::join(invite, None, "Ben").await.unwrap());
+            }
+            // The one who comes later sees the first move, so the stream is there again.
+            if let Some(ben) = &mut ben {
+                // Not for longer, since Ann has to move meanwhile.
+                if let Ok(event) = tokio::time::timeout(STEP, ben.event()).await {
+                    ben.take(event.unwrap()).await;
+                }
+                let seen = ben.tracks.get(&ann.me).and_then(|t| t.last());
+                if seen.is_some() && ben.facts == ann.facts && ann.facts.players.len() == 2 {
+                    break;
+                }
+            }
+        }
+    };
+    let in_time = tokio::time::timeout(Duration::from_secs(30), play).await;
+    in_time.expect("nobody came back");
+    second.unwrap().stop().await.unwrap();
+    assert_eq!(news, [News::Down(Reason::Shutdown), News::Back]);
 }

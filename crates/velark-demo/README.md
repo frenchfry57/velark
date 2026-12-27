@@ -13,7 +13,32 @@ This starts a server, three bots and you, all in one window. Then:
 3. **Press `b`.** From now on every fifth packet between you and the server is lost, each way, and the others take 40 to 50 ms. Watch the bots: they still move evenly, and what you say still arrives once and in order. A file crawls now, but does not disturb the rest.
 4. **Press `q`** to leave.
 
-TRANSCRIPT
+```text
+Velark demo, 4 here                                       BAD LINE 20% +40-50 ms
+┌──────────────────────────────────────────┐   13  Ben
+│                                          │   12  Ada
+│    ◆                                     │    9  Cleo
+│                                          │    0  Ann
+│                                          │
+│                                          │
+│             ▀ Ann                   ◆    │
+│                                          │ Ada: #0 that coin was mine
+│                                 Cleo ▀   │ Ada rolled a 5
+│                        ▄ Ben             │ Ann rolled a 2
+│          ◆                               │ Ann: hello everybody
+│                                          │ Ben: #0 nice weather today
+│     ◆     ▀ Ada                          │ Ben rolled a 1
+│                                          │ Cleo: #0 who rolls a six?
+│                                          │ Cleo rolled a 3
+└──────────────────────────────────────────┘ Ada: #1 nice weather today
+line  89 ms round trip, 21.0 % lost, poor    Ann sent 20.0 MB in 8.4 s
+fixed 273 losses undone without asking       Ben: #1 who rolls a six?
+feel  moves +4 ms (worst +36), call 145 ms   Cleo: #1 over here!
+file  0.5 of 20 MB, 0.7 Mbit/s               Ada: #2 who rolls a six?
+                                             Ben: #2 over here!
+                                             Cleo: #2 I can see all of you
+arrows move  enter chat  r dice  f big file  b bad line  q quit
+```
 
 * **line**: the connection as `Node::server_quality` sees it. Loss is of what this side sent in the last five seconds.
 * **fixed**: lost packets and messages that were restored from what else arrived, so nobody had to ask for them again and wait a round trip.
@@ -32,7 +57,28 @@ The line holds the address of the server and its public key, so that nobody else
 
 `bots` plays without a terminal for ten seconds and prints numbers:
 
-NUMBERS
+```console
+$ velark-demo bots 8 127.0.0.1:7777/5d1c... --loss 20 --delay 40 --jitter 10 --rate 20 --file
+positions  19414 of 19664 arrived (98.7 %)
+           later than the fastest by 10.3 ms (half), 64.1 ms (99 of 100)
+chat       79 lines said, 553 heard by the others
+calls      103 answered, 0 not, in 94.0 ms (half), 148.2 ms (99 of 100)
+coins      17 taken, 0 calls without an answer
+file       1.0 MB sent meanwhile
+sessions   0 lost
+at the end all heard everything and agree on the state
+```
+
+With `--file` one of the bots sends big files meanwhile. What it cost in one run of each on a Linux machine of GitHub, with 8 bots on lines of 20 Mbit/s:
+
+| Line | File | Positions that arrived | Later than the fastest, 99 of 100 | Calls, half / 99 of 100 |
+| --- | --- | --: | --: | --: |
+| 20 ms | – | 100.0 % | 2.9 ms | 42.2 / 43.8 ms |
+| 20 ms | 23.8 MB | 100.0 % | 12.8 ms | 42.3 / 53.1 ms |
+| 40 to 50 ms, 20 % lost | – | 99.2 % | 72.5 ms | 93.4 / 115.9 ms |
+| 40 to 50 ms, 20 % lost | 1.0 MB | 98.7 % | 64.1 ms | 94.0 / 148.2 ms |
+
+A position goes over two such lines, from one bot to the server and on to the next. Only one bot of the eight shares its line with the file. The file itself suffers from the loss: it gets less than 1 of the 20 Mbit/s.
 
 ## What is in it
 

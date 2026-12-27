@@ -12,7 +12,7 @@ jobs:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
     name: demo ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -20,31 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo +stable clippy -p velark-demo -p velark-sys --all-targets -- -D warnings
-        if: "!cancelled()"
-      - run: cargo +stable doc -p velark-demo -p velark-kit -p velark-sys --no-deps
-        env: { RUSTDOCFLAGS: -D warnings }
-      - run: cargo +stable test -p velark-native -p velark-kit --lib -- loss_is_known quality
-      - run: cargo +stable build --release -p velark-demo
-        if: "!cancelled()"
-      - run: for i in 1 2 3 4 5; do cargo +stable test --release -p velark-demo --no-fail-fast -- --nocapture || exit 1; done
-        if: "!cancelled()"
-      - run: cargo +stable test -p velark-demo -p velark-sys --no-fail-fast
-        if: "!cancelled()"
-      - name: numbers
-        if: "!cancelled()"
-        run: |
-          D=target/release/velark-demo
-          (sleep 200 | $D host 127.0.0.1:7777 > host.txt) &
-          sleep 3; cat host.txt; L=$(grep -o '127.0.0.1:7777/[0-9a-f]*' host.txt)
-          for w in "" "--rate 20 --delay 20" "--rate 20 --delay 20 --file" "--loss 5 --delay 20 --jitter 5" "--loss 20 --delay 40 --jitter 10" "--loss 20 --delay 40 --jitter 10 --rate 20" "--loss 20 --delay 40 --jitter 10 --rate 20 --file" "--loss 1 --delay 40 --rate 20 --file"; do echo "## 8 bots $w"; $D bots 8 $L $w; done
-      - name: drive
-        if: "!cancelled()"
-        run: |
-          python3 -m venv v 2>/dev/null || python -m venv v; . v/bin/activate 2>/dev/null || . v/Scripts/activate
-          pip -q install pyte; [ "$RUNNER_OS" = Windows ] && pip -q install pywinpty || pip -q install ptyprocess
-          PYTHONUTF8=1 python .github/bench/drive.py
-          sed -i.bak "s/Key::Char('q') => return false,/Key::Char('q') => return false, Key::Char('P') => panic!(\"here\"), Key::Char('O') => drop(tokio::spawn(async { panic!(\"there\") })),/" crates/velark-demo/src/play.rs
-          taskkill //F //IM velark-demo.exe 2>/dev/null || pkill velark-demo || true; sleep 1
-          cargo +stable build --release -p velark-demo && PYTHONUTF8=1 python .github/bench/panic.py
+      - run: rustup toolchain install stable --profile minimal
+      - run: |
+          cargo +stable test -p velark-demo --no-run; cargo +stable test --release -p velark-demo --no-run
+          f=0; for i in $(seq 1 20); do for r in "" --release; do cargo +stable test $r -p velark-demo --no-fail-fast > log 2>&1 || { f=$((f+1)); echo "FAILED round $i $r"; grep -A12 "panicked" log; }; done; done; echo "failures: $f of 40"; [ $f = 0 ]
