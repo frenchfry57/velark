@@ -10,6 +10,7 @@ mod erase;
 pub mod heap;
 mod random;
 mod sha256;
+pub mod terminal;
 mod timer;
 pub mod udp;
 

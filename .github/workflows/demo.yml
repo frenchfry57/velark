@@ -1,0 +1,44 @@
+name: Demo
+on:
+  push:
+    branches: [bench/demo]
+permissions:
+  contents: read
+jobs:
+  demo:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
+    name: demo ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy -p velark-demo -p velark-sys --all-targets -- -D warnings
+        if: "!cancelled()"
+      - run: cargo +stable build --release -p velark-demo
+        if: "!cancelled()"
+      - run: for i in 1 2 3 4 5; do cargo +stable test --release -p velark-demo --no-fail-fast -- --nocapture || exit 1; done
+        if: "!cancelled()"
+      - run: cargo +stable test -p velark-demo -p velark-sys --no-fail-fast
+        if: "!cancelled()"
+      - name: numbers
+        if: "!cancelled()"
+        run: |
+          D=target/release/velark-demo
+          (sleep 200 | $D host 127.0.0.1:7777 > host.txt) &
+          sleep 3; cat host.txt; L=$(grep -o '127.0.0.1:7777/[0-9a-f]*' host.txt)
+          for w in "" "--loss 5 --delay 20 --jitter 5" "--loss 20 --delay 40 --jitter 10"; do echo "## 8 bots $w"; $D bots 8 $L $w; done
+      - name: drive
+        if: "!cancelled()"
+        run: |
+          python3 -m venv v 2>/dev/null || python -m venv v; . v/bin/activate 2>/dev/null || . v/Scripts/activate
+          pip -q install pyte; [ "$RUNNER_OS" = Windows ] && pip -q install pywinpty || pip -q install ptyprocess
+          PYTHONUTF8=1 python .github/bench/drive.py
