@@ -462,6 +462,34 @@ fn a_pipe_fills_the_line() {
     }
 }
 
+/// To repair a loss takes a round trip, in which nothing arrives. That is no full line.
+#[test]
+fn losses_on_a_long_way_do_not_slow_a_pipe_down() {
+    for (delay, jitter, least) in [(150, 0, 400.0), (150, 15, 300.0), (30, 30, 900.0)] {
+        let (mut sum, size) = (0.0, 5_000_000);
+        for seed in 1..5 {
+            let link = Link {
+                delay: Duration::from_millis(delay),
+                jitter: Duration::from_millis(jitter),
+                loss: 3,
+                repeat: 0,
+            };
+            let mut rig = Rig::new(seed, link);
+            rig.w.nodes[1].up = Some(Pipe::new(10_000_000, 2_000_000));
+            let start = rig.w.now;
+            let sent = rig.send(1, b"", bytes(1, size));
+            let reader = rig.offer(0).accept().unwrap();
+            rig.start(reader.read_to_end(size));
+            assert!(rig.run(LONG, |_| got(&sent).is_some()));
+            assert_eq!(got(&sent), Some(Ok(())));
+            sum += size as f64 / 1e3 / (rig.w.now - start).as_secs_f64();
+        }
+        let speed = sum / 4.0;
+        println!("{delay} ms, jitter {jitter} ms: {speed:.0} kB/s");
+        assert!(speed > least, "{speed:.0} kB/s at {delay} ms");
+    }
+}
+
 #[test]
 fn on_a_slow_line_a_new_pipe_gets_its_turn_soon() {
     let mut rig = Rig::new(13, Link::good());

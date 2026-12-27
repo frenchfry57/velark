@@ -482,6 +482,7 @@ impl Hub {
             if let Some(stats) = stats(conn) {
                 self.parts.meters.sample(peer, &stats, &mut self.out);
                 self.parts.streams.measured(now, peer, &stats);
+                self.parts.pipes.measured(peer, &stats);
             }
         }
         self.parts.streams.advise(now, &mut self.out);

@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
+use velark_native::Stats;
 
 /// Longest label of a pipe.
 pub const MAX_PIPE_LABEL: usize = 1024;
@@ -64,6 +65,9 @@ pub(crate) const MOST_WINDOW: usize = 640 * 1024;
 /// Waiting that is no reason to send less, and waiting that is.
 const PROMPT: Duration = Duration::from_millis(60);
 const LATE: Duration = Duration::from_millis(150);
+/// Neither counts what repairs of lost packets take, which is some round trips of the path.
+/// They hold up all that comes after, and sending less would not make them faster.
+const REPAIRS: u32 = 3;
 /// The way may get longer, so the shortest time is forgotten after one to two of these.
 const REMEMBER: Duration = Duration::from_secs(20);
 
@@ -390,6 +394,8 @@ struct Pace {
     next: u64,
     /// Whether to double, until the line is full for the first time.
     starting: bool,
+    /// Time that repairs may take.
+    repairs: Duration,
 }
 impl Default for Pace {
     fn default() -> Self {
@@ -400,6 +406,7 @@ impl Default for Pace {
             since: None,
             next: 0,
             starting: true,
+            repairs: Duration::ZERO,
         }
     }
 }
@@ -416,7 +423,7 @@ impl Pace {
         if seen < self.next {
             return;
         }
-        let extra = took.saturating_sub(self.shortest);
+        let extra = took.saturating_sub(self.shortest + self.repairs);
         self.starting &= extra < PROMPT;
         if extra > LATE {
             self.window = (self.window / 2).max(LEAST_WINDOW);
@@ -813,6 +820,12 @@ impl Pipes {
             peer,
             handle,
         })
+    }
+    /// What the engine knows of the path to a peer.
+    pub fn measured(&mut self, peer: PeerId, stats: &Stats) {
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.pace.repairs = stats.min_rtt.unwrap_or_default() * REPAIRS;
+        }
     }
     /// Bytes that the engine may still hold for the one peer of a client.
     pub fn on_the_way(&self) -> usize {
