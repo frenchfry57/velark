@@ -5,18 +5,21 @@ on:
 permissions:
   contents: read
 env:
-  BASE: 578eb0ac760aec98cc575a32a1e1f6428e1c3b2c
+  # main, this on main, the six open pull requests together, and this on them
+  BASE: 1d1c75710cf6ef9de4f33f9d8d5f5f85ec7900aa
   NEW: origin/kit/fewer-wakes
-  CARGO_PROFILE_RELEASE_DEBUG: 1
+  SIX: origin/kit/wakes-together^1
+  ALL: origin/kit/wakes-together
+  NEW_C: origin/c/fewer-wakes
 jobs:
-  probe:
+  speed:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-    name: probe ${{ matrix.os }}
+    name: speed ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,26 +27,82 @@ jobs:
           fetch-depth: 0
       - run: |
           rustup toolchain install stable --profile minimal
-          sudo apt-get update -q >/dev/null; sudo apt-get install -yq strace linux-tools-$(uname -r) >/dev/null
-          cp bench/prepare.sh ../prepare.sh
-          for v in base new; do
-            bash ../prepare.sh $v
-            sed -i -e 's/^const WAYS: .*/const WAYS: [Way; 1] = [Way::One];/' -e 's/^const MEMBERS: .*/const MEMBERS: [usize; 1] = [100];/' crates/velark-kit/examples/latency.rs
-            cargo +stable build --release -p velark-kit --example latency 2>&1 | grep -E '^error|Finished' -A12
-            cp target/release/examples/latency ../latency-$v
+          cp bench/prepare.sh bench/speed.c ..
+          for v in base=$BASE new=$NEW six=$SIX all=$ALL; do
+            bash ../prepare.sh ${v#*=}
+            cargo +stable build --release -p velark-kit --example latency --example load 2>&1 | grep -E '^error|Finished' -A12
+            for e in latency load; do cp target/release/examples/$e ../$e-${v%%=*}; done
+          done
+          for v in base=$BASE new=$NEW_C; do
+            git checkout -qf --detach ${v#*=}
+            cargo +stable build --release -p velark-c --features kit 2>&1 | grep -E '^error|Finished' -A12
+            cc -O2 -Icrates/velark-c/include ../speed.c target/release/libvelark_c.a -lpthread -ldl -lm -o ../c-${v%%=*}
           done
       - name: measure
         run: |
-          cd ..
-          for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v members"; ./latency-$v 20000 members | tail -n 1; done; done
-          for i in 1 2 3 4 5 6; do for v in base new; do echo "## $i $v quiet"; ./latency-$v 1 quiet | tail -n 1; done; done
-          for v in base new; do
-            for i in 1 2 3; do
-              strace -f -ttt -o q ./latency-$v 1 quiet | tail -n 1
-              end=$(tail -n 1 q | awk '{print $2}')
-              echo "## $v traced $i, last 9 to 1 s before the end: waits, sends, receives"
-              awk -v e=$end '$2>e-9 && $2<e-1' q > w
-              grep -c 'epoll.*resumed\|epoll.*) = ' w; grep -c 'send.*(' w; grep -c 'recv.*(' w
-            done
-            head -120 w | cut -c1-105
+          lscpu | grep 'Model name'; nproc; uname -r
+          for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v latency"; ../latency-$v 20000; done; done
+          for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v c"; ../c-$v; done; done
+          for i in 6 7 8 9 10; do for v in base new; do echo "## $i $v latency"; ../latency-$v 20000 members; done; done
+          for i in 1 2 3; do for v in six all; do echo "## $i $v latency"; ../latency-$v 20000; done; done
+          for i in 1 2; do for v in base new six all; do echo "## $i $v load"; ../load-$v 8 64 256; done; done
+  phone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          B=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$B/aarch64-linux-android24-clang
+          cp bench/prepare.sh bench/speed.c ..; mkdir ../out
+          for v in base=$BASE new=$NEW; do
+            bash ../prepare.sh ${v#*=}
+            cargo +stable build --release --target aarch64-linux-android -p velark-kit --example latency --example load
+            for e in latency load; do cp target/aarch64-linux-android/release/examples/$e ../out/$e-${v%%=*}; done
           done
+          for v in base=$BASE new=$NEW_C; do
+            git checkout -qf --detach ${v#*=}
+            cargo +stable build --release --target aarch64-linux-android -p velark-c --features kit
+            $B/aarch64-linux-android24-clang -O2 -s -Icrates/velark-c/include ../speed.c target/aarch64-linux-android/release/libvelark_c.a -ldl -lm -o ../out/c-${v%%=*}
+          done
+          mv ../out .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone
+          path: out
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        ref: [kit/fewer-wakes, kit/wakes-together, c/fewer-wakes]
+        exclude:
+          - {os: macos-15-intel, ref: kit/wakes-together}
+    name: tests ${{ matrix.os }} ${{ matrix.ref }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - shell: bash
+        env:
+          REF: ${{ matrix.ref }}
+          P: ${{ matrix.ref == 'c/fewer-wakes' && '-p velark-c' || '-p velark-native -p velark-kit' }}
+        run: |
+          git checkout -qf --detach origin/$REF
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          cargo +stable test $P --all-features --no-fail-fast
+          cargo +stable test --release $P --all-features --no-fail-fast
+      - if: matrix.os == 'ubuntu-latest' && !cancelled()
+        run: |
+          cargo +stable fmt --all --check
+          cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS='-D warnings' cargo +stable doc --workspace --no-deps --all-features
