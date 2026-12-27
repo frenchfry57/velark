@@ -12,6 +12,12 @@ use crate::{
 };
 use std::{cell::Cell, time::Duration};
 
+/// Seeds that found a fault once. They run with every test. A seed stops meaning the same when
+/// the fuzzer changes, so each of these faults has a test of its own too.
+const REGRESSIONS: &[u64] = &[
+    1_009_145, // more bytes of pipes seen than sent
+];
+
 const MS: Duration = Duration::from_millis(1);
 const NAMES: [&str; 3] = ["a", "b", "c"];
 
@@ -231,13 +237,28 @@ fn run(seed: u64) -> [u64; 3] {
     [joined, cut, said]
 }
 
+fn guarded(seed: u64, total: &mut [u64; 3]) {
+    match std::panic::catch_unwind(|| run(seed)) {
+        Ok(counts) => total.iter_mut().zip(counts).for_each(|(t, c)| *t += c),
+        Err(e) => {
+            let step = STEP.get();
+            eprintln!("fuzz failed at step {step}. Repeat: FUZZ_SEED={seed} FUZZ_COUNT=1");
+            std::panic::resume_unwind(e);
+        }
+    }
+}
+
 #[test]
 fn fuzz_messages() {
     let number = |name| std::env::var(name).ok().map(|s| s.parse::<u64>().unwrap());
-    let from = number("FUZZ_SEED").unwrap_or(1);
+    let from = number("FUZZ_SEED");
     let (secs, count) = (number("FUZZ_SECS"), number("FUZZ_COUNT"));
-    let started = Instant::now();
     let (mut seeds, mut total) = (0, [0; 3]);
+    if from.is_none() && secs.is_none() && count.is_none() {
+        REGRESSIONS.iter().for_each(|s| guarded(*s, &mut total));
+    }
+    let from = from.unwrap_or(1);
+    let started = Instant::now();
     loop {
         let more = match (secs, count) {
             (_, Some(n)) => seeds < n,
@@ -247,15 +268,7 @@ fn fuzz_messages() {
         if !more {
             break;
         }
-        let seed = from + seeds;
-        match std::panic::catch_unwind(|| run(seed)) {
-            Ok(counts) => total.iter_mut().zip(counts).for_each(|(t, c)| *t += c),
-            Err(e) => {
-                let step = STEP.get();
-                eprintln!("fuzz failed at step {step}. Repeat: FUZZ_SEED={seed} FUZZ_COUNT=1");
-                std::panic::resume_unwind(e);
-            }
-        }
+        guarded(from + seeds, &mut total);
         seeds += 1;
     }
     let [joined, cut, said] = total;
