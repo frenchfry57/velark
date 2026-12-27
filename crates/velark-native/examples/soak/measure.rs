@@ -219,8 +219,9 @@ impl Watch {
             println!("PROBLEM at {:.3} s: {what}", self.now() as f64 / 1e6);
         }
     }
+    /// Whether to stay away.
     pub fn resting(&self) -> bool {
-        self.rest.load(Relaxed)
+        self.rest.load(Relaxed) || self.stopped()
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Relaxed)
