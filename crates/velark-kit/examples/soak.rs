@@ -87,26 +87,35 @@ const PIPES: usize = 6;
 /// A message of `row`: who sent it, its number, when, and a length and bytes that follow
 /// from these.
 fn message(row: usize, from: u64, number: u64, at: u64) -> Vec<u8> {
-    let seed = from ^ number << 8 ^ row as u64;
     let (least, most) = match row {
         CHAT => (40, 1500),
         CALLS => (40, 3000),
-        STATE => (40, 120),
-        VOICE => (60, 160),
-        VIDEO if number.is_multiple_of(60) => (25_000, 40_000),
-        VIDEO => (3000, 9000),
-        DATA => (40, 120),
-        _ => (FILE as u64 / 2, FILE as u64),
+        PIPES => (FILE as u64 / 2, FILE as u64),
+        _ => (40, 160),
     };
-    let len = Rng::new(seed ^ 1 << 63).between(least, most);
+    let len = Rng::new(from ^ number << 8 ^ 1 << 63).between(least, most);
+    sized(row, from, number, at, len)
+}
+/// The same with a length of its own.
+fn sized(row: usize, from: u64, number: u64, at: u64, len: u64) -> Vec<u8> {
+    let seed = from ^ number << 8 ^ row as u64;
     let mut out = Vec::with_capacity(len as usize + 8);
     write(&mut out, &[from, number, at, len], seed, len as usize);
     out
 }
+/// A frame of a video at 30 a second that keeps to this many bits a second.
+fn picture(from: u64, number: u64, at: u64, bits: u64, key: bool) -> Vec<u8> {
+    let share = (bits / 8 / 30).min(8000);
+    let len = Rng::new(from ^ number).between(share / 2, share);
+    let len = if key { 4 * share } else { len };
+    sized(VIDEO, from, number, at, len.max(40))
+}
 /// Who sent it, its number and when, if every byte is right.
 fn check(row: usize, body: &[u8]) -> Option<(u64, u64, u64)> {
-    let (from, number, at) = (field(body, 0)?, field(body, 1)?, field(body, 2)?);
-    (message(row, from, number, at) == body).then_some((from, number, at))
+    let word = |i| field(body, i);
+    let (from, number, at, len) = (word(0)?, word(1)?, word(2)?, word(3)?);
+    let right = len <= 1 << 20 && sized(row, from, number, at, len) == body;
+    right.then_some((from, number, at))
 }
 
 // ---- what both ends of a session know ----
@@ -504,7 +513,16 @@ impl Client {
         let Some(streams) = &self.streams else { return };
         let push = |stream: &Stream, row: usize, kind| {
             let number = stream.next_number().into();
-            let body = message(row, self.member, number, now);
+            let body = match row {
+                VIDEO => picture(
+                    self.member,
+                    number,
+                    now,
+                    stream.bitrate(),
+                    kind == FrameKind::Key,
+                ),
+                _ => message(row, self.member, number, now),
+            };
             let at = Duration::from_micros(now);
             // A frame that the node has no room for shows as lost at the others.
             match stream.push_video(at, kind, &body) {
