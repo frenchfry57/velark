@@ -102,6 +102,14 @@ static class TestKit
         Test.Must(Wait(a, NodeEventKind.State).Value == 1, "removed");
         Test.Must(b.Members(atB).OrderBy(m => m).SequenceEqual(new[] { whoA, whoB }.OrderBy(m => m)), "members");
 
+        // Only B learns of the first, so the second is what A hears of first.
+        server.SetFor(room, 8, Bytes("ace"), new[] { whoB });
+        NodeEvent card = Wait(b, NodeEventKind.State);
+        if (card.Item == 7) card = Wait(b, NodeEventKind.State);
+        Test.Must(card.Item == 8 && Text(card) == "ace", "a card");
+        server.SetFor(room, 9, Bytes("two"), new[] { whoA });
+        Test.Must(Wait(a, NodeEventKind.State).Item == 9, "only its own card");
+
         a.Send(atA, Bytes("\0hi"));
         NodeEvent said = Wait(server, NodeEventKind.Message);
         Test.Must(said.Room == room && said.Member == whoA && Text(said) == "\0hi", "to the server");

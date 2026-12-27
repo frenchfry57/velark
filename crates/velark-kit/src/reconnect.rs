@@ -39,10 +39,7 @@ pub(crate) struct Redial {
 
 /// Whether the end of a session was an accident. Anything deliberate stays ended.
 fn accident(reason: Reason) -> bool {
-    matches!(
-        reason,
-        Reason::Lost | Reason::Slow | Reason::Replaced | Reason::Shutdown
-    )
+    matches!(reason, Reason::Lost | Reason::Slow | Reason::Shutdown)
 }
 
 impl Redial {
