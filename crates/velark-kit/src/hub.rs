@@ -4,7 +4,9 @@ use crate::{
     calls::Calls,
     direct::{Direct, IntroduceError, write},
     event::{Event, Reason, SHUTDOWN},
-    hello::{Agreed, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME},
+    hello::{
+        Agreed, FAR_PIPES, HELLO, Hello, LONG_WAYS, LOOK, Limits, PATIENCE, REJOINS, SEEN, WELCOME,
+    },
     part::{Out, Part, PeerId, Role, RoomId, Violation},
     pipes::Pipes,
     quality::{EVERY, Meters},
@@ -12,7 +14,7 @@ use crate::{
     rooms::Rooms,
     state::State,
     streams::Streams,
-    wire::{Area, Channel, Reader},
+    wire::{Area, Channel, FAR, MANY, Reader},
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
@@ -35,7 +37,8 @@ fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     /// Have more room messages on the way than usual.
-    Widen(ConnId),
+    /// The peer takes this many segments on that channel.
+    Widen(ConnId, Channel, usize),
     Send(ConnId, Channel, Vec<u8>),
     /// Admit the owner of this key from now on, or no longer.
     Admit(PublicKey, bool),
@@ -212,7 +215,12 @@ impl Hub {
                     };
                     s.agreed = Some(agreed);
                     if agreed.features & LONG_WAYS != 0 {
-                        self.actions.push_back(Action::Widen(conn));
+                        let widen = Action::Widen(conn, Channel::Messages, MANY);
+                        self.actions.push_back(widen);
+                    }
+                    if self.role == Role::Server && agreed.features & FAR_PIPES != 0 {
+                        let widen = Action::Widen(conn, Channel::Pipes, FAR);
+                        self.actions.push_back(widen);
                     }
                     let welcome = vec![WELCOME];
                     self.actions
@@ -626,6 +634,10 @@ impl Hub {
     /// Pretend to know no optional abilities, as a node of before them does.
     pub fn without_features(&mut self) {
         self.hello.features = 0;
+    }
+    /// Pretend not to know one of them.
+    pub fn without(&mut self, feature: u32) {
+        self.hello.features &= !feature;
     }
     /// Pretend to be another version.
     pub fn speak(&mut self, version: u16) {

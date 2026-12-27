@@ -5,7 +5,7 @@ use crate::{
     hello::Limits,
     hub::{Action, Hub},
     part::Role,
-    wire::{Channel, MANY, SESSION_WAITING, channels},
+    wire::{Channel, channels, session_waiting},
 };
 use std::{
     collections::BTreeMap,
@@ -123,8 +123,9 @@ impl World {
         let keys: Vec<_> = ids.iter().map(Identity::public).collect();
         let configs: Vec<Config> = (ids.into_iter().enumerate())
             .map(|(i, id)| {
-                let mut config = Config::new(id, channels());
-                config.session_queue_bytes = SESSION_WAITING;
+                let role = if i == 0 { Role::Server } else { Role::Client };
+                let mut config = Config::new(id, channels(role));
+                config.session_queue_bytes = session_waiting(role);
                 if i == 0 {
                     config.allowed_peers.extend(&keys[1..]);
                 }
@@ -263,8 +264,8 @@ impl World {
                         }
                     }
                     Action::Stop(reason) => n.stopped = Some(reason),
-                    Action::Widen(conn) => {
-                        let wide = n.end.set_window(conn, Channel::Messages as u8, MANY);
+                    Action::Widen(conn, channel, segments) => {
+                        let wide = n.end.set_window(conn, channel as u8, segments);
                         n.wide += usize::from(wide);
                     }
                 }
@@ -377,7 +378,7 @@ mod tests {
         assert!(w.run(LONG, met));
         assert_eq!(
             w.nodes.iter().map(|n| n.wide).collect::<Vec<_>>(),
-            [1, 0, 1]
+            [2, 0, 1]
         );
     }
 

@@ -11,7 +11,7 @@
 use crate::{
     event::Event,
     handle::{Back, Handle},
-    hello::{Agreed, PIPES},
+    hello::{Agreed, FAR_PIPES, PIPES},
     part::{Out, Part, PeerId, Role, Violation},
     wire::{Channel, Reader},
 };
@@ -62,6 +62,9 @@ const FIRST_WINDOW: usize = 64 * 1024;
 const LEAST_WINDOW: usize = 48 * 1024;
 /// `wire::channels` lets the engine hold more than this.
 pub(crate) const MOST_WINDOW: usize = 640 * 1024;
+/// The same from a server to a client that has `hello::FAR_PIPES`. A client holds this much for
+/// each pipe that it does not read, as `PIPE_WINDOW`.
+pub(crate) const FAR_WINDOW: usize = 1920 * 1024;
 /// Waiting that is no reason to send less, and waiting that is.
 const PROMPT: Duration = Duration::from_millis(60);
 const LATE: Duration = Duration::from_millis(150);
@@ -386,6 +389,7 @@ pub(crate) fn open(
 /// How much may be on the way to one peer: as long as it arrives promptly, more.
 struct Pace {
     window: usize,
+    most: usize,
     shortest: Duration,
     /// The shortest since `since`, to replace the other one with.
     recent: Duration,
@@ -401,6 +405,7 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             window: FIRST_WINDOW,
+            most: MOST_WINDOW,
             shortest: Duration::MAX,
             recent: Duration::MAX,
             since: None,
@@ -432,7 +437,7 @@ impl Pace {
                 true => self.window,
                 false => (CHUNK / 2).max(self.window / 16),
             };
-            self.window = (self.window + step).min(MOST_WINDOW);
+            self.window = (self.window + step).min(self.most);
         }
         self.next = sent + 1;
     }
@@ -529,6 +534,14 @@ impl Drop for Incoming {
     }
 }
 
+/// How far a pipe may be ahead of its reader.
+fn ahead(far: bool) -> u64 {
+    match far {
+        true => FAR_WINDOW as u64,
+        false => PIPE_WINDOW,
+    }
+}
+
 /// Something on the way.
 struct Flying {
     /// Where it ends among all that was sent, as the peer counts it.
@@ -540,6 +553,9 @@ struct Flying {
 #[derive(Default)]
 struct Peer {
     able: bool,
+    /// Whether `FAR_WINDOW` holds for our pipes, and for those of the peer.
+    far_out: bool,
+    far_in: bool,
     out: BTreeMap<u32, Outgoing>,
     /// Pipes of `out` that the peer knows of.
     known: usize,
@@ -601,6 +617,7 @@ impl Peer {
     }
     /// Say what the application has done with the pipes that it reads.
     fn answer(&mut self, to: PeerId, out: &mut Out) {
+        let ahead = ahead(self.far_in);
         self.r#in.retain(|id, p| {
             let s = p.shared.lock();
             let mut message = vec![GRANT];
@@ -611,7 +628,7 @@ impl Peer {
                 message[0] = STOP;
                 message.extend(code.to_be_bytes());
             } else {
-                let upto = s.read + PIPE_WINDOW;
+                let upto = s.read + ahead;
                 if upto - p.granted < GRANT_EVERY {
                     return true;
                 }
@@ -673,7 +690,7 @@ impl Peer {
             let pipe = Incoming {
                 shared: shared.clone(),
                 arrived: 0,
-                granted: PIPE_WINDOW,
+                granted: ahead(self.far_in),
             };
             self.r#in.insert(id, pipe);
             let inner = Arc::new(Offered {
@@ -742,7 +759,7 @@ impl Peer {
             _ if p.label.is_some() => return Err(Violation),
             GRANT => {
                 let upto = u64::from_be_bytes(body.try_into().map_err(|_| Violation)?);
-                if upto > p.sent + PIPE_WINDOW {
+                if upto > p.sent + ahead(self.far_out) {
                     return Err(Violation);
                 }
                 p.granted = p.granted.max(upto);
@@ -809,7 +826,7 @@ impl Pipes {
             shared: shared.clone(),
             label: Some(label),
             sent: 0,
-            granted: PIPE_WINDOW,
+            granted: ahead(p.far_out),
             ended: false,
         };
         p.out.insert(p.next_out, pipe);
@@ -835,13 +852,17 @@ impl Pipes {
 impl Part for Pipes {
     fn came(&mut self, _now: Instant, peer: PeerId, agreed: &Agreed, _out: &mut Out) {
         let able = agreed.features & PIPES != 0;
-        self.peers.insert(
-            peer,
-            Peer {
-                able,
-                ..Peer::default()
-            },
-        );
+        let far = agreed.features & FAR_PIPES != 0;
+        let mut p = Peer {
+            able,
+            far_out: far && self.role == Role::Server,
+            far_in: far && self.role == Role::Client,
+            ..Peer::default()
+        };
+        if p.far_out {
+            p.pace.most = FAR_WINDOW;
+        }
+        self.peers.insert(peer, p);
     }
     fn receive(
         &mut self,

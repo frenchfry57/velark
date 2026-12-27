@@ -20,8 +20,10 @@ pub(crate) const PIPES: u32 = 4;
 pub(crate) const DATA: u32 = 8;
 /// It can be introduced to another client.
 pub(crate) const DIRECT: u32 = 32;
+/// Pipes from a server to its client may have `FAR` segments on the way, and grants to match.
+pub(crate) const FAR_PIPES: u32 = 64;
 /// Optional abilities, one bit each.
-const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS | DIRECT;
+const FEATURES: u32 = VIDEO_FEEDBACK | LONG_WAYS | PIPES | DATA | REJOINS | DIRECT | FAR_PIPES;
 /// How long a session may last without agreement.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 

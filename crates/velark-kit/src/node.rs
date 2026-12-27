@@ -10,7 +10,7 @@ use crate::{
     part::{PeerId, Role, RoomId},
     pipes::{self, PipeError, PipeWriter},
     rooms::JoinError,
-    wire::{Channel, MANY, MESSAGES_WAITING, Reader, SESSION_WAITING, channels},
+    wire::{Channel, MESSAGES_WAITING, Reader, channels, session_waiting},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -415,7 +415,7 @@ impl Node {
         allowed: impl IntoIterator<Item = PublicKey>,
         limits: Limits,
     ) -> Result<Self, Error> {
-        let mut config = config(identity, &limits);
+        let mut config = config(Role::Server, identity, &limits);
         config.allowed_peers.extend(allowed);
         let socket = AsyncSocket::listen(local, config).await?;
         let driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
@@ -453,7 +453,7 @@ impl Node {
             },
             server,
             key,
-            config: config(identity, limits),
+            config: config(Role::Client, identity, limits),
         };
         let (socket, conn) = target.dial().await?;
         hub.connected(Instant::now(), conn, key);
@@ -712,21 +712,21 @@ impl Node {
             reconnect: Duration::ZERO,
             ..limits
         };
-        let mut config = config(target.config.identity.clone(), &limits);
+        let role = match introduction.hosts() {
+            true => Role::Server,
+            false => Role::Client,
+        };
+        let mut config = config(role, target.config.identity.clone(), &limits);
         config.allowed_peers = [introduction.key()].into();
         let mut socket = AsyncSocket::from_std(socket, config)?;
-        let role = match introduction.hosts() {
-            // The other may have found a way even if we have not.
-            true => Role::Server,
-            false => {
-                let to = found.ok_or(MeetError::NoWay)?;
-                let dialed = socket
-                    .endpoint()
-                    .connect(Instant::now(), to, introduction.key());
-                dialed.ok_or(MeetError::NoWay)?;
-                Role::Client
-            }
-        };
+        // The other may have found a way to the host even if that has not.
+        if role == Role::Client {
+            let to = found.ok_or(MeetError::NoWay)?;
+            let dialed = socket
+                .endpoint()
+                .connect(Instant::now(), to, introduction.key());
+            dialed.ok_or(MeetError::NoWay)?;
+        }
         let driver = Driver::new(role, socket, Hub::new(role, &limits));
         match timeout(OPENING, Self::begin(driver)).await {
             Ok(Ok(node)) => Ok(node),
@@ -789,9 +789,9 @@ async fn look(target: &Target, attempt: u32) -> Result<(UdpSocket, Place), MeetE
     Ok((socket.into_std()?, Place { local, public }))
 }
 
-fn config(identity: Identity, limits: &Limits) -> Config {
-    let mut config = Config::new(identity, channels());
-    config.session_queue_bytes = SESSION_WAITING;
+fn config(role: Role, identity: Identity, limits: &Limits) -> Config {
+    let mut config = Config::new(identity, channels(role));
+    config.session_queue_bytes = session_waiting(role);
     config.max_sessions = limits.sessions;
     // The hub keeps to the limit, and tells whom it ends. This is for a crowd that comes at once.
     config.max_sessions_per_peer = limits.sessions_per_key.max(1).saturating_mul(2);
@@ -1166,10 +1166,10 @@ impl Driver {
                     let alone = !self.unflushed && !self.hub.has_actions();
                     self.send(conn, channel, &message, alone).await?;
                 }
-                Action::Widen(conn) => {
+                Action::Widen(conn, channel, segments) => {
                     if let Some(socket) = &mut self.socket {
-                        let messages = Channel::Messages as u8;
-                        socket.endpoint().set_window(conn, messages, MANY);
+                        let endpoint = socket.endpoint();
+                        endpoint.set_window(conn, channel as u8, segments);
                     }
                 }
                 Action::Close(conn, code) => {
@@ -1420,7 +1420,7 @@ mod tests {
         let (host, limits) = (Identity::generate().unwrap(), Limits::default());
         let key = host.public();
         let local = "127.0.0.1:0".parse().unwrap();
-        let mut config = config(host, &limits);
+        let mut config = config(Role::Server, host, &limits);
         config.allowed_peers.extend(keys);
         let socket = AsyncSocket::listen(local, config).await.unwrap();
         let mut driver = Driver::new(Role::Server, socket, Hub::new(Role::Server, &limits));
@@ -1504,7 +1504,7 @@ mod tests {
     async fn a_server_runs_what_waits_until_there_is_much_to_send() {
         let limits = Limits::default();
         let local = "127.0.0.1:0".parse().unwrap();
-        let config = config(Identity::generate().unwrap(), &limits);
+        let config = config(Role::Server, Identity::generate().unwrap(), &limits);
         let socket = AsyncSocket::listen(local, config).await.unwrap();
         let hub = Hub::new(Role::Server, &limits);
         let mut driver = Driver::new(Role::Server, socket, hub);
@@ -2094,7 +2094,7 @@ mod tests {
                 idle_timeout: idle,
                 ..Limits::default()
             };
-            let config = config(Identity::generate().unwrap(), &limits);
+            let config = config(Role::Server, Identity::generate().unwrap(), &limits);
             (config.idle_timeout, config.keepalive.unwrap())
         };
         let s = Duration::from_secs;

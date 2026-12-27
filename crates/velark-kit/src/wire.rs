@@ -1,7 +1,8 @@
 //! Channels, message kinds, reading and writing.
 use crate::{
     calls,
-    pipes::{CHUNK, MOST_WINDOW},
+    part::Role,
+    pipes::{CHUNK, FAR_WINDOW, MOST_WINDOW},
     state,
 };
 use std::time::Duration;
@@ -44,23 +45,34 @@ const fn room(window: usize, segments: usize) -> usize {
 }
 const CALLS_WAITING: usize = room(calls::WINDOW, USUAL);
 const SNAPSHOT_WAITING: usize = room(state::MOST_BULK, USUAL);
-const PIPES_WAITING: usize = room(MOST_WINDOW, MANY);
+/// A client takes more from its server than a server from each of many clients.
+const fn pipes_waiting(role: Role) -> usize {
+    match role {
+        Role::Server => room(FAR_WINDOW, FAR),
+        Role::Client => room(MOST_WINDOW, MANY),
+    }
+}
 /// All channels together, with what the others below may hold. If it were less, much video could
 /// make the engine refuse a part of a pipe.
-pub(crate) const SESSION_WAITING: usize =
-    CALLS_WAITING + SNAPSHOT_WAITING + PIPES_WAITING + MESSAGES_WAITING + 928 * 1024;
+pub(crate) const fn session_waiting(role: Role) -> usize {
+    CALLS_WAITING + SNAPSHOT_WAITING + pipes_waiting(role) + MESSAGES_WAITING + 928 * 1024
+}
 
 /// Segments of room messages that every version takes, and those that a peer with
 /// `hello::LONG_WAYS` takes: enough for 45 Mbit/s at 100 ms.
 const USUAL: usize = 128;
 pub(crate) const MANY: usize = 512;
+/// Segments of pipes that a client takes from a server: enough for 135 Mbit/s at 100 ms.
+/// The engine has room for 1984 packets on the way. A pipe that took all of them would make
+/// calls wait for a free one.
+pub(crate) const FAR: usize = 1536;
 
 /// Packets that calls and messages let pass, so that they get through even where voices alone
 /// are more than the line can carry.
 const PATIENCE: u8 = 8;
 
-/// Both sides must use the same.
-pub(crate) fn channels() -> Vec<ChannelConfig> {
+/// Both sides must use the same, apart from how much may wait and be on the way.
+pub(crate) fn channels(role: Role) -> Vec<ChannelConfig> {
     use Channel::*;
     const KB: usize = 1024;
     let ms = Duration::from_millis;
@@ -102,8 +114,12 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
         reliable(Pipes)
             .max_message(CHUNK + 5)
             .priority(192)
-            .queue_bytes(PIPES_WAITING)
-            .window(MANY),
+            .queue_bytes(pipes_waiting(role))
+            .window(MANY)
+            .accept(match role {
+                Role::Server => MANY,
+                Role::Client => FAR,
+            }),
         unordered(Data, 150)
             .max_message(16 * KB)
             .priority(40)
@@ -180,13 +196,16 @@ mod tests {
 
     #[test]
     fn channels_have_the_ids_and_limits_that_the_design_promises() {
-        let all = channels();
-        let ids: Vec<_> = all.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-        let identity = velark_native::Identity::generate().unwrap();
-        let config = velark_native::Config::new(identity, all);
-        let held = config.receive_memory_per_session();
-        assert!(held < 4 << 20, "a peer can make us hold {held} bytes");
+        // A server has many sessions, a client has one.
+        for (role, most) in [(Role::Server, 4 << 20), (Role::Client, 5 << 20)] {
+            let all = channels(role);
+            let ids: Vec<_> = all.iter().map(|c| c.id).collect();
+            assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+            let identity = velark_native::Identity::generate().unwrap();
+            let config = velark_native::Config::new(identity, all);
+            let held = config.receive_memory_per_session();
+            assert!(held < most, "a peer can make us hold {held} bytes");
+        }
     }
 
     #[test]
@@ -220,16 +239,21 @@ mod tests {
     /// Else the engine could refuse what a part may send, and that ends the session.
     #[test]
     fn the_engine_holds_all_that_the_parts_may_send() {
-        let all = channels();
-        for (channel, window) in [
-            (Channel::Calls, calls::WINDOW),
-            (Channel::Bulk, state::MOST_BULK),
-            (Channel::Pipes, MOST_WINDOW),
+        for (role, pipes, segments) in [
+            (Role::Server, FAR_WINDOW, FAR),
+            (Role::Client, MOST_WINDOW, MANY),
         ] {
-            let c = all.iter().find(|c| c.id == channel as u8).unwrap();
-            assert!(c.queue_bytes >= window + c.window * 1400, "{channel:?}");
+            let all = channels(role);
+            for (channel, window, segments) in [
+                (Channel::Calls, calls::WINDOW, USUAL),
+                (Channel::Bulk, state::MOST_BULK, USUAL),
+                (Channel::Pipes, pipes, segments),
+            ] {
+                let c = all.iter().find(|c| c.id == channel as u8).unwrap();
+                assert!(c.queue_bytes >= window + segments * 1400, "{channel:?}");
+            }
+            let sum: usize = all.iter().map(|c| c.queue_bytes).sum();
+            assert_eq!(sum, session_waiting(role));
         }
-        let sum: usize = all.iter().map(|c| c.queue_bytes).sum();
-        assert_eq!(sum, SESSION_WAITING);
     }
 }
