@@ -615,3 +615,12 @@ fn small_pieces_of_a_pipe_cost_no_more_than_large_ones() {
     let read: Vec<u8> = s.chunks.iter().flatten().copied().collect();
     assert!(read.into_iter().eq((0..PIPE_WINDOW).map(|i| i as u8)));
 }
+
+/// Between a violation and the end of the session the pipes are looked at once more.
+#[test]
+fn a_peer_that_saw_more_than_was_sent_breaks_nothing() {
+    let (mut peer, mut out, now) = (Peer::default(), Out::default(), Instant::now());
+    assert_eq!(peer.seen(now, 1), Err(Violation));
+    assert_eq!(peer.seen(now, u32::MAX), Err(Violation));
+    peer.pump(PeerId(1), now, &mut out);
+}

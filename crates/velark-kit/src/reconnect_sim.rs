@@ -478,7 +478,7 @@ impl Game {
 #[test]
 fn sessions_that_drop_at_random_leave_everyone_agreeing() {
     let mut total = Seen::default();
-    for seed in 1..=15 {
+    for seed in crate::sim::seeds(15) {
         let mut g = Game::new(seed, 3, Link::bad(20), Limits::default());
         g.refuses = 12;
         g.ballast = true;

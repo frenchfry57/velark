@@ -95,7 +95,7 @@ fn a_call_is_answered_or_refused() {
 #[test]
 fn every_outcome_is_true_under_loss_repeats_and_lost_sessions() {
     let mut told = HashMap::<&str, usize>::new();
-    for seed in 1..30 {
+    for seed in crate::sim::seeds(29) {
         let limits = limit(8);
         let mut w = world(seed, Link::bad(20), limits);
         let mut ran = HashMap::<u32, usize>::new();
@@ -325,7 +325,7 @@ fn bodies_have_a_limit_and_nothing_over_it_is_sent() {
 
 #[test]
 fn large_bodies_in_both_directions_never_overflow_the_engine() {
-    for seed in 1..4 {
+    for seed in crate::sim::seeds(3) {
         let mut w = world(seed, Link::bad(20), Limits::default());
         let big = vec![3; MAX_CALL_BODY];
         let mut waiting = vec![];
@@ -660,7 +660,7 @@ fn requests_that_cannot_wait_here_are_not_run() {
 #[test]
 fn both_sides_can_fill_the_channel_on_a_lossy_link() {
     let mut shown = 0;
-    for seed in 1..10 {
+    for seed in crate::sim::seeds(9) {
         let mut w = world(seed, Link::good(), Limits::default());
         w.link = Link::bad(20);
         let now = w.now;

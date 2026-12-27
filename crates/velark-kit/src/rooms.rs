@@ -1705,7 +1705,7 @@ mod tests {
 
     #[test]
     fn members_join_talk_and_leave_over_a_bad_link() {
-        for seed in 1..15 {
+        for seed in crate::sim::seeds(14) {
             let mut w = world(seed, 2, Link::bad(20));
             let (room, a) = enter(&mut w, 1, "lobby");
             events(&mut w, 1);
@@ -1766,7 +1766,7 @@ mod tests {
 
     #[test]
     fn messages_of_a_sender_arrive_once_and_in_order_under_loss() {
-        for seed in 1..8 {
+        for seed in crate::sim::seeds(7) {
             let mut w = world(seed, 2, Link::bad(20));
             let (room, a) = enter(&mut w, 1, "r");
             let (_, b) = enter(&mut w, 2, "r");
@@ -1801,7 +1801,7 @@ mod tests {
 
     #[test]
     fn two_clients_that_join_at_once_get_one_room() {
-        for seed in 1..15 {
+        for seed in crate::sim::seeds(14) {
             let mut w = world(seed, 2, Link::bad(20));
             let mut one = ask(&mut w, 1, "r");
             let mut two = ask(&mut w, 2, "r");
@@ -1852,7 +1852,7 @@ mod tests {
 
     #[test]
     fn a_cancelled_join_leaves_nothing_behind() {
-        for seed in 1..15 {
+        for seed in crate::sim::seeds(14) {
             let mut w = world(seed, 2, Link::bad(20));
             let (room, b) = enter(&mut w, 2, "r");
             drop(ask(&mut w, 1, "r"));
@@ -1870,7 +1870,7 @@ mod tests {
 
     #[test]
     fn joining_again_right_after_a_cancelled_join_works_in_any_order_of_answers() {
-        for seed in 1..20 {
+        for seed in crate::sim::seeds(19) {
             for order in [[0, 1], [1, 0]] {
                 let mut w = world(seed, 1, Link::bad(20));
                 drop(ask(&mut w, 1, "r"));
@@ -1932,7 +1932,7 @@ mod tests {
 
     #[test]
     fn a_kick_tells_the_member_and_crossing_messages_are_dropped() {
-        for seed in 1..15 {
+        for seed in crate::sim::seeds(14) {
             let mut w = world(seed, 2, Link::bad(20));
             let (room, a) = enter(&mut w, 1, "r");
             let (_, b) = enter(&mut w, 2, "r");
@@ -1956,7 +1956,7 @@ mod tests {
 
     #[test]
     fn a_leave_that_crosses_a_kick_and_a_rejoin_at_once_are_harmless() {
-        for seed in 1..20 {
+        for seed in crate::sim::seeds(19) {
             let mut w = world(seed, 2, Link::bad(20));
             let (room, a) = enter(&mut w, 1, "r");
             enter(&mut w, 2, "r");
@@ -2013,7 +2013,7 @@ mod tests {
         const CLIENTS: usize = 3;
         const NAMES: [&str; 2] = ["a", "b"];
         let mut entered = 0;
-        for seed in 1..60u64 {
+        for seed in crate::sim::seeds(59) {
             let mut w = world(seed, CLIENTS, Link::bad(20));
             let mut dice = seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
             let mut roll = move |below: usize| {
@@ -2503,7 +2503,7 @@ mod tests {
 
     #[test]
     fn a_newcomer_on_a_bad_link_hears_of_the_streams() {
-        for seed in 1..60 {
+        for seed in crate::sim::seeds(59) {
             let mut w = world(seed, 2, Link::good());
             let (room, _) = enter(&mut w, 1, "a");
             let now = w.now;

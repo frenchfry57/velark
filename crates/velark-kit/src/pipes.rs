@@ -627,10 +627,12 @@ impl Peer {
         }
     }
     fn seen(&mut self, now: Instant, bytes: u32) -> Result<(), Violation> {
-        self.seen += u64::from(bytes);
-        if self.seen > self.sent {
+        // Taken over only if it can be true: the session is looked at once more before it ends.
+        let seen = self.seen + u64::from(bytes);
+        if seen > self.sent {
             return Err(Violation);
         }
+        self.seen = seen;
         let mut at = None;
         while let Some(f) = self.flying.front()
             && f.upto <= self.seen

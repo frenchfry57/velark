@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn jitter_and_loss_cost_only_what_was_lost() {
-        for seed in 1..30 {
+        for seed in crate::sim::seeds(29) {
             let path = Path {
                 jitter: 40 * MS,
                 loss: 10,
@@ -507,7 +507,7 @@ mod tests {
 
     #[test]
     fn talk_spurts_and_wraparound_lose_nothing() {
-        for seed in 1..20 {
+        for seed in crate::sim::seeds(19) {
             let path = Path {
                 jitter: 30 * MS,
                 first: u32::MAX - 500,
@@ -551,7 +551,7 @@ mod tests {
     /// Anything a hostile sender may claim: no panic, order kept, memory and waiting bounded.
     #[test]
     fn random_input_stays_in_bounds() {
-        for seed in 1..300u64 {
+        for seed in crate::sim::seeds(299) {
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
             let start = Instant::now();
             let mut jitter = Jitter::default();
