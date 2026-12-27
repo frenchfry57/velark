@@ -273,6 +273,11 @@ impl World {
                 any = true;
                 tell(hub, gave_up, now, e);
             });
+            // A timer that was late may want to send, and is not set again before that.
+            while let Some((k, to)) = n.end.poll_transmit(now, &mut out) {
+                any = true;
+                leaving.push((to, out[..k].to_vec()));
+            }
             if !any {
                 break;
             }
