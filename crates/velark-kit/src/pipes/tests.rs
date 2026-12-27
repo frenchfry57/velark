@@ -21,7 +21,8 @@ struct App {
     peer: Option<PeerId>,
     offers: VecDeque<PipeOffer>,
     lost: Option<Reason>,
-    messages: usize,
+    /// What else happened.
+    others: Vec<Event>,
 }
 struct Rig {
     w: World,
@@ -52,7 +53,7 @@ impl Rig {
                 peer: None,
                 offers: VecDeque::new(),
                 lost: None,
-                messages: 0,
+                others: vec![],
             }
         };
         let apps = (0..2).map(app).collect();
@@ -95,8 +96,7 @@ impl Rig {
                         Event::Connected { peer, .. } => app.peer = Some(peer),
                         Event::Disconnected { reason, .. } => app.lost = Some(reason),
                         Event::Pipe(offer) => app.offers.push_back(offer),
-                        Event::Message { .. } => app.messages += 1,
-                        _ => {}
+                        other => app.others.push(other),
                     }
                 }
             }
@@ -623,4 +623,69 @@ fn a_peer_that_saw_more_than_was_sent_breaks_nothing() {
     assert_eq!(peer.seen(now, 1), Err(Violation));
     assert_eq!(peer.seen(now, u32::MAX), Err(Violation));
     peer.pump(PeerId(1), now, &mut out);
+}
+
+/// Calls and room messages take turns. If calls always went first, a client that keeps many of
+/// them going would get no message, and the server would end its session once too many wait.
+#[test]
+fn calls_that_fill_the_line_leave_room_for_messages() {
+    // Joining has a time limit, for which it needs a clock.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _inside = runtime.enter();
+    let mut rig = Rig::new(17, Link::good());
+    rig.w.nodes[1].down = Some(Pipe::new(125_000, 12_500));
+    let joining = crate::rooms::join(rig.apps[1].handle.clone(), "r", b"");
+    let joined = rig.start(joining);
+    let asked = |r: &mut Rig| !r.apps[0].others.is_empty();
+    assert!(rig.run(LONG, asked));
+    let Some(Event::JoinRequest(ask)) = rig.apps[0].others.pop() else {
+        panic!("nobody asked");
+    };
+    let admitted = rig.start(async move { ask.admit().await.unwrap().0 });
+    assert!(rig.run(LONG, |_| got(&joined).is_some()));
+    let room = got(&admitted).unwrap();
+
+    let (mut waiting, mut answered) = (vec![], 0);
+    let (mut said, mut longest) = (VecDeque::new(), Duration::ZERO);
+    let (begun, mut next) = (rig.w.now, rig.w.now);
+    rig.run(Duration::from_secs(10), |r| {
+        let now = r.w.now;
+        while waiting.len() < 50 {
+            let hub = &mut r.w.nodes[1].hub;
+            let call = hub.with(now, |p, now, out| {
+                p.calls.start(now, None, 1, b"more", now + LONG, out)
+            });
+            waiting.push(call.unwrap());
+        }
+        waiting.retain_mut(|call| {
+            let over = call.try_recv().is_ok();
+            answered += usize::from(over);
+            !over
+        });
+        if now >= next && now < begun + Duration::from_secs(9) {
+            next += Duration::from_millis(200);
+            said.push_back(now);
+            let room = room.clone();
+            r.start(async move { room.send(&[1; 1000]).await.unwrap() });
+        }
+        for event in std::mem::take(&mut r.apps[0].others) {
+            if let Event::Call(call) = event {
+                r.start(async move { call.answer(&[2; 1000]).await });
+            }
+        }
+        for event in std::mem::take(&mut r.apps[1].others) {
+            if let Event::Message { .. } = event {
+                longest = longest.max(now - said.pop_front().unwrap());
+            }
+        }
+        false
+    });
+    println!("{answered} calls, the slowest message took {longest:?}");
+    assert!(rig.alive());
+    assert!(answered > 700, "{answered}");
+    assert!(said.is_empty(), "{} messages did not come", said.len());
+    assert!(longest < Duration::from_millis(300), "{longest:?}");
 }
