@@ -27,6 +27,9 @@ use velark_native::{CloseReason, ConnId, PublicKey, SendError, Stats};
 /// See `Hub::much_to_send`. Far below what the engine keeps for one session.
 const MANY_ACTIONS: usize = 64;
 const MUCH_TO_SEND: usize = 64 << 10;
+/// See `Hub::little_to_send`.
+const FEW_ACTIONS: usize = 4;
+const LITTLE_TO_SEND: usize = 16 << 10;
 
 /// Whether messages of these sizes are many, or large.
 fn much(sizes: impl ExactSizeIterator<Item = usize>) -> bool {
@@ -549,6 +552,23 @@ impl Hub {
             Action::Send(_, _, message) => message.len(),
             _ => 0,
         }))
+    }
+    /// Whether a caller sends this itself. More goes cheaper when the task does it at once,
+    /// and the caller has other things to do.
+    pub fn little_to_send(&self) -> bool {
+        let sizes = self.actions.iter().map(|a| match a {
+            Action::Send(_, _, message) => message.len(),
+            _ => 0,
+        });
+        sizes.len() <= FEW_ACTIONS && sizes.sum::<usize>() <= LITTLE_TO_SEND
+    }
+    /// The next action, if it can be done without waiting and by anyone.
+    pub fn quick_action(&mut self) -> Option<Action> {
+        let slow = |a: &Action| matches!(a, Action::Close(..) | Action::Dial | Action::Stop(_));
+        match self.actions.front() {
+            Some(next) if !slow(next) => self.actions.pop_front(),
+            _ => None,
+        }
     }
 
     pub fn action(&mut self) -> Option<Action> {

@@ -1,7 +1,9 @@
-//! How the application reaches the parts, which live in the task of the node.
+//! How the application reaches the parts, which live behind a lock beside the task of the
+//! node. Whoever finds them idle does what it wants right there, which saves waking the
+//! task. Everybody else asks the task through a queue.
 use crate::{
     hub::{Hub, Parts},
-    node::Error,
+    node::{Core, Error, Inbox},
     part::{Out, RoomId},
 };
 use std::{
@@ -9,19 +11,99 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, oneshot};
 
 /// Requests of the application that may wait for the task.
 pub(crate) const COMMANDS: usize = 256;
 
+/// How long a caller waits for a lock that the task is about to release. To ask the task
+/// instead means two threads to wake.
+const A_MOMENT: Duration = Duration::from_micros(20);
+
 pub(crate) type Command = Box<dyn FnOnce(&mut Hub) + Send>;
 
-/// Runs code in the task of the node. Cheap to clone.
+/// What the task of a node shares with the handles.
+#[derive(Default)]
+pub(crate) struct Line {
+    /// Empty before the task begins and once it winds up.
+    pub core: Mutex<Option<Core>>,
+    /// Tells the task to look at the queue, or at what a caller left to it.
+    pub work: Notify,
+    /// The task has the lock and will soon be done with it.
+    pub leaving: AtomicBool,
+    /// The task is gone.
+    over: AtomicBool,
+}
+impl Line {
+    /// Run `f` here and send what it leads to, if nobody else is at it. Else give it back.
+    fn here<T, F: FnOnce(&mut Hub) -> T>(&self, f: F) -> Result<T, F> {
+        let Some(mut guard) = self.lock_soon() else {
+            return Err(f);
+        };
+        // Whoever asked before comes first.
+        let Some(core) = guard.as_mut().filter(|core| core.idle()) else {
+            return Err(f);
+        };
+        let result = f(core.hub());
+        let done = core.finish_here();
+        let news = core.news();
+        drop(guard);
+        if let Some(inbox) = news {
+            inbox.changed.notify_one();
+        }
+        if !done {
+            self.work.notify_one();
+        }
+        if self.over.load(Ordering::SeqCst) {
+            // It ended just now and could not clear up.
+            self.end();
+        }
+        Ok(result)
+    }
+    /// The lock if it is free, or will be in a moment. The answer to a call wakes the caller
+    /// while the task still has it, and to sleep again for that takes far longer.
+    fn lock_soon(&self) -> Option<MutexGuard<'_, Option<Core>>> {
+        let mut since = None;
+        loop {
+            if let Ok(guard) = self.core.try_lock() {
+                return Some(guard);
+            }
+            let since = *since.get_or_insert_with(Instant::now);
+            if !self.leaving.load(Ordering::Acquire) || since.elapsed() > A_MOMENT {
+                return None;
+            }
+            (0..16).for_each(|_| std::hint::spin_loop());
+        }
+    }
+    /// The task is done for now. It wakes the application last, which may want the lock.
+    pub fn release(&self, guard: MutexGuard<'_, Option<Core>>, news: Option<Arc<Inbox>>) {
+        drop(guard);
+        self.leaving.store(false, Ordering::Release);
+        if let Some(inbox) = news {
+            inbox.changed.notify_one();
+        }
+    }
+    /// Let go of the socket and all that was asked for.
+    pub fn end(&self) {
+        self.over.store(true, Ordering::SeqCst);
+        // If a caller is at it, it does this when it is done.
+        let core = self.core.try_lock().ok().and_then(|mut core| core.take());
+        drop(core);
+    }
+}
+impl std::fmt::Debug for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Line")
+    }
+}
+
+/// Runs code with the hub of the node. Cheap to clone.
 #[derive(Clone, Debug)]
 pub(crate) struct Handle {
     sender: mpsc::Sender<Command>,
+    line: Arc<Line>,
     /// Which membership of a client, or which room of a server, a `Room` with this handle
     /// belongs to.
     era: u32,
@@ -31,24 +113,25 @@ pub(crate) struct Handle {
 impl Handle {
     pub fn new() -> (Self, mpsc::Receiver<Command>) {
         let (sender, receiver) = mpsc::channel(COMMANDS);
-        let taken = None;
-        (
-            Self {
-                sender,
-                era: 0,
-                taken,
-            },
-            receiver,
-        )
+        let handle = Self {
+            sender,
+            line: Arc::default(),
+            era: 0,
+            taken: None,
+        };
+        (handle, receiver)
+    }
+    pub fn line(&self) -> Arc<Line> {
+        self.line.clone()
     }
     pub fn era(&self) -> u32 {
         self.era
     }
     pub fn at(&self, era: u32) -> Self {
         Self {
-            sender: self.sender.clone(),
             era,
             taken: None,
+            ..self.clone()
         }
     }
     pub fn watched(&self, taken: Arc<AtomicBool>) -> Self {
@@ -75,29 +158,38 @@ impl Handle {
         &self,
         f: impl FnOnce(&mut Parts, Instant, &mut Out) + Send + 'static,
     ) -> Result<(), bool> {
-        let command: Command = Box::new(|hub| hub.with(Instant::now(), f));
-        let sent = self.sender.try_send(command);
-        sent.map_err(|e| matches!(e, mpsc::error::TrySendError::Closed(_)))
+        let Err(f) = self.line.here(|hub: &mut Hub| hub.with(Instant::now(), f)) else {
+            return Ok(());
+        };
+        let sent = self.sender.try_send(Box::new(f));
+        sent.map_err(|e| matches!(e, mpsc::error::TrySendError::Closed(_)))?;
+        self.line.work.notify_one();
+        Ok(())
     }
     /// Like `try_with`, but waits until there is room for it. False if the node has stopped.
     pub async fn queue(
         &self,
         f: impl FnOnce(&mut Parts, Instant, &mut Out) + Send + 'static,
     ) -> bool {
-        let command: Command = Box::new(|hub| hub.with(Instant::now(), f));
-        self.sender.send(command).await.is_ok()
+        match self.line.here(|hub: &mut Hub| hub.with(Instant::now(), f)) {
+            Ok(()) => true,
+            Err(f) => self.leave(Box::new(f)).await.is_ok(),
+        }
     }
     pub async fn ask<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Hub) -> T + Send + 'static,
     ) -> Result<T, Error> {
+        let f = match self.line.here(f) {
+            Ok(result) => return Ok(result),
+            Err(f) => f,
+        };
         let (reply, mut answer) = oneshot::channel();
         let command: Command = Box::new(|hub| {
             // Nobody waits for the answer if the caller was cancelled.
             let _ = reply.send(f(hub));
         });
-        let sent = self.sender.send(command).await;
-        sent.map_err(|_| Error::Closed)?;
+        self.leave(command).await?;
         let answer = tokio::select! {
             biased;
             answer = &mut answer => answer.ok(),
@@ -106,6 +198,13 @@ impl Handle {
             () = self.sender.closed() => answer.try_recv().ok(),
         };
         answer.ok_or(Error::Closed)
+    }
+    /// Leave it to the task, which does not notice by itself what is in the queue.
+    async fn leave(&self, command: Command) -> Result<(), Error> {
+        let sent = self.sender.send(command).await;
+        sent.map_err(|_| Error::Closed)?;
+        self.line.work.notify_one();
+        Ok(())
     }
 }
 

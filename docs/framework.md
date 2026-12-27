@@ -57,9 +57,13 @@ A server and its clients form a star. The server owns every room and decides who
 what. Clients address each other through it. A server can also introduce two clients to each
 other. Each then has a second node, with the other as its only peer and the same API.
 
-One task owns the socket. Handles such as `Room` send to it through bounded queues, so a
-slow part of the application gets an error and cannot stall the network. Every part of the
-kit is a plain state machine without I/O, clock or task:
+Every node has one task, which waits for the network. The socket and all parts are behind one
+lock beside it. Whoever calls a handle such as `Room` and finds the lock free does the work on its
+own thread, up to the datagram, so nobody has to be woken for it. If the task or another caller is
+at it, or there is much to send, the request goes to the task through a bounded queue, and what
+was asked first is done first. So a slow part of the application gets an error and cannot stall
+the network. `Polled` runs the same task in the loop of the application, without any thread. Every
+part of the kit is a plain state machine without I/O, clock or task:
 
 ```rust,ignore
 trait Part {

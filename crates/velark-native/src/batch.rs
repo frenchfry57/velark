@@ -29,6 +29,8 @@ const BURST: usize = 4;
 /// could to everybody kept each call waiting behind the downloads of all others, for 20 to 30 ms
 /// with 16 of them. With three times this it still took that long on Linux.
 const SHARE: Duration = Duration::from_micros(100);
+/// Datagrams that whoever cannot wait sends at most. More of them go cheaper in a batch.
+const FEW: usize = 32;
 /// Look for a second datagram waiting behind the first when this many were there
 /// without a wait. A look that finds none costs a system call.
 const LOOK_AFTER: u8 = 64;
@@ -190,6 +192,45 @@ impl Batch {
             }
         }
     }
+    /// A datagram waits because the kernel had no room for it.
+    pub fn holds_back(&self) -> bool {
+        self.carried.is_some()
+    }
+    /// Send this one before all others. Only if none is held back yet.
+    pub fn hold_back(&mut self, datagram: &[u8], to: SocketAddr) {
+        self.tx[..datagram.len()].copy_from_slice(datagram);
+        self.carried = Some((0, datagram.len(), to));
+        self.more = true;
+    }
+    /// Send a few datagrams one by one, as far as the kernel takes them at once. False if
+    /// there may be more, for `flush`.
+    pub fn try_flush(
+        &mut self,
+        now: Instant,
+        endpoint: &mut Endpoint,
+        socket: &UdpSocket,
+        connected: bool,
+    ) -> bool {
+        self.more = true;
+        if self.holds_back() || self.whole {
+            return false;
+        }
+        for _ in 0..FEW {
+            let Some(out) = self.tx.first_chunk_mut() else {
+                return false;
+            };
+            let Some((n, to)) = endpoint.poll_transmit_at(now, out) else {
+                self.more = false;
+                return true;
+            };
+            if !try_transmit(socket, &self.tx[..n], to, connected) {
+                self.carried = Some((0, n, to));
+                return false;
+            }
+        }
+        false
+    }
+
     async fn send_batch(&self, socket: &UdpSocket, mut parts: &[Part]) {
         let Mode::Batched(system) = &self.mode else {
             return;

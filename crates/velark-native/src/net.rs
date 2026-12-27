@@ -544,13 +544,13 @@ fn is_quiet(e: &io::Error) -> bool {
 }
 
 #[cfg(feature = "tokio")]
-pub use self::with_tokio::AsyncSocket;
+pub use self::with_tokio::{AsyncSocket, Wait};
 
 #[cfg(feature = "tokio")]
 mod with_tokio {
     use super::*;
     use crate::batch::{self, Batch, try_transmit};
-    use std::{future::Future, future::poll_fn, pin::Pin, task::Poll};
+    use std::{future::Future, future::poll_fn, pin::Pin, sync::Arc, task::Poll};
     use tokio::time::Sleep;
 
     fn async_bind(local: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
@@ -562,12 +562,31 @@ mod with_tokio {
     /// Tokio driver. One task owns it; there is no hand-off between tasks to wait for.
     pub struct AsyncSocket {
         core: Core,
-        socket: tokio::net::UdpSocket,
+        /// Shared with every [`Wait`].
+        socket: Arc<tokio::net::UdpSocket>,
         batch: Batch,
         sleep: Pin<Box<Sleep>>,
         /// When `sleep` fires.
         armed: Instant,
     }
+
+    /// See [`AsyncSocket::wait`].
+    pub struct Wait {
+        socket: Arc<tokio::net::UdpSocket>,
+        until: Option<time::Instant>,
+    }
+    impl Wait {
+        /// Returns once a datagram may be there. Cancelling it loses nothing.
+        pub async fn readable(&self) -> io::Result<()> {
+            self.socket.readable().await
+        }
+        /// When to call [`AsyncSocket::recv_now`] even if nothing comes. Often far away. `None`
+        /// is at once, without a wait: something is left to be sent.
+        pub fn until(&self) -> Option<time::Instant> {
+            self.until
+        }
+    }
+
     impl AsyncSocket {
         /// Accept sessions on `local`. A socket on `[::]` takes IPv4 as well.
         pub async fn listen(local: SocketAddr, config: Config) -> io::Result<Self> {
@@ -583,7 +602,9 @@ mod with_tokio {
         }
         /// Give the socket back. Sessions end without a word to the peers.
         pub fn into_std(self) -> io::Result<UdpSocket> {
-            self.socket.into_std()
+            // Only a `Wait` that is still in use can hold it too.
+            let socket = Arc::into_inner(self.socket).ok_or(ErrorKind::ResourceBusy)?;
+            socket.into_std()
         }
         fn on(
             socket: tokio::net::UdpSocket,
@@ -593,7 +614,7 @@ mod with_tokio {
             Ok(Self {
                 core: Core::new(config, local)?,
                 batch: Batch::new(),
-                socket,
+                socket: Arc::new(socket),
                 sleep: Box::pin(tokio::time::sleep(time::Duration::ZERO)),
                 armed: Instant::FAR,
             })
@@ -662,7 +683,7 @@ mod with_tokio {
             socket.connect(remote).await?;
             // Its options belong to one socket. A datagram it still held counts as lost.
             self.batch.restart(&socket);
-            self.socket = socket;
+            self.socket = Arc::new(socket);
             self.core.local = local;
             let now = self.core.rebound();
             self.send_due(now).await;
@@ -770,6 +791,44 @@ mod with_tokio {
             Ok(())
         }
 
+        /// Like [`AsyncSocket::send`], but never waits for the kernel. False if something is
+        /// left to be sent: call [`AsyncSocket::flush`] soon.
+        pub fn try_send(&mut self, id: ConnId, channel: u8, payload: &[u8]) -> io::Result<bool> {
+            if self.batch.holds_back() {
+                // What the kernel had no room for goes first.
+                return self.queue(id, channel, payload).map(|()| false);
+            }
+            let now = self.core.clock.now();
+            self.core.recent = Some(now);
+            let (socket, connected) = (&self.socket, self.core.remote.is_some());
+            let mut full = false;
+            let tx = &mut self.core.tx;
+            let (sent, to) = self
+                .core
+                .endpoint
+                .send_at(now, id, channel, payload, false, tx, |data, to| {
+                    full = !try_transmit(socket, data, to, connected);
+                })
+                .map_err(send_error)?;
+            Ok(match sent {
+                Sent::Datagram(n) if full => {
+                    self.batch.hold_back(&self.core.tx[..n], to);
+                    false
+                }
+                Sent::Datagram(_) => true,
+                Sent::Queued => self.try_flush(),
+            })
+        }
+        /// Like [`AsyncSocket::flush`], but never waits and sends a few datagrams at most, one
+        /// by one. False if there may be more: call `flush` soon.
+        pub fn try_flush(&mut self) -> bool {
+            let now = self.core.clock.now();
+            self.core.recent = Some(now);
+            let connected = self.core.remote.is_some();
+            let endpoint = &mut self.core.endpoint;
+            self.batch.try_flush(now, endpoint, &self.socket, connected)
+        }
+
         /// End a session and tell the peer. What was queued is sent first, as far as
         /// congestion control allows.
         pub async fn close(&mut self, id: ConnId, code: u16) -> io::Result<()> {
@@ -823,6 +882,38 @@ mod with_tokio {
                 self.send_due(now).await;
             }
             Ok(())
+        }
+        /// What [`AsyncSocket::recv`] would wait for, for a program in which several threads
+        /// share the socket behind a lock. One of them waits here without the lock, takes it,
+        /// and calls [`AsyncSocket::recv_now`]. Meanwhile the others can send.
+        ///
+        /// Ask again after every use of the socket, which can bring the time forward.
+        pub fn wait(&self) -> Wait {
+            Wait {
+                socket: self.socket.clone(),
+                until: match self.batch.more || self.core.endpoint.has_due() {
+                    // Such as the first packet of a dial.
+                    true => None,
+                    false => Some(self.core.clock.show(self.core.deadline())),
+                },
+            }
+        }
+        /// Like [`AsyncSocket::recv`], but does not wait for datagrams or timers. False if no
+        /// datagram was there. Only then does [`Wait::readable`] wait for the next one.
+        pub async fn recv_now(&mut self, mut sink: impl FnMut(Event<'_>)) -> io::Result<bool> {
+            // Before the timers: what waits here may be what they are about, and an
+            // acknowledgement that is due can also cover it.
+            let mut now = None;
+            let found = match self.take_batch(&mut now, &mut sink) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+                Err(e) if !is_quiet(&e) => return Err(e),
+                _ => true,
+            };
+            let now = now.unwrap_or_else(|| self.core.clock.now());
+            if self.batch.more || !self.core.at_rest(now) {
+                self.attend(now, sink).await;
+            }
+            Ok(found)
         }
         /// Take what has already arrived, without waiting and without sending, and hand
         /// its events to `sink`. Returns false once nothing is there.

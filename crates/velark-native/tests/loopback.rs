@@ -739,3 +739,72 @@ fn a_session_survives_the_way_through_a_number() {
     server.poll(WAIT, |_| {}).unwrap();
     client.close(id, 0).unwrap();
 }
+
+#[tokio::test]
+async fn a_shared_socket_is_waited_for_without_holding_it() {
+    let (c, s) = configs();
+    let key = s.identity.public();
+    let mut server = AsyncSocket::listen(any(), s).await.unwrap();
+    let to = server.local_addr().unwrap();
+    let echo = tokio::spawn(async move {
+        loop {
+            let mut heard = vec![];
+            server
+                .recv(|e| {
+                    if let Event::Message {
+                        conn,
+                        channel,
+                        payload,
+                    } = e
+                    {
+                        heard.push((conn, channel, payload.to_vec()));
+                    }
+                })
+                .await
+                .unwrap();
+            for (conn, channel, data) in heard {
+                server.send(conn, channel, &data).await.unwrap();
+            }
+        }
+    });
+    let socket = std::net::UdpSocket::bind(any()).unwrap();
+    let mut client = AsyncSocket::from_std(socket, c).unwrap();
+    // The dial itself is something to send, so there must be nothing to wait for.
+    let id = client.endpoint().connect(Instant::now(), to, key).unwrap();
+    assert!(client.wait().until().is_none());
+    let (mut sent, mut back) = (0..200u32, vec![]);
+    let mut open = false;
+    let talk = async {
+        while back.len() < 200 {
+            let wait = client.wait();
+            // It borrows nothing, so others may use the socket meanwhile.
+            client.endpoint();
+            let until = wait.until().unwrap_or_else(Instant::now);
+            tokio::select! {
+                ready = wait.readable() => ready.unwrap(),
+                () = tokio::time::sleep_until(until.into()) => {}
+            }
+            let sink = |e: Event<'_>| match e {
+                Event::Connected { .. } => open = true,
+                Event::Message { payload, .. } => back.push(payload.to_vec()),
+                Event::Closed { reason, .. } => panic!("{reason:?}"),
+            };
+            client.recv_now(sink).await.unwrap();
+            if open && let Some(n) = sent.next() {
+                let mut data = n.to_be_bytes().to_vec();
+                data.resize(4 + n as usize * 20, 1);
+                if !client.try_send(id, 2, &data).unwrap() {
+                    client.flush().await.unwrap();
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), talk)
+        .await
+        .unwrap();
+    let numbers = back
+        .iter()
+        .map(|d| u32::from_be_bytes([d[0], d[1], d[2], d[3]]));
+    assert!(numbers.eq(0..200), "lost or out of order");
+    echo.abort();
+}
