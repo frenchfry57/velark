@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Experimental framework for rooms, shared state, calls and streams over velark-native"
+# It shares a file with the soak of `velark-native`, which is not in the package.
+exclude = ["examples/soak.rs"]
 
 [dependencies]
 tokio = { version = "1.30", features = ["macros", "net", "rt", "sync", "time"] }
