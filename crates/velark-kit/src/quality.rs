@@ -15,9 +15,12 @@ use velark_native::Stats;
 /// flicker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Grade {
+    /// Better than the other two.
     #[default]
     Good,
+    /// From a round trip of 200 ms, a variation of 30 ms, 3 % loss or 8 drops on.
     Fair,
+    /// From a round trip of 500 ms, a variation of 100 ms, 10 % loss or 40 drops on.
     Poor,
 }
 
@@ -35,6 +38,7 @@ pub struct Quality {
     /// Messages that this side gave up in the last five seconds, because the way did not
     /// take them in time.
     pub dropped: u32,
+    /// The verdict on all of this.
     pub grade: Grade,
 }
 

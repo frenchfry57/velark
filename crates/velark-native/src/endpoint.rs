@@ -58,10 +58,13 @@ impl From<u32> for ConnId {
 
 /// Endpoint settings. Defaults accept nobody and define no channels.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
+    /// The key pair of this endpoint.
     pub identity: Identity,
     /// Client keys that may connect. [`Endpoint::allow`] adds more later.
     pub allowed_peers: HashSet<PublicKey>,
+    /// The channels of every session. The peer needs the same.
     pub channels: Vec<ChannelConfig>,
     /// Outgoing payload bytes retained across all channels of one session, including
     /// repair copies. Defaults to `usize::MAX` (only channel limits apply).
@@ -73,6 +76,7 @@ pub struct Config {
     pub max_sessions: usize,
     /// Inbound sessions whose client has not yet proved possession of the keys.
     pub max_half_open: usize,
+    /// Inbound sessions at the same time with one key.
     pub max_sessions_per_peer: usize,
     /// Inbound sessions with keys that are not in `allowed_peers`, including unfinished
     /// ones. They connect like others, except that their early messages are ignored, and the
@@ -105,6 +109,7 @@ pub struct Config {
     pub max_datagram: usize,
 }
 impl Config {
+    /// The defaults, which let nobody connect. Change the fields, or use [`Config::allow`].
     pub fn new(identity: Identity, channels: Vec<ChannelConfig>) -> Self {
         Self {
             identity,
@@ -124,6 +129,7 @@ impl Config {
             max_datagram: 1452,
         }
     }
+    /// Let the holder of this key connect.
     pub fn allow(mut self, peer: PublicKey) -> Self {
         self.allowed_peers.insert(peer);
         self
@@ -157,7 +163,9 @@ impl Config {
     }
 }
 
+/// Why an endpoint could not be made from a [`Config`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// Duplicate ids, too many channels, or inconsistent limits.
     Channels,
@@ -182,16 +190,25 @@ impl std::error::Error for ConfigError {}
 pub enum Event<'a> {
     /// The peer proved possession of this static key and the session keys.
     Connected {
+        /// The session.
         conn: ConnId,
+        /// The key of the peer.
         peer: PublicKey,
     },
+    /// A message arrived on a channel.
     Message {
+        /// The session.
         conn: ConnId,
+        /// The channel that it was sent on.
         channel: u8,
+        /// What the peer sent, only until the callback returns.
         payload: &'a [u8],
     },
+    /// The last event of a session, also of one that never got as far as `Connected`.
     Closed {
+        /// The session.
         conn: ConnId,
+        /// Why it ended.
         reason: CloseReason,
     },
 }
@@ -293,6 +310,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// An endpoint without sessions. `now` is the current time.
     pub fn new(now: time::Instant, config: Config) -> Result<Self, ConfigError> {
         let clock = Clock::new(now);
         let now = clock.read(now);
@@ -342,12 +360,15 @@ impl Endpoint {
             }
         }
     }
+    /// The key that peers have to know.
     pub fn public_key(&self) -> PublicKey {
         self.config.identity.public()
     }
+    /// How many sessions there are, with unfinished handshakes.
     pub fn sessions(&self) -> usize {
         self.entries.len() - self.free.len()
     }
+    /// Counters of a session. `None` while it is being dialed and after its end.
     pub fn stats(&self, id: ConnId) -> Option<Stats> {
         match &self.entry(id)?.kind {
             Kind::Open(s) => Some(s.conn.stats()),
@@ -606,6 +627,7 @@ impl Endpoint {
         Ok((sent, addr))
     }
 
+    /// Where the peer is now. It changes when the peer changes networks.
     pub fn address(&self, id: ConnId) -> Option<SocketAddr> {
         self.entry(id).map(|e| e.addr)
     }

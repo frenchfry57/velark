@@ -95,7 +95,9 @@ const REMEMBERED: usize = 256;
 /// Members that one route can name.
 const MAX_LISTENERS: usize = 1024;
 
+/// What a stream carries, which decides how it is delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamKind {
     /// Frames of at most 2027 bytes, played through a jitter buffer.
     Voice,
@@ -156,13 +158,16 @@ impl From<u16> for StreamId {
 
 /// Who hears a member. Nobody hears themselves, whatever the route says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Route {
+    /// All other members of the room.
     #[default]
     Everyone,
     /// Only these members. An empty list means nobody.
     Only(Vec<MemberId>),
 }
 
+/// Why a stream cannot be opened, or a frame not sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StreamError {
@@ -221,9 +226,11 @@ pub struct Stream {
     handle: Handle,
 }
 impl Stream {
+    /// The id under which the others hear of it.
     pub fn id(&self) -> StreamId {
         self.id
     }
+    /// What it was opened for.
     pub fn kind(&self) -> StreamKind {
         self.kind
     }

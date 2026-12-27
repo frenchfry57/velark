@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 /// What a video frame needs from the ones before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FrameKind {
     /// Stands alone. Everything can start here.
     Key,

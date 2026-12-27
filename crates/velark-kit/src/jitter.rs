@@ -10,11 +10,13 @@ use std::{
 
 /// One encoded unit of a stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Frame {
     /// Counts up with every push of the sender, and wraps around.
     pub number: u32,
     /// The clock of the sender, from an arbitrary start. Only differences mean anything.
     pub captured_at: Duration,
+    /// What the sender pushed.
     pub data: Vec<u8>,
 }
 

@@ -34,6 +34,7 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 /// Introductions at once that one client may be part of.
 const MOST: usize = 8;
 
+/// Why a server could not introduce two clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IntroduceError {
@@ -68,6 +69,7 @@ pub enum MeetError {
     NoWay,
     /// Not a node that dialed a server.
     NotAClient,
+    /// The socket for the attempt failed.
     Io(io::Error),
 }
 impl std::fmt::Display for MeetError {

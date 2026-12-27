@@ -5,6 +5,9 @@
 //! it. The one exception is `velark-c`, which takes pointers from other languages.
 //! Everything exported here is safe to call. It declares the few system calls it needs
 //! itself and depends on no other crate.
+//!
+//! It is a part of Velark and not a library of its own: what it exports can change with any
+//! version.
 mod aes;
 mod erase;
 pub mod heap;

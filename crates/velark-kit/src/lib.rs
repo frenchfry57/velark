@@ -1,6 +1,7 @@
 //! Experimental framework for rooms, shared state, calls and streams.
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod bitrate;
 mod calls;

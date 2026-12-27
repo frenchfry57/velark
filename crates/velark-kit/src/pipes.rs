@@ -69,6 +69,7 @@ const REMEMBER: Duration = Duration::from_secs(20);
 
 const _: () = assert!(LEAST_WINDOW >= SEEN_EVERY + CHUNK + 5);
 
+/// Why a pipe could not be opened or ended early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PipeError {
@@ -76,9 +77,10 @@ pub enum PipeError {
     NotConnected,
     /// The peer has a version that does not know pipes. Nothing was sent.
     Unsupported,
-    /// As many pipes to this peer as there may be, or a label beyond `MAX_PIPE_LABEL`.
+    /// As many pipes to this peer as there may be.
     /// Nothing was sent.
     TooMany,
+    /// The label is longer than [`MAX_PIPE_LABEL`]. Nothing was sent.
     TooLong,
     /// The reader refused it with this code, or let go of it, which is code 0.
     Stopped(u16),
@@ -250,6 +252,7 @@ impl std::fmt::Debug for PipeOffer {
     }
 }
 impl PipeOffer {
+    /// Who wants to send.
     pub fn peer(&self) -> PeerId {
         self.inner.peer
     }

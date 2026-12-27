@@ -78,6 +78,7 @@ pub struct Limits {
     /// The lowest and the highest bit rate that is advised for a video stream, in bits a
     /// second.
     pub video_floor: u64,
+    /// See `video_floor`.
     pub video_ceiling: u64,
 }
 impl Default for Limits {

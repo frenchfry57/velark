@@ -144,6 +144,7 @@ impl PartialEq for JoinRequest {
 }
 impl Eq for JoinRequest {}
 impl JoinRequest {
+    /// The session of the client that asks.
     pub fn peer(&self) -> PeerId {
         self.0.peer
     }
@@ -155,6 +156,7 @@ impl JoinRequest {
     pub fn room(&self) -> &str {
         &self.0.name
     }
+    /// What the client gave to `join`, for the application to judge.
     pub fn ticket(&self) -> &[u8] {
         &self.0.ticket
     }
