@@ -58,11 +58,14 @@ const PRUNE_EVERY: Duration = Duration::from_millis(100);
 /// most. Nothing is ever waited for.
 const AT_ONCE: usize = 32;
 /// The same for one that is behind, which had at least `AT_ONCE` waiting the last time. The
-/// more it reads, the more shares a datagram: with 32, 256 talking clients were too much.
-const BEHIND: usize = 256;
+/// more it reads, the more shares a datagram: with 32, 256 talking clients were too much,
+/// and with 256, 640 were.
+const BEHIND: usize = 1024;
 /// And for no longer than this. Where the kernel joins datagrams, one read can bring many,
 /// and what they lead to is held in memory until it is sent.
 const AT_MOST: Duration = Duration::from_millis(5);
+/// How long a busy server goes on answering its application before it sends.
+const ATTENTION: Duration = Duration::from_millis(1);
 /// Datagrams are counted over this long to tell whether a server is busy.
 const WINDOW: Duration = Duration::from_millis(100);
 /// From this many in a window it is. A look that finds nothing waiting costs a quiet
@@ -1006,6 +1009,9 @@ impl Driver {
             // Before anything is waited for, so that what the application just left is not
             // handed to it.
             self.deliver(&o.inbox);
+            if self.load.busy {
+                self.attend(o).await;
+            }
         }
         self.act().await?;
         Ok(true)
@@ -1029,6 +1035,22 @@ impl Driver {
                 break;
             };
             command(&mut self.hub);
+        }
+    }
+
+    /// Let the application run, and answer it as long as it goes on asking. It often does one
+    /// thing after another, such as answering calls, and waits for each. With one a turn, a
+    /// busy server got to fewer calls than came in.
+    async fn attend(&mut self, outside: &mut Outside) {
+        let (since, before) = (Instant::now(), self.hub.waiting_to_go());
+        loop {
+            yield_now().await;
+            let enough = since.elapsed() >= ATTENTION || self.hub.much_to_send(before);
+            if enough || outside.commands.is_empty() {
+                break;
+            }
+            self.answer(&mut outside.commands);
+            self.deliver(&outside.inbox);
         }
     }
 
@@ -1366,6 +1388,38 @@ mod tests {
         soon(async { while all.join_next().await.transpose().unwrap().is_some() {} }).await;
         let gathered = GATHERED.load(std::sync::atomic::Ordering::Relaxed) - before;
         assert!(gathered > 0, "nothing was gathered, so this showed nothing");
+    }
+
+    #[tokio::test]
+    async fn an_application_gets_much_done_in_one_turn_of_a_busy_server() {
+        let limits = Limits::default();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let channels = vec![velark_native::ChannelConfig::reliable(0)];
+        let config = Config::new(Identity::generate().unwrap(), channels);
+        let socket = AsyncSocket::listen(local, config).await.unwrap();
+        let hub = Hub::new(Role::Server, &limits);
+        let mut driver = Driver::new(Role::Server, socket, hub);
+        driver.load.busy = true;
+        let (handle, commands) = Handle::new();
+        let (_alive, gone) = oneshot::channel();
+        let mut outside = Outside {
+            commands,
+            gone,
+            inbox: Arc::new(Inbox::new(Role::Server)),
+        };
+        // One thing after another, as when it answers calls.
+        let asking = tokio::spawn(async move {
+            for _ in 0..200 {
+                handle.with(|_, _, _| ()).await.unwrap();
+            }
+        });
+        let mut turns = 0;
+        // Until its handle is gone.
+        while soon(driver.turn(Some(&mut outside))).await.unwrap() {
+            turns += 1;
+        }
+        asking.await.unwrap();
+        assert!(turns < 100, "{turns} turns for 200 things");
     }
 
     #[tokio::test]
