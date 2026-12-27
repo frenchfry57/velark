@@ -4,88 +4,26 @@ on:
     branches: [bench/wakes]
 permissions:
   contents: read
-env:
-  # All open pull requests of others together, and this on top of them
-  BASE: origin/bench/wakes-base
-  NEW: origin/kit/fewer-wakes
 jobs:
-  speed:
+  check:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    name: speed ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - run: |
-          rustup toolchain install stable --profile minimal
-          cp bench/prepare.sh bench/speed.c ..
-          for v in base=$BASE new=$NEW; do
-            bash ../prepare.sh ${v#*=}
-            cargo +stable build --release -p velark-kit --example latency --example load 2>&1 | grep -E '^error|Finished' -A12
-            for e in latency load; do cp target/release/examples/$e ../$e-${v%%=*}; done
-          done
-      - name: measure
-        run: |
-          lscpu | grep 'Model name'; nproc; uname -r
-          for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v latency"; ../latency-$v 20000; done; done
-          for i in 6 7 8 9 10; do for v in base new; do echo "## $i $v latency"; ../latency-$v 20000 members; done; done
-          for i in 1 2; do for v in base new; do echo "## $i $v load"; ../load-$v 8 64 256; done; done
-  phone:
+        ref: [kit/fewer-wakes, c/fewer-wakes]
+    name: check ${{ matrix.ref }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - run: |
-          rustup toolchain install stable --profile minimal --target aarch64-linux-android
-          B=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$B/aarch64-linux-android24-clang
-          cp bench/prepare.sh bench/speed.c ..; mkdir ../out
-          for v in base=$BASE new=$NEW; do
-            bash ../prepare.sh ${v#*=}
-            cargo +stable build --release --target aarch64-linux-android -p velark-kit --example latency --example load
-            for e in latency load; do cp target/aarch64-linux-android/release/examples/$e ../out/$e-${v%%=*}; done
-          done
-          mv ../out .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: phone
-          path: out
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
-        ref: [kit/fewer-wakes]
-    name: tests ${{ matrix.os }} ${{ matrix.ref }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - shell: bash
-        env:
+      - env:
           REF: ${{ matrix.ref }}
           P: ${{ matrix.ref == 'c/fewer-wakes' && '-p velark-c' || '-p velark-native -p velark-kit' }}
         run: |
           git checkout -qf --detach origin/$REF
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          cargo +stable fmt --all; echo "== fmt"; git diff; git checkout -q .
+          cargo +stable clippy $P --all-targets --all-features --keep-going -- -D warnings
           cargo +stable test $P --all-features --no-fail-fast
-          cargo +stable test --release $P --all-features --no-fail-fast
-      - if: matrix.os == 'ubuntu-latest' && !cancelled()
-        run: |
-          cargo +stable fmt --all --check || true
-          cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
-          RUSTDOCFLAGS='-D warnings' cargo +stable doc --workspace --no-deps --all-features
