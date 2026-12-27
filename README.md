@@ -109,4 +109,4 @@ Not in it: codecs, capturing sound or pictures, accounts, and finding servers. B
 | `velark-sys` | System calls and cryptography, with all unsafe code except the pointers of `velark-c`. Depends on nothing |
 | [`velark`](docs/quic.md) | The first library, on QUIC through Quinn, with certificates. It has its own API and cannot talk to the others |
 
-[Framework design](docs/framework.md) · [Protocol](crates/velark-native/docs/protocol.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [MIT license](LICENSE)
+[Framework design](docs/framework.md) · [Hours under load](docs/soak.md) · [Protocol](crates/velark-native/docs/protocol.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [MIT license](LICENSE)

@@ -91,18 +91,37 @@ async fn queued_messages_do_not_make_the_path_look_slow() {
     let at = server.local_addr().unwrap();
     tokio::spawn(async move { while server.recv(|_| {}).await.is_ok() {} });
     let config = Config::new(c, channels());
+    let idle = |client: &mut AsyncSocket, id| {
+        let stats = client.endpoint().stats(id).unwrap();
+        stats.queued_bytes == 0 && stats.bytes_in_flight == 0
+    };
+    // Nothing is on its way during a sleep. So however busy the machine is, no true
+    // measurement of the path is longer than the longest time between two sleeps.
+    let (mut awake, mut longest) = (Instant::now(), Duration::ZERO);
     let connecting = AsyncSocket::connect(any, at, s.public(), config);
     let (mut client, id) = connecting.await.unwrap();
     for _ in 0..10 {
-        client.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        client.queue(id, 1, b"tick").unwrap();
-        while client.endpoint().stats(id).unwrap().queued_bytes > 0 {
+        loop {
+            if idle(&mut client, id) {
+                // Its time must not become the one at which the next message leaves.
+                client.flush().await.unwrap();
+                if idle(&mut client, id) {
+                    break;
+                }
+            }
             client.recv(|_| {}).await.unwrap();
         }
+        longest = longest.max(awake.elapsed());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        awake = Instant::now();
+        client.queue(id, 1, b"tick").unwrap();
     }
+    while !idle(&mut client, id) {
+        client.recv(|_| {}).await.unwrap();
+    }
+    longest = longest.max(awake.elapsed());
     let rtt = client.endpoint().stats(id).unwrap().smoothed_rtt.unwrap();
-    assert!(rtt < Duration::from_millis(40), "{rtt:?}");
+    assert!(rtt <= longest, "{rtt:?}, but awake for {longest:?} at most");
 }
 
 #[tokio::test]

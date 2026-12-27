@@ -54,10 +54,11 @@ pub enum Event {
     /// reported like this, `Disconnected` says it.
     Removed { room: Room, code: u8 },
     /// Client only: we are in a room again that we were in when the session was lost, as
-    /// a new member. `was` is the id it had then. The old `Room` fails with `Gone`.
-    Rejoined { room: Room, was: RoomId },
-    /// Client only: the server did not let us back in, so the room is forgotten.
-    RejoinFailed { was: RoomId, error: JoinError },
+    /// a new member. `was` is the `Room::number` of the old one, which fails with `Gone`.
+    /// Ids are no help here: after two losses in a row two old rooms may have the same.
+    Rejoined { room: Room, was: u64 },
+    /// Client only: the server did not let us back in, so the room of this number is forgotten.
+    RejoinFailed { was: u64, error: JoinError },
     /// A value of a room changed. `None` means that the key was removed.
     State {
         room: Room,

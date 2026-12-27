@@ -17,7 +17,7 @@ fn world(seed: u64, link: Link, limits: Limits) -> World {
     w.nodes[0].hub = Hub::new(Role::Server, &limits);
     w.nodes[1].hub = Hub::new(Role::Client, &limits);
     w.dial(1);
-    assert!(w.run(LONG, |w| w.nodes.iter().all(|n| !n.events.is_empty())));
+    assert!(w.meet(LONG, |w| w.nodes.iter().all(|n| !n.events.is_empty())));
     w.nodes.iter_mut().for_each(|n| n.events.clear());
     w
 }
@@ -127,7 +127,8 @@ fn every_outcome_is_true_under_loss_repeats_and_lost_sessions() {
                 *told.entry(name).or_default() += 1;
             };
         let mut settled = vec![];
-        for step in 0..1500u64 {
+        // The last calls start at 6 s and may take 2 s, so all have ended by 8.5 s.
+        for step in 0..1700u64 {
             let dice = step.wrapping_mul(seed * 2 + 1).wrapping_mul(0x9e37_79b9) >> 7;
             if step % 9 == 0 && step < 1200 {
                 let within = Duration::from_millis([60, 150, 400, 2000][(dice % 4) as usize]);
