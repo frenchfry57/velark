@@ -58,12 +58,18 @@ const PRUNE_EVERY: Duration = Duration::from_millis(100);
 /// most. Nothing is ever waited for.
 const AT_ONCE: usize = 32;
 /// The same for one that is behind, which had at least `AT_ONCE` waiting the last time. The
-/// more it reads, the more shares a datagram: with 32, 256 talking clients were too much,
-/// and with 256, 640 were.
-const BEHIND: usize = 1024;
+/// more it reads, the more shares a datagram: 256 talking clients were too much with 32, 640
+/// with 256, and 896 with 1024.
+const BEHIND: usize = 4096;
 /// And for no longer than this. Where the kernel joins datagrams, one read can bring many,
 /// and what they lead to is held in memory until it is sent.
 const AT_MOST: Duration = Duration::from_millis(5);
+/// Or this many times as long as everything else took since it last read, if that is more.
+/// With many clients, sending takes so long that 5 ms of reading only just keep up with what
+/// arrives meanwhile. What waited in the kernel stayed there, and all voice was 200 ms late.
+const AS_LONG: u32 = 2;
+/// But never longer than this, for nobody hears anything meanwhile.
+const LONGEST: Duration = Duration::from_millis(20);
 /// How long a busy server goes on answering its application before it sends.
 const ATTENTION: Duration = Duration::from_millis(1);
 /// Datagrams are counted over this long to tell whether a server is busy.
@@ -842,6 +848,8 @@ struct Driver {
     restless: bool,
     /// How often to read the next time, `AT_ONCE` or `BEHIND`.
     reads: usize,
+    /// When it last stopped reading.
+    read_at: Instant,
 }
 impl Driver {
     fn new(role: Role, socket: AsyncSocket, hub: Hub) -> Self {
@@ -857,6 +865,7 @@ impl Driver {
             load: Load::new(Instant::now()),
             restless: false,
             reads: AT_ONCE,
+            read_at: Instant::now(),
         }
     }
 
@@ -1077,19 +1086,22 @@ impl Driver {
             hub,
             last_end,
             reads,
+            read_at,
             ..
         } = self;
         let Some(socket) = socket else {
             return Ok(());
         };
         let (mut taken, since) = (0, Instant::now());
+        let most = (since.saturating_duration_since(*read_at) * AS_LONG).clamp(AT_MOST, LONGEST);
         while taken < *reads
-            && since.elapsed() < AT_MOST
+            && since.elapsed() < most
             && socket.try_recv(|event| hear(hub, last_end, event))?
         {
             taken += 1;
         }
         *reads = if taken >= AT_ONCE { BEHIND } else { AT_ONCE };
+        *read_at = Instant::now();
         #[cfg(test)]
         tests::GATHERED.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
         self.unflushed |= taken > 0;
