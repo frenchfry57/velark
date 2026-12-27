@@ -33,7 +33,7 @@ jobs:
         run: |
           lscpu | grep 'Model name'; nproc; uname -r
           for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v latency"; ../latency-$v 20000; done; done
-          for i in 1 2 3; do for v in base new; do echo "## $i $v load"; ../load-$v 8 64 256; done; done
+          for i in 1 2; do for v in base new; do echo "## $i $v load"; ../load-$v 8 64 256; done; done
   phone:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -67,7 +67,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-15-intel]
     name: tests ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
