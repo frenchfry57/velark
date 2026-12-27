@@ -143,7 +143,6 @@ struct Tally {
     vanished: AtomicU64,
     kicked: AtomicU64,
     slept: AtomicU64,
-    refused: AtomicU64,
 }
 struct Shared {
     watch: Watch,
@@ -757,7 +756,7 @@ impl Seat {
             Ok(node) => node,
             Err(e) => {
                 println!("a client could not connect: {e}");
-                shared.tally.refused.fetch_add(1, Relaxed);
+                shared.refused.fetch_add(1, Relaxed);
                 return Ok(None);
             }
         };
@@ -957,7 +956,7 @@ fn main() -> Result<(), Error> {
         t.vanished.load(Relaxed),
         t.kicked.load(Relaxed),
         t.slept.load(Relaxed),
-        t.refused.load(Relaxed),
+        shared.refused.load(Relaxed),
     );
     shared.finish(threads)
 }

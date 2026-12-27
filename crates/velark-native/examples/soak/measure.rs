@@ -174,6 +174,8 @@ pub struct Watch {
     /// Of all messages that arrived.
     pub bytes: AtomicU64,
     pub joined: AtomicU64,
+    /// Dials that led to nothing. Few may, on a machine that others use too.
+    pub refused: AtomicU64,
     /// Nobody may be on, as a round is over.
     pub rest: AtomicBool,
     pub stop: AtomicBool,
@@ -199,6 +201,7 @@ impl Watch {
             rows: rows.into_iter().map(row).collect(),
             bytes: AtomicU64::new(0),
             joined: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
             rest: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             clients_on: AtomicUsize::new(0),
@@ -386,6 +389,10 @@ impl Watch {
             if got == 0 {
                 self.problem(format!("nothing of {} arrived", row.name));
             }
+        }
+        let (joined, refused) = (self.joined.load(Relaxed), self.refused.load(Relaxed));
+        if refused * 100 > joined {
+            self.problem(format!("{refused} dials failed, and {joined} did not"));
         }
         let problems = *lock(&self.problems);
         if problems > 0 {

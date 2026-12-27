@@ -157,7 +157,6 @@ impl Ledger {
 
 #[derive(Default)]
 struct Tally {
-    refused: AtomicU64,
     left: AtomicU64,
     vanished: AtomicU64,
     kicked: AtomicU64,
@@ -537,7 +536,7 @@ impl Life {
         let shared = &self.talk.shared;
         println!("a client could not connect: {e}");
         self.talk.ledger.over(VANISHES, shared.now());
-        shared.tally.refused.fetch_add(1, Relaxed);
+        shared.refused.fetch_add(1, Relaxed);
     }
 }
 
@@ -805,7 +804,7 @@ fn main() -> Result<(), Error> {
         t.vanished.load(Relaxed),
         t.kicked.load(Relaxed),
         t.moved.load(Relaxed),
-        t.refused.load(Relaxed),
+        shared.refused.load(Relaxed),
     );
     shared.finish(threads)
 }
