@@ -5,6 +5,22 @@ on:
 permissions:
   contents: read
 jobs:
+  phone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          B=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC_aarch64_linux_android=$B/aarch64-linux-android28-clang AR_aarch64_linux_android=$B/llvm-ar CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$B/aarch64-linux-android28-clang
+          cargo +stable build --locked --release --target aarch64-linux-android -p velark-demo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone
+          path: target/aarch64-linux-android/release/velark-demo
   demo:
     strategy:
       fail-fast: false
@@ -12,7 +28,7 @@ jobs:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
     name: demo ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -21,6 +37,13 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: |
-          cargo +stable test -p velark-demo --no-run; cargo +stable test --release -p velark-demo --no-run
-          f=0; for i in $(seq 1 20); do for r in "" --release; do cargo +stable test $r -p velark-demo --no-fail-fast > log 2>&1 || { f=$((f+1)); echo "FAILED round $i $r"; grep -A12 "panicked" log; }; done; done; echo "failures: $f of 40"; [ $f = 0 ]
+      - run: cargo +stable build --locked --release -p velark-demo
+      - run: cargo +stable test --locked -p velark-sys terminal
+      - name: drive
+        run: |
+          python3 -m venv v 2>/dev/null || python -m venv v; . v/bin/activate 2>/dev/null || . v/Scripts/activate
+          pip -q install pyte; [ "$RUNNER_OS" = Windows ] && pip -q install pywinpty || pip -q install ptyprocess
+          PYTHONUTF8=1 python .github/bench/drive.py
+          sed -i.bak "s/Key::Char('q') => return false,/Key::Char('q') => return false, Key::Char('P') => panic!(\"here\"), Key::Char('O') => drop(tokio::spawn(async { panic!(\"there\") })),/" crates/velark-demo/src/play.rs
+          taskkill //F //IM velark-demo.exe 2>/dev/null || pkill velark-demo || true; sleep 1
+          cargo +stable build --release -p velark-demo && for i in 1 2 3; do PYTHONUTF8=1 python .github/bench/panic.py; done

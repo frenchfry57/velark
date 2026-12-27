@@ -167,10 +167,8 @@ impl JoinRequest {
         }
     }
 
-    /// Let the peer in. Creates the room if it is the first, and the room ends when the last
-    /// one leaves, together with its state. So compare `Room::number` with that of the room
-    /// before to know when to set the state anew. `Gone` if the request was answered before, or
-    /// the peer has left or has asked again and got in.
+    /// Let the peer in. Creates the room if it is the first. `Gone` if the request was
+    /// answered before, or the peer has left or has asked again and got in.
     pub async fn accept(&self) -> Result<Room, RoomError> {
         Ok(self.admit().await?.0)
     }

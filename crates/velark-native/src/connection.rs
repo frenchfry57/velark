@@ -93,9 +93,6 @@ pub struct Stats {
     pub forged: u64,
     /// Duplicates and packets older than the replay window.
     pub replayed: u64,
-    /// Packets sent that the peer has to acknowledge, unlike those that only acknowledge.
-    /// Of the others nobody learns whether they arrived, so losses are among these.
-    pub packets_tracked: u64,
     pub packets_lost: u64,
     /// Bytes of parity and sums sent to survive loss. Never more than the
     /// other bytes sent plus 256 per data packet.
@@ -787,7 +784,6 @@ impl Connection {
     fn track(&mut self, now: Instant, pn: u64, len: usize, lazy: bool, segments: Segments) {
         let first = self.recovery.in_flight() == 0 || !lazy;
         self.recovery.on_sent(now, pn, len, lazy, segments);
-        self.stats.packets_tracked += 1;
         self.awaiting.get_or_insert(now);
         // With packets in flight already, an earlier deadline is known.
         if first && let Some(at) = self.recovery.deadline() {

@@ -35,8 +35,7 @@ struct Game {
     down: bool,
     link: String,
     repair: String,
-    worst: Duration,
-    typical: Duration,
+    feel: String,
     call: Option<Result<Duration, CallError>>,
     calls: mpsc::UnboundedSender<Result<Duration, CallError>>,
     file: watch::Sender<Option<Transfer>>,
@@ -77,8 +76,7 @@ pub async fn play(
         down: false,
         link: "...".into(),
         repair: "...".into(),
-        worst: Duration::ZERO,
-        typical: Duration::ZERO,
+        feel: "...".into(),
         call: None,
         calls,
         file: watch::channel(None).0,
@@ -244,8 +242,14 @@ impl Game {
         }
         let mut delays = std::mem::take(&mut self.player.delays);
         delays.sort_unstable();
-        self.typical = delays.get(delays.len() / 2).copied().unwrap_or_default();
-        self.worst = delays.last().copied().unwrap_or_default();
+        let ms = |time: Option<&Duration>| time.map_or(0, Duration::as_millis);
+        let (typical, worst) = (ms(delays.get(delays.len() / 2)), ms(delays.last()));
+        let call = match self.call {
+            Some(Ok(time)) => format!("call {} ms", time.as_millis()),
+            Some(Err(_)) => "call failed".into(),
+            None => "...".into(),
+        };
+        self.feel = format!("moves +{typical} ms (worst +{worst}), {call}");
     }
 
     fn view(&mut self) -> View {
@@ -269,7 +273,7 @@ impl Game {
             meters: vec![
                 ("line", self.link.clone()),
                 ("fixed", self.repair.clone()),
-                ("feel", self.feel()),
+                ("feel", self.feel.clone()),
                 ("file", self.progress()),
             ],
             chat: self.chat.clone(),
@@ -288,38 +292,18 @@ impl Game {
             _ => String::new(),
         }
     }
-    fn feel(&self) -> String {
-        let call = match self.call {
-            Some(Ok(time)) => format!("call {} ms", time.as_millis()),
-            Some(Err(_)) => "call failed".into(),
-            None => "...".into(),
-        };
-        let (typical, worst) = (self.typical.as_millis(), self.worst.as_millis());
-        format!("moves +{typical} ms (worst +{worst}), {call}")
-    }
     fn progress(&self) -> String {
-        let mb = |bytes: usize| bytes as f64 / 1e6;
-        match *self.file.borrow() {
-            None => format!("press f to send {:.0} MB", mb(FILE)),
-            Some(Transfer {
-                end: Some(Err(e)), ..
-            }) => format!("failed: {e}"),
-            Some(Transfer { start, sent, end }) => {
-                let time = match end {
-                    Some(Ok(time)) => time,
-                    _ => start.elapsed(),
-                };
-                let speed = 8.0 * mb(sent) / time.as_secs_f64().max(0.1);
-                let word = if end.is_some() { "sent" } else { "of" };
-                match end {
-                    Some(_) => format!("{:.0} MB {word}, {speed:.1} Mbit/s", mb(sent)),
-                    None => format!(
-                        "{:.1} {word} {:.0} MB, {speed:.1} Mbit/s",
-                        mb(sent),
-                        mb(FILE)
-                    ),
-                }
-            }
-        }
+        let whole = FILE / 1_000_000;
+        let Some(Transfer { start, sent, end }) = *self.file.borrow() else {
+            return format!("press f to send {whole} MB");
+        };
+        let time = match end {
+            Some(Ok(time)) => time,
+            Some(Err(error)) => return format!("failed: {error}"),
+            None => start.elapsed(),
+        };
+        let mb = sent as f64 / 1e6;
+        let speed = 8.0 * mb / time.as_secs_f64().max(0.1);
+        format!("{mb:.1} of {whole} MB, {speed:.1} Mbit/s")
     }
 }

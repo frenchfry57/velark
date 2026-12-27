@@ -101,4 +101,4 @@ What it leaves out:
 * **Everybody with the line gets in.** To admit only some, give `Node::listen` their keys.
 * A player has a new key each time, so points last through a lost connection but not through a new start. `stored_identity` would keep the key.
 
-It needs no packages but Tokio, which `velark-kit` uses as well. CI tests it on Linux, macOS and Windows. The game itself was played by a script on all three, and by hand on none of them.
+It needs no packages but Tokio, which `velark-kit` uses as well. CI tests it on Linux, macOS and Windows. The game itself was played by a script on all three and on an Android phone in Termux, which has to be Android 9 or later.

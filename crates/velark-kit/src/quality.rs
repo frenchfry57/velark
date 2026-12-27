@@ -29,9 +29,8 @@ pub struct Quality {
     pub round_trip: Duration,
     /// How much the round trip changes from one moment to the next.
     pub variation: Duration,
-    /// Of the packets that this side sent in the last five seconds, and that the peer has to
-    /// acknowledge, how many in a thousand were lost. A side that sends little learns little
-    /// from this.
+    /// Of the packets that this side sent in the last five seconds, how many in a thousand
+    /// were lost. A side that sends little learns little from this.
     pub loss: u16,
     /// Messages that this side gave up in the last five seconds, because the way did not
     /// take them in time.
@@ -72,8 +71,7 @@ fn judge(q: &Quality, percent: u64) -> Grade {
 
 #[derive(Default)]
 pub(crate) struct Meter {
-    /// Packets that can be found lost, those that were, and messages dropped, at each of the
-    /// last samples.
+    /// Packets sent, lost and messages dropped, at each of the last samples.
     history: VecDeque<(u64, u64, u64)>,
     now: Quality,
     /// Samples in a row that disagree with the grade, and the least bad of them.
@@ -96,7 +94,7 @@ impl Meter {
             self.now.round_trip = rtt;
         }
         self.history.push_back((
-            stats.packets_tracked,
+            stats.packets_sent,
             stats.packets_lost,
             stats.messages_dropped,
         ));
@@ -104,7 +102,7 @@ impl Meter {
             self.history.pop_front();
         }
         let &(sent, lost, dropped) = self.history.front()?;
-        let sent = stats.packets_tracked.saturating_sub(sent);
+        let sent = stats.packets_sent.saturating_sub(sent);
         let lost = stats.packets_lost.saturating_sub(lost);
         self.now.loss = match sent {
             ENOUGH.. => (lost.saturating_mul(1000) / sent).min(1000) as u16,
@@ -258,7 +256,7 @@ mod tests {
             let mut said = vec![];
             for _ in 0..samples {
                 self.stats.smoothed_rtt = Some(Duration::from_millis(rtt));
-                self.stats.packets_tracked += 100;
+                self.stats.packets_sent += 100;
                 self.stats.packets_lost += loss;
                 said.extend(self.meter.sample(&self.stats).map(|q| q.grade));
             }
