@@ -163,7 +163,7 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::noise::hex;
+    use crate::noise::{fields, hex};
     use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 
     /// RFC 8439, section 2.8.2.
@@ -283,5 +283,24 @@ mod tests {
         assert!(!open(&key, &nonce, b"abouT", &mut data, &tag));
         assert!(open(&key, &nonce, b"about", &mut data, &tag));
         assert_eq!(&data, b"a secret");
+    }
+
+    /// Among them numbers at the limits of the authenticator, and wrong tags.
+    #[test]
+    fn matches_wycheproof() {
+        let file = include_str!("vectors/chacha20poly1305.txt");
+        for line in file.lines().filter(|l| !l.starts_with('#')) {
+            let [key, nonce, aad, text, sealed, tag, result] = fields(line);
+            let (key, nonce) = (hex(key).try_into().unwrap(), hex(nonce).try_into().unwrap());
+            let (aad, text, sealed) = (hex(aad), hex(text), hex(sealed));
+            let tag = hex(tag).try_into().unwrap();
+            let (mut data, good) = (sealed.clone(), result == "valid");
+            assert_eq!(open(&key, &nonce, &aad, &mut data, &tag), good, "{line}");
+            assert_eq!(data, if good { &text[..] } else { &sealed }, "{line}");
+            if good {
+                assert_eq!(seal(&key, &nonce, &aad, &mut data), tag, "{line}");
+                assert_eq!(data, sealed, "{line}");
+            }
+        }
     }
 }

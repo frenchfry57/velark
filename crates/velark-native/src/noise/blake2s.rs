@@ -110,7 +110,7 @@ pub fn hkdf(chain: &[u8; 32], input: &[u8]) -> [Zeroizing<[u8; 32]>; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::noise::hex;
+    use crate::noise::{fields, hex};
 
     #[test]
     fn matches_published_hashes() {
@@ -127,7 +127,7 @@ mod tests {
             assert_eq!(hash(&[input.as_bytes()])[..], hex(want));
         }
     }
-    /// The self test of RFC 7693, appendix E, without its keyed half.
+    /// Lengths around those of a block, in one piece and in several.
     #[test]
     fn length_and_split_of_the_input_are_handled() {
         let data: Vec<u8> = (0..300).map(|i| (i * 7) as u8).collect();
@@ -137,6 +137,18 @@ mod tests {
                 assert_eq!(hash(&[&data[..cut], &[], &data[cut..n]]), whole);
             }
             assert!(n == 0 || hash(&[&data[..n - 1]]) != whole);
+        }
+    }
+
+    /// Each input is the numbers from 0 up to its length.
+    #[test]
+    fn matches_the_vectors_of_the_authors() {
+        let input: Vec<u8> = (0..=255).collect();
+        let file = include_str!("vectors/blake2s.txt");
+        for line in file.lines().filter(|l| !l.starts_with('#')) {
+            let [length, want] = fields(line);
+            let length: usize = length.parse().unwrap();
+            assert_eq!(hash(&[&input[..length]])[..], hex(want), "{length}");
         }
     }
 }
