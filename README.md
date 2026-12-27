@@ -17,6 +17,7 @@ Each kind of data gets the delivery it needs. A player position only matters whi
 | [`velark-direct`](crates/velark-direct/README.md) | – | Finds a direct path between two devices behind home routers, for `velark-kit`. Tried behind Linux routers in CI, not yet in real homes |
 | [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet, KCP and plain UDP |
 | [`velark-probe`](crates/velark-probe/README.md) | `velark-native` | Measures the connection between two real devices, next to plain UDP |
+| [`velark-demo`](crates/velark-demo/README.md) | `velark-kit` | A small arena in the terminal that shows it all in a minute, and a program to start from |
 | `velark-portmap` | – | Asks the home router to forward a UDP port. Not yet tried on a real router |
 | `velark-sys` | – | The system calls and the encryption of `velark-native`, and all unsafe code of the workspace except the pointers of `velark-c`. Depends on nothing |
 

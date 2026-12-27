@@ -144,16 +144,17 @@ fn agree(bots: &[Report]) -> bool {
         let own = bot.me.and_then(|me| bot.facts.players.get(&me));
         own.is_some_and(|(_, score)| *score >= bot.won)
     };
-    bots.iter().all(up_to_date) && all(&|a, b| {
-        let Some(them) = b.me else { return false };
-        let heard = a
-            .heard
-            .get(&them)
-            .map_or(0, |lines| lines.last().map_or(0, |n| n + 1));
-        // On the wire a place is rounded.
-        let near = |s: &Spot| (s.x - b.at.x).abs() < 0.01 && (s.y - b.at.y).abs() < 0.01;
-        a.facts == b.facts && heard == b.said && a.seen.get(&them).is_some_and(near)
-    })
+    bots.iter().all(up_to_date)
+        && all(&|a, b| {
+            let Some(them) = b.me else { return false };
+            let heard = a
+                .heard
+                .get(&them)
+                .map_or(0, |lines| lines.last().map_or(0, |n| n + 1));
+            // On the wire a place is rounded.
+            let near = |s: &Spot| (s.x - b.at.x).abs() < 0.01 && (s.y - b.at.y).abs() < 0.01;
+            a.facts == b.facts && heard == b.said && a.seen.get(&them).is_some_and(near)
+        })
 }
 
 async fn play(

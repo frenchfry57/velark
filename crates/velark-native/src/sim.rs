@@ -769,6 +769,28 @@ fn stats_describe_the_path() {
 }
 
 #[test]
+fn loss_is_known_by_who_mostly_listens() {
+    let link = Link {
+        loss: Loss::Random(20.0),
+        ..Link::clean(30 * MS)
+    };
+    let mut net = Net::new(&[ChannelConfig::reliable(1)], link, 1);
+    for i in 0..4000 {
+        net.send(0, 1, &numbered(i, 900));
+        if i % 4 == 0 {
+            net.send(1, 1, &numbered(i / 4, 40));
+        }
+        net.run_for(5 * MS);
+    }
+    let stats = net.conn(1).stats();
+    let share = |of: u64| stats.packets_lost as f64 / of as f64;
+    // Its many acknowledgements can be lost, but nobody notices.
+    assert!(share(stats.packets_sent) < 0.15, "{stats:?}");
+    let loss = share(stats.packets_tracked);
+    assert!((0.17..0.23).contains(&loss), "{loss} {stats:?}");
+}
+
+#[test]
 fn a_new_network_does_not_inherit_the_redundancy_of_the_old_one() {
     let lossy = Link {
         loss: Loss::Random(20.0),

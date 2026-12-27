@@ -23,6 +23,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - run: cargo +stable clippy -p velark-demo -p velark-sys --all-targets -- -D warnings
         if: "!cancelled()"
+      - run: cargo +stable doc -p velark-demo -p velark-kit -p velark-sys --no-deps
+        env: { RUSTDOCFLAGS: -D warnings }
+      - run: cargo +stable test -p velark-native -p velark-kit --lib -- loss_is_known quality
       - run: cargo +stable build --release -p velark-demo
         if: "!cancelled()"
       - run: for i in 1 2 3 4 5; do cargo +stable test --release -p velark-demo --no-fail-fast -- --nocapture || exit 1; done
@@ -43,4 +46,5 @@ jobs:
           pip -q install pyte; [ "$RUNNER_OS" = Windows ] && pip -q install pywinpty || pip -q install ptyprocess
           PYTHONUTF8=1 python .github/bench/drive.py
           sed -i.bak "s/Key::Char('q') => return false,/Key::Char('q') => return false, Key::Char('P') => panic!(\"here\"), Key::Char('O') => drop(tokio::spawn(async { panic!(\"there\") })),/" crates/velark-demo/src/play.rs
+          taskkill //F //IM velark-demo.exe 2>/dev/null || pkill velark-demo || true; sleep 1
           cargo +stable build --release -p velark-demo && PYTHONUTF8=1 python .github/bench/panic.py

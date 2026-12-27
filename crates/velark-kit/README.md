@@ -51,6 +51,11 @@ guest.close().await;
 
 `StreamKind::Data` hands over every piece as soon as it arrives, up to 16 KiB less 21 bytes. A piece may be missing or come after a later one; `Frame::number` tells the order. `open_stream` fails with `Unsupported` if the server is older than this, and members with an older version do not hear of the stream.
 
+Two things that are easy to miss:
+
+* **A room ends when the last member leaves, and its state with it.** The next one to join makes a new room without any values. A server that keeps them for longer sets them again when `Room::number` has changed.
+* **The application of the server does not see the frames of streams**, which it only passes on. What it has to check, such as a move in a game with something at stake, goes with `room.send` or `node.call`.
+
 ## Video and how good the connection is
 
 ```rust,no_run

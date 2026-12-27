@@ -33,6 +33,6 @@ for key in "PO":
     if win:
         t = Term([exe, "try"])
     else:
-        t = Term(["sh", "-c", "stty -a > a.txt; " + exe + " try; stty -a > b.txt; cmp a.txt b.txt && echo SAME"])
+        t = Term(["sh", "-c", "stty -a > a.txt; " + exe + " try; stty -a > b.txt; diff a.txt b.txt && echo SAME"])
     time.sleep(3); t.p.write(key); time.sleep(3)
     print("panic", key, "alive:", t.p.isalive()); t.show("after")

@@ -12,7 +12,7 @@ use std::{
     net::SocketAddr,
     time::{Duration, Instant},
 };
-use velark_kit::{Event, Identity, Limits, Node, PublicKey};
+use velark_kit::{Event, Identity, Limits, Node, PublicKey, key_from_text, key_to_text};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(10);
@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["server", addr] => server(addr.parse()?).await,
-        ["client", addr, key] => client(addr.parse()?, from_hex(key).ok_or("bad key")?).await,
+        ["client", addr, key] => client(addr.parse()?, key_from_text(key).ok_or("bad key")?).await,
         _ => Err("meet server <ip:port> | meet client <ip:port> <key>".into()),
     }
 }
@@ -33,7 +33,7 @@ async fn server(addr: SocketAddr) -> Result<()> {
     let identity = Identity::generate()?;
     let mut limits = Limits::default();
     limits.strangers = 16;
-    println!("key {}", hex(&identity.public()));
+    println!("key {}", key_to_text(&identity.public()));
     let mut node = Node::listen(addr, identity, [], limits).await?;
     let mut waiting = None;
     loop {
@@ -108,13 +108,4 @@ async fn talk(mut node: Node, hosts: bool) -> Result<()> {
     println!("fastest answer {} us", fastest.as_micros());
     node.close().await;
     Ok(())
-}
-
-fn hex(key: &PublicKey) -> String {
-    key.iter().map(|b| format!("{b:02x}")).collect()
-}
-fn from_hex(text: &str) -> Option<PublicKey> {
-    let byte = |i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok();
-    let bytes: Option<Vec<u8>> = (0..text.len()).step_by(2).map(byte).collect();
-    bytes?.try_into().ok()
 }
