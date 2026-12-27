@@ -1,0 +1,44 @@
+name: Soak verify
+on:
+  push:
+    branches: [bench/soak-verify]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup toolchain install 1.89 --profile minimal && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        if: "!cancelled()"
+      - run: cargo +1.89 check --locked -p velark-native -p velark-kit --all-targets
+        if: "!cancelled()"
+      - run: cargo test --locked -p velark-kit --lib
+        if: "!cancelled()"
+      - run: cargo package --locked --allow-dirty --no-verify -p velark-kit -l | grep -c soak && exit 1 || true
+        if: "!cancelled()"
+      - run: |
+          cargo build --locked --release -p velark-native -p velark-kit --example soak
+          for p in native kit; do echo; done; ls target/release/examples | head -30
+        if: "!cancelled()"
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, first: 20000000 }
+          - { os: ubuntu-24.04-arm, first: 30000000 }
+    name: fuzz ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: lscpu | grep 'Model name'; date -u; crates/velark-kit/tests/fuzz.sh 9000 ${{ matrix.first }}
