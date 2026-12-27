@@ -24,6 +24,8 @@ extern "C" {
 #define VELARK_ABI 1
 
 #define VELARK_KEY_BYTES 32
+#define VELARK_TOKEN_BYTES 36
+#define VELARK_EARLY_BYTES 1000 /* the longest message for velark_connect_early */
 
 /* ---- errors ---- */
 #define VELARK_ERROR_ARGUMENT (-1)        /* a null pointer or a value outside its range */
@@ -56,6 +58,7 @@ extern "C" {
 #define VELARK_CHANNEL_WINDOW 5      /* reliable segments on the way, 1 to 2048. 128 */
 #define VELARK_CHANNEL_ORDERED 6     /* 0 lets reliable messages overtake each other. 1 */
 #define VELARK_CHANNEL_REPAIR 7      /* 0 turns repair of unreliable messages off. 1 */
+#define VELARK_CHANNEL_EARLY 8       /* 1 allows velark_connect_early, on both ends. 0 */
 
 /* ---- settings of a socket ---- */
 #define VELARK_MAX_SESSIONS 1           /* 1 to 65535. 1024 */
@@ -141,6 +144,23 @@ int32_t velark_listen(const velark_config *config, const char *local, velark_soc
  * VELARK_EVENT_CONNECTED or VELARK_EVENT_CLOSED. A null `local` takes any address and port. */
 int32_t velark_connect(const velark_config *config, const char *local, const char *remote,
                        const uint8_t key[VELARK_KEY_BYTES], velark_socket **socket, uint32_t *session);
+/* The same, faster for those who were here before. The message travels with the handshake. With a
+ * `token` of an earlier session its answer is back after one round trip and not two. Without one
+ * (null) the server first checks our address, so nothing is saved yet, but the session gets a
+ * token for the next time. Null `data` sends no message.
+ *
+ * CAREFUL: such a message is protected by the key of the server alone. Whoever steals that key
+ * can read it later, and can make up such messages from anybody. Do not put secrets in it. It
+ * arrives once at most, like any other. A server that does not allow it gets it as an ordinary
+ * message once the session is up. */
+int32_t velark_connect_early(const velark_config *config, const char *local, const char *remote,
+                             const uint8_t key[VELARK_KEY_BYTES], const uint8_t *token,
+                             uint32_t channel, const void *data, size_t len,
+                             velark_socket **socket, uint32_t *session);
+/* Write a token that makes the next velark_connect_early to this server faster. It works once,
+ * from the same IP address, for up to an hour, until the server restarts. Only sessions made by
+ * velark_connect_early have one, once connected. Otherwise VELARK_ERROR_NOT_CONNECTED. */
+int32_t velark_resume_token(velark_socket *socket, uint32_t session, uint8_t token[VELARK_TOKEN_BYTES]);
 /* Close the socket. The peers are not told, so call velark_close first. */
 void velark_free(velark_socket *socket);
 

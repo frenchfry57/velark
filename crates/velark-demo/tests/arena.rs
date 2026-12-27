@@ -17,6 +17,7 @@ async fn play(bots: usize, weather: Option<Weather>) -> Reports {
         time: Some(Duration::from_secs(6)),
         talk: Duration::from_millis(250),
         weather,
+        file: false,
     };
     let reports = run(host.invite, plan).await.unwrap();
     host.stop().await.unwrap();

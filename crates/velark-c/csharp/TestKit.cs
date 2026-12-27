@@ -1,0 +1,170 @@
+// A server and two clients with a room, its state, a stream and calls. Test.cs starts it.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using Velark;
+using Velark.Kit;
+
+static class TestKit
+{
+    static readonly byte[] buffer = new byte[4];
+    static readonly Dictionary<Node, List<NodeEvent>> passed = new Dictionary<Node, List<NodeEvent>>();
+
+    /// The next event of this kind. Others stay for later.
+    static NodeEvent Wait(Node node, NodeEventKind kind)
+    {
+        List<NodeEvent> waiting;
+        if (!passed.TryGetValue(node, out waiting)) passed[node] = waiting = new List<NodeEvent>();
+        Stopwatch clock = Stopwatch.StartNew();
+        while (true)
+        {
+            int at = waiting.FindIndex(e => e.Kind == kind);
+            if (at >= 0)
+            {
+                NodeEvent found = waiting[at];
+                waiting.RemoveAt(at);
+                return found;
+            }
+            Test.Must(clock.Elapsed.TotalSeconds < 10,
+                      kind + ", but " + string.Join(", ", waiting.Select(e => e.Kind.ToString()).ToArray()));
+            NodeEvent next;
+            // What fits is in the buffer. The rest and what comes without one is the same.
+            if (!node.Next(buffer, out next, 100)) continue;
+            if (next.Data == buffer) next.Data = buffer.Take(next.Length).ToArray();
+            waiting.Add(next);
+        }
+    }
+    static byte[] Bytes(string text) { return Encoding.UTF8.GetBytes(text); }
+    static string Text(NodeEvent e) { return Encoding.UTF8.GetString(e.Data); }
+
+    static Node Client(Node server, Keys host)
+    {
+        Keys keys = Keys.Generate();
+        using (NodeConfig config = new NodeConfig(keys))
+        {
+            Node client = Node.Connect(config, server.LocalAddress, host.Public);
+            Test.Must(Wait(client, NodeEventKind.Connected).Key.SequenceEqual(host.Public), "the server");
+            Test.Must(Wait(server, NodeEventKind.Connected).Key.SequenceEqual(keys.Public), "the client");
+            return client;
+        }
+    }
+    static ulong Enter(Node server, Node client, out ulong there, out uint member)
+    {
+        uint request = client.Join("hall \u00e9", Bytes("let me in"));
+        NodeEvent asked = Wait(server, NodeEventKind.JoinRequest);
+        Test.Must(asked.Name == "hall \u00e9" && Text(asked) == "let me in" && asked.Key.Length == 32, "the request");
+        ulong room = server.Admit(asked.Request, out member);
+        NodeEvent joined = Wait(client, NodeEventKind.Joined);
+        Test.Must(joined.Request == request && joined.Member == member, "joined");
+        there = joined.Room;
+        return room;
+    }
+
+    public static void Run(string header)
+    {
+        Numbers(File.ReadAllText(header));
+        Keys host = Keys.Generate();
+        using (NodeConfig config = new NodeConfig(host).Set(NodeSetting.Strangers, 4))
+        using (Node server = Node.Listen(config, "127.0.0.1:0"))
+        using (Node a = Client(server, host), b = Client(server, host))
+        {
+            Rooms(server, a, b);
+            Calls(server, a);
+
+            Test.Must(Test.Fails(delegate { a.Refuse(99); }) == Error.Gone, "no such call");
+            a.Send(5, Bytes("no such room"));
+            NodeEvent failed = Wait(a, NodeEventKind.Failed);
+            Test.Must(failed.Room == 5 && failed.Error == Error.Gone, "no such room");
+            b.Dispose();
+            try { b.Join("closed"); Test.Must(false, "closed"); } catch (ObjectDisposedException) { }
+        }
+        Console.WriteLine("C#: rooms, state, calls and streams work");
+    }
+
+    static void Rooms(Node server, Node a, Node b)
+    {
+        ulong atA, atB;
+        uint whoA, whoB;
+        ulong room = Enter(server, a, out atA, out whoA);
+        server.Set(room, 7, Bytes("red"));
+        Enter(server, b, out atB, out whoB);
+        foreach (Node client in new[] { a, b })
+        {
+            NodeEvent state = Wait(client, NodeEventKind.State);
+            Test.Must(state.Item == 7 && Text(state) == "red" && state.Value == 0, "the state");
+        }
+        server.Remove(room, 7);
+        Test.Must(Wait(a, NodeEventKind.State).Value == 1, "removed");
+        Test.Must(b.Members(atB).OrderBy(m => m).SequenceEqual(new[] { whoA, whoB }.OrderBy(m => m)), "members");
+
+        a.Send(atA, Bytes("\0hi"));
+        NodeEvent said = Wait(server, NodeEventKind.Message);
+        Test.Must(said.Room == room && said.Member == whoA && Text(said) == "\0hi", "to the server");
+        server.SendToOthers(room, whoA, said.Data);
+        server.SendTo(room, whoB, new byte[0]);
+        server.Send(room, Bytes("all"));
+        foreach (string expected in new[] { "\0hi", "", "all" })
+        {
+            NodeEvent heard = Wait(b, NodeEventKind.Message);
+            uint from = expected == "\0hi" ? whoA : Node.Server;
+            Test.Must(Text(heard) == expected && heard.Member == from, "to the others: " + expected);
+        }
+
+        uint stream = a.OpenStream(atA, StreamKind.Data);
+        Test.Must(a.Push(stream, 1500000, Bytes("x=1")), "room for a frame");
+        NodeEvent frame = Wait(b, NodeEventKind.Stream);
+        Test.Must(frame.Member == whoA && frame.Value == 1500000 && Text(frame) == "x=1"
+                  && frame.StreamKind == StreamKind.Data, "the frame");
+        a.CloseStream(stream);
+        Wait(b, NodeEventKind.StreamClosed);
+
+        b.Leave(atB);
+        Test.Must(Wait(server, NodeEventKind.MemberLeft).Member == whoB, "b left");
+        server.Kick(room, whoA, 9);
+        Test.Must(Wait(a, NodeEventKind.Removed).Code == 9, "a was put out");
+    }
+
+    static void Calls(Node server, Node client)
+    {
+        uint request = client.Call(3, Bytes("what?"));
+        NodeEvent call = Wait(server, NodeEventKind.Call);
+        Test.Must(call.Method == 3 && Text(call) == "what?", "the question");
+        server.Answer(call.Request, Bytes("that"));
+        NodeEvent answer = Wait(client, NodeEventKind.Answer);
+        Test.Must(answer.Request == request && Text(answer) == "that", "the answer");
+
+        request = server.Call(4, new byte[0], 5000, call.Peer);
+        client.Refuse(Wait(client, NodeEventKind.Call).Request, 500);
+        NodeEvent failed = Wait(server, NodeEventKind.CallFailed);
+        Test.Must(failed.Request == request && failed.Code == 500 && failed.Error == Error.Refused, "refused");
+    }
+
+    /// Every number here is that of the header, and none is missing.
+    static void Numbers(string header)
+    {
+        Same<NodeEventKind>(header, "KIT_", 0);
+        Same<NodeSetting>(header, "NODE_", 0);
+        Same<StreamKind>(header, "STREAM_", 0);
+        Same<Frame>(header, "FRAME_", 0);
+        Same<EndReason>(header, "REASON_", 1);
+        // Two pointers and two sizes are shorter where a pointer has 4 bytes.
+        int size = Marshal.SizeOf(typeof(NativeKit.RawEvent));
+        Test.Must(size == 104 + 4 * IntPtr.Size, "the size of an event, not " + size);
+    }
+    static void Same<T>(string header, string prefix, int ours)
+    {
+        MatchCollection lines = Regex.Matches(header, @"^#define VELARK_" + prefix + @"(\w+) (\d+)", RegexOptions.Multiline);
+        foreach (Match line in lines)
+        {
+            string name = line.Groups[1].Value;
+            object value = Enum.Parse(typeof(T), name.Replace("_", ""), true);
+            Test.Must(Convert.ToUInt32(value) == uint.Parse(line.Groups[2].Value), prefix + name);
+        }
+        Test.Must(lines.Count > 0 && lines.Count + ours == Enum.GetNames(typeof(T)).Length, "all of " + prefix);
+    }
+}

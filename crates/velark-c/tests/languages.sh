@@ -13,7 +13,7 @@ Darwin) library=libvelark_c.dylib ;;
 Linux) library=libvelark_c.so ;;
 *) library=velark_c.dll ;;
 esac
-cp "$built/$library" "$work"
+cp "$built/$library" "$crate/include/velark_kit.h" "$work"
 cd "$work"
 export LD_LIBRARY_PATH=$work DYLD_LIBRARY_PATH=$work
 strict=(-Wall -Wextra -Wpedantic -Werror "-I$crate/include")
@@ -43,8 +43,8 @@ echo "== C#"
 framework=/c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe
 if [ -x "$framework" ]; then
     cp "$crate"/csharp/*.cs .
-    MSYS2_ARG_CONV_EXCL='*' "$framework" /nologo /warnaserror /platform:x64 /out:test.exe Velark.cs Test.cs
-    ./test.exe
+    MSYS2_ARG_CONV_EXCL='*' "$framework" /nologo /warnaserror /platform:x64 /out:test.exe Velark.cs VelarkKit.cs Test.cs TestKit.cs
+    ./test.exe velark_kit.h
 elif command -v dotnet > /dev/null; then
     cp "$crate"/csharp/*.cs .
     version=$(dotnet --version | cut -d. -f1)
@@ -57,7 +57,7 @@ elif command -v dotnet > /dev/null; then
   </PropertyGroup>
 </Project>
 XML
-    dotnet run --project test.csproj
+    dotnet run --project test.csproj -- velark_kit.h
 else
     echo "no compiler"
 fi

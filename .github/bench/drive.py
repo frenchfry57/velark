@@ -48,6 +48,5 @@ if not win:
     print("alive after TERM:", t.p.isalive(), "end of output:", repr(t.raw[-60:]))
     sh = Term(["sh", "-c", "stty -a > a.txt; " + exe + " try; stty -a > b.txt; cmp a.txt b.txt && echo SAME"])
     time.sleep(3); sh.p.write("q"); time.sleep(3); print("stty after q:", repr(sh.raw[-60:]))
-    sh = Term(["bash", "-c", "stty -a > a.txt; " + exe + " try & P=$!; fg 2>/dev/null; stty -a > b.txt"])
 else:
     t.p.write("q"); time.sleep(2); print("alive after q:", t.p.isalive())

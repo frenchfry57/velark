@@ -278,6 +278,17 @@ impl Socket {
     ) -> io::Result<(Self, ConnId)> {
         Self::begin(local, remote, peer, config, None)
     }
+    /// The same with fewer round trips, see [`Endpoint::connect_early`].
+    pub fn dial_early(
+        local: SocketAddr,
+        remote: SocketAddr,
+        peer: PublicKey,
+        config: Config,
+        token: Option<ResumeToken>,
+        early: Option<(u8, &[u8])>,
+    ) -> io::Result<(Self, ConnId)> {
+        Self::begin(local, remote, peer, config, Some((token, early)))
+    }
     fn begin(
         local: SocketAddr,
         remote: SocketAddr,

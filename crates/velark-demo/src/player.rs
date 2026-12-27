@@ -11,7 +11,7 @@ use std::{
     net::SocketAddr,
     time::{Duration, Instant},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 use velark_kit::{
     CallError, Error, Event, Identity, Limits, MemberId, Node, PipeError, PipeWriter, Quality,
     Reason, Room, Stats, Stream, StreamKind,
@@ -208,4 +208,43 @@ impl Player {
     pub async fn leave(self) {
         self.node.close().await;
     }
+}
+
+/// The big file, in bytes.
+pub const FILE: usize = 20_000_000;
+const CHUNK: usize = 64 * 1024;
+
+/// How the big file is doing.
+#[derive(Clone, Copy, Debug)]
+pub struct Transfer {
+    pub start: Instant,
+    pub sent: usize,
+    /// How long it took, or why it failed.
+    pub end: Option<Result<Duration, PipeError>>,
+}
+
+/// Send the big file through what `Player::pipe` gave. This runs beside the game, which
+/// should not notice it.
+pub async fn send_file(
+    pipe: impl Future<Output = Result<PipeWriter, PipeError>>,
+    tell: watch::Sender<Option<Transfer>>,
+) {
+    let start = Instant::now();
+    let mut sent = 0;
+    let result = async {
+        let mut pipe = pipe.await?;
+        let chunk = vec![0x5a; CHUNK];
+        while sent < FILE {
+            let n = CHUNK.min(FILE - sent);
+            // Waits while the network is slower.
+            pipe.write(&chunk[..n]).await?;
+            sent += n;
+            let end = None;
+            tell.send_replace(Some(Transfer { start, sent, end }));
+        }
+        // The server has read all of it.
+        pipe.finish().await
+    };
+    let end = Some(result.await.map(|()| start.elapsed()));
+    tell.send_replace(Some(Transfer { start, sent, end }));
 }

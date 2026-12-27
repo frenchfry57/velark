@@ -28,6 +28,7 @@ Usage:
   --name <you>      your name, for try and join
   --key <file>      keep the key of the host there, so that its line stays the same
   --seconds <n>     how long the bots play, 10 by default
+  --file            one of the bots sends big files meanwhile
 
 A bad line on this computer, for try, join and bots. In the game, b turns it on and off:
   --loss <percent>  --delay <ms, each way>  --jitter <ms>  --rate <Mbit/s>";
@@ -38,6 +39,7 @@ struct Args {
     name: Option<String>,
     key: Option<String>,
     seconds: Option<u64>,
+    file: bool,
     /// Present if one of its options was given.
     weather: Option<Weather>,
 }
@@ -53,6 +55,10 @@ impl Args {
             if word == "--help" {
                 args.words = vec![];
                 return Ok(args);
+            }
+            if word == "--file" {
+                args.file = true;
+                continue;
             }
             let value = words.next().ok_or(format!("{word} needs a value"))?;
             let number = || {
@@ -125,6 +131,7 @@ async fn run() -> Result<(), Failure> {
                 time: Some(Duration::from_secs(args.seconds.unwrap_or(10))),
                 talk: Duration::from_secs(1),
                 weather: args.weather,
+                file: args.file,
             };
             println!("{}", bots::run(invite.parse()?, plan).await?);
             Ok(())
@@ -150,6 +157,7 @@ async fn try_it(args: &Args) -> Result<(), Failure> {
         time: None,
         talk: Duration::from_secs(12),
         weather: None,
+        file: false,
     };
     let invite = host.invite;
     let company = tokio::spawn(async move { drop(bots::run(invite, plan).await) });

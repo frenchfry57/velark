@@ -21,7 +21,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     time::Duration,
 };
-use velark_native::{ChannelConfig, Config, Identity, PublicKey};
+use velark_native::{ChannelConfig, Config, Identity, PublicKey, ResumeToken};
 
 type Failure = i32;
 type Outcome<T = ()> = Result<T, Failure>;
@@ -258,6 +258,7 @@ pub unsafe extern "C" fn velark_config_channel_set(
             VELARK_CHANNEL_WINDOW => c.window = small(value)?,
             VELARK_CHANNEL_ORDERED => c.ordered = switch(value)?,
             VELARK_CHANNEL_REPAIR => c.repair = switch(value)?,
+            VELARK_CHANNEL_EARLY => c.early = switch(value)?,
             _ => return Err(VELARK_ERROR_ARGUMENT),
         }
         Ok(())
@@ -337,17 +338,76 @@ pub unsafe extern "C" fn velark_connect(
         // SAFETY: the caller gives a config that nobody changes meanwhile, a string and
         // 32 bytes.
         let (config, remote, key) = unsafe { (read(config)?, address(remote)?, read(key)?) };
-        let local = match local.is_null() {
-            true if remote.is_ipv4() => ([0; 4], 0).into(),
-            true => ([0; 16], 0).into(),
-            // SAFETY: not null, so it is a string.
-            false => unsafe { address(local) }?,
-        };
+        // SAFETY: the caller gives null or a string.
+        let local = unsafe { local_for(local, remote) }?;
         let (opened, id) = Socket::dial(local, remote, *key, config.clone())?;
         // SAFETY: the caller gives room for a number and a pointer.
         unsafe {
             write(session, id)?;
             write(socket, Box::into_raw(Box::new(opened)))
+        }
+    })
+}
+/// # Safety
+/// `local` is null or a string that ends in 0.
+unsafe fn local_for(local: *const c_char, remote: SocketAddr) -> Outcome<SocketAddr> {
+    match local.is_null() {
+        true if remote.is_ipv4() => Ok(([0; 4], 0).into()),
+        true => Ok(([0; 16], 0).into()),
+        // SAFETY: as the caller promises.
+        false => unsafe { address(local) },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_connect_early(
+    config: *const Config,
+    local: *const c_char,
+    remote: *const c_char,
+    key: *const PublicKey,
+    token: *const [u8; VELARK_TOKEN_BYTES],
+    channel: u32,
+    data: *const c_void,
+    len: usize,
+    socket: *mut *mut Socket,
+    session: *mut u32,
+) -> i32 {
+    done(|| {
+        if socket.is_null() || session.is_null() {
+            return Err(VELARK_ERROR_ARGUMENT);
+        }
+        // SAFETY: the caller gives a config that nobody changes meanwhile, a string and
+        // 32 bytes.
+        let (config, remote, key) = unsafe { (read(config)?, address(remote)?, read(key)?) };
+        // SAFETY: the caller gives null or a string.
+        let local = unsafe { local_for(local, remote) }?;
+        // SAFETY: the caller gives null or a token.
+        let token = unsafe { token.as_ref() }.map(|t| ResumeToken::from_bytes(*t));
+        // SAFETY: the caller gives `len` bytes that nobody changes meanwhile.
+        let message = unsafe { bytes(data, len) }?;
+        let channel = byte(channel).map_err(|_| VELARK_ERROR_UNKNOWN_CHANNEL)?;
+        let message = (!data.is_null()).then_some((channel, message));
+        let dialed = Socket::dial_early(local, remote, *key, config.clone(), token, message);
+        let (opened, id) = dialed?;
+        // SAFETY: the caller gives room for a number and a pointer.
+        unsafe {
+            write(session, id)?;
+            write(socket, Box::into_raw(Box::new(opened)))
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_resume_token(
+    socket: *mut Socket,
+    session: u32,
+    token: *mut [u8; VELARK_TOKEN_BYTES],
+) -> i32 {
+    done(|| {
+        // SAFETY: the caller gives a socket that no other call uses, and room for a token.
+        unsafe {
+            let found = change(socket)?.resume_token(session)?;
+            write(token, found.to_bytes())
         }
     })
 }

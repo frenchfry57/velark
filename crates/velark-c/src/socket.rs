@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     time::{Duration, Instant},
 };
-use velark_native::{CloseReason, Config, ConnId, Event, PublicKey, SendError, net};
+use velark_native::{CloseReason, Config, ConnId, Event, PublicKey, ResumeToken, SendError, net};
 
 /// Datagrams without an event that one call without waiting takes at most, so that it ends
 /// even under a flood.
@@ -79,6 +79,22 @@ impl Socket {
         let dialed = net::Socket::dial(local, remote, key, config);
         let (inner, id) = dialed.map_err(|e| failure(&e))?;
         Ok((Self::new(inner), id.into()))
+    }
+    pub(crate) fn dial_early(
+        local: SocketAddr,
+        remote: SocketAddr,
+        key: PublicKey,
+        config: Config,
+        token: Option<ResumeToken>,
+        message: Option<(u8, &[u8])>,
+    ) -> Outcome<(Self, u32)> {
+        let dialed = net::Socket::dial_early(local, remote, key, config, token, message);
+        let (inner, id) = dialed.map_err(|e| failure(&e))?;
+        Ok((Self::new(inner), id.into()))
+    }
+    pub(crate) fn resume_token(&mut self, session: u32) -> Outcome<ResumeToken> {
+        let token = self.inner.endpoint().resume_token(session.into());
+        token.ok_or(VELARK_ERROR_NOT_CONNECTED)
     }
 
     /// The next event. Its data stays until the next call.

@@ -5,6 +5,8 @@ use std::{collections::VecDeque, time::Duration};
 /// Others are shown as they were this long ago. Then the next position is usually here
 /// already, even if one was lost, and there is something to move towards.
 pub const BEHIND: Duration = Duration::from_millis(100);
+/// How long the fastest position counts, once or twice this.
+const WHILE: Duration = Duration::from_secs(2);
 /// About a second of positions, in case nobody looks.
 const MOST: usize = 32;
 
@@ -14,8 +16,9 @@ pub struct Track {
     /// By the clock of the sender, in microseconds, oldest first.
     spots: VecDeque<(i64, Spot)>,
     newest: Option<u32>,
-    /// Our clock minus theirs, plus the time that the fastest position took.
-    offset: Option<(i64, i64)>,
+    /// Our clock minus theirs, plus the time that the fastest position took: of all since
+    /// the moment in the middle, and of those in the `WHILE` before it.
+    offset: Option<(i64, i64, i64)>,
     pub arrived: u64,
     /// Positions that never came, or not yet.
     pub missing: u64,
@@ -24,12 +27,14 @@ impl Track {
     /// Returns how much longer this one took than the fastest.
     pub fn add(&mut self, now: Duration, number: u32, sent: Duration, spot: Spot) -> Duration {
         let (now, sent) = (micros(now), micros(sent));
-        // Two clocks never run alike. So the fastest time is forgotten, by 1 ms a second.
-        let offset = match self.offset {
-            Some((offset, at)) => (offset + (now - at).max(0) / 1000).min(now - sent),
-            None => now - sent,
+        // Lines change and two clocks never run alike, so the fastest is forgotten after a while.
+        let took = now - sent;
+        let (recent, since, before) = match self.offset {
+            Some((recent, since, _)) if now - since > micros(WHILE) => (took, now, recent),
+            Some((recent, since, before)) => (recent.min(took), since, before),
+            None => (took, now, took),
         };
-        self.offset = Some((offset, now));
+        self.offset = Some((recent, since, before));
         self.arrived += 1;
         let ahead = self.newest.map_or(1, |n| number.wrapping_sub(n) as i32);
         if ahead > 0 {
@@ -43,11 +48,12 @@ impl Track {
             // A newer one is here already, so this one is of no use.
             self.missing = self.missing.saturating_sub(1);
         }
-        Duration::from_micros((now - sent - offset).max(0) as u64)
+        Duration::from_micros((took - recent.min(before)).max(0) as u64)
     }
     /// Where to show the player.
     pub fn at(&mut self, now: Duration) -> Option<Spot> {
-        let then = micros(now) - self.offset?.0 - micros(BEHIND);
+        let (recent, _, before) = self.offset?;
+        let then = micros(now) - recent.min(before) - micros(BEHIND);
         while self.spots.get(1).is_some_and(|next| next.0 <= then) {
             self.spots.pop_front();
         }
@@ -105,14 +111,13 @@ mod tests {
             let step = pair[1] - pair[0];
             assert!((2.8..3.2).contains(&step), "{step} in {shown:?}");
         }
-        assert_eq!((track.arrived, track.missing), (48, 11));
+        assert_eq!((track.arrived, track.missing), (48, 12));
     }
 
     #[test]
     fn an_older_position_changes_nothing() {
         let mut track = Track::default();
         assert_eq!(walk(&mut track, 1, 20), Duration::ZERO);
-        // The offset has crept by 30 us since, which is not lateness.
         assert_eq!(walk(&mut track, 3, 20), Duration::ZERO);
         assert_eq!(track.missing, 1);
         let late = walk(&mut track, 2, 70);

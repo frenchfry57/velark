@@ -26,9 +26,9 @@ UNORDERED, LATEST, RELIABLE = 1, 2, 3
 CONNECTED, MESSAGE, CLOSED = 1, 2, 3
 BY_US, BY_PEER, IDLE, HANDSHAKE_TIMEOUT, PROTOCOL, SUPERSEDED = 1, 2, 3, 4, 5, 6
 
-_FULL = -8
+_NOT_CONNECTED, _FULL = -5, -8
 _CHANNEL = {"priority": 1, "max_message": 2, "queue_bytes": 3, "max_age_ms": 4, "window": 5,
-            "ordered": 6, "repair": 7}
+            "ordered": 6, "repair": 7, "early": 8}
 _SOCKET = {"max_sessions": 1, "max_sessions_per_peer": 2, "max_strangers": 3,
            "max_strangers_per_host": 4, "session_queue_bytes": 5, "idle_timeout_ms": 6,
            "keepalive_ms": 7, "padding": 8}
@@ -55,6 +55,8 @@ def _load():
         ("config_channel", any_, u32, u32), ("config_channel_set", any_, u32, u32, u64),
         ("config_set", any_, u32, u64), ("config_allow", any_, text), ("listen", any_, text, out),
         ("connect", any_, text, text, text, out, c.POINTER(u32)), ("free", any_),
+        ("connect_early", any_, text, text, text, text, u32, text, size, out, c.POINTER(u32)),
+        ("resume_token", any_, u32, any_),
         ("poll", any_, u32, c.POINTER(_Event)), ("send", any_, u32, u32, text, size),
         ("close", any_, u32, u32), ("allow", any_, text), ("revoke", any_, text),
         ("rebind", any_, text), ("stat", any_, u32, u32, c.POINTER(u64)),
@@ -114,7 +116,7 @@ def public_key(secret):
 
 class Channel:
     """How a channel delivers, and any of: priority, max_message, queue_bytes, max_age_ms,
-    window, ordered, repair. velark.h explains them."""
+    window, ordered, repair, early. velark.h explains them."""
 
     def __init__(self, mode, **settings):
         self.mode = mode
@@ -173,6 +175,26 @@ def connect(remote, key, secret, channels, local=None, **settings):
     return Socket(at), session.value
 
 
+def connect_early(remote, key, secret, channels, message=None, token=None, local=None, **settings):
+    """The same, faster for those who were here before. The `message`, a channel and up to 1000
+    bytes, travels with the handshake. Its channel needs `early=True` on both ends. With a `token`
+    of an earlier session, see `Socket.token`, its answer takes one round trip and not two.
+    Without one nothing is saved yet.
+
+    CAREFUL: whoever steals the key of the server can read such a message later, and can make them
+    up. Do not put secrets in it."""
+    if token is not None and len(token) != 36:
+        raise ValueError("a token has 36 bytes")
+    channel, data = message or (0, None)
+    data = None if data is None else bytes(data)
+    at, session = c.c_void_p(), c.c_uint32()
+    with _Config(secret, channels, (), settings) as config:
+        local = local and local.encode()
+        _check(_lib.velark_connect_early(config, local, remote.encode(), _key(key), token, channel,
+                                         data, len(data or b""), at, session))
+    return Socket(at), session.value
+
+
 class Socket:
     """Made by `listen` and `connect`. Use it in a `with` block, or call `free`."""
 
@@ -213,6 +235,13 @@ class Socket:
         data = bytes(data)
         code = _lib.velark_send(self._open(), session, channel, data, len(data))
         return code != _FULL and _check(code) == 0
+
+    def token(self, session):
+        """For the next `connect_early` to this server. It works once, for up to an hour. None if
+        there is none: only connected sessions of `connect_early` have one."""
+        token = c.create_string_buffer(36)
+        code = _lib.velark_resume_token(self._open(), session, token)
+        return None if code == _NOT_CONNECTED else _check(code) or token.raw
 
     def close(self, session, code=0):
         """End a session and tell the peer `code`."""

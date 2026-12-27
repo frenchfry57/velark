@@ -1,5 +1,7 @@
 //! The numbers of `include/velark.h`, which explains them. A test compares the two.
 pub const VELARK_ABI: u32 = 1;
+pub const VELARK_TOKEN_BYTES: usize = 36;
+pub const VELARK_EARLY_BYTES: usize = 1000;
 pub const VELARK_ERROR_ARGUMENT: i32 = -1;
 pub const VELARK_ERROR_ADDRESS: i32 = -2;
 pub const VELARK_ERROR_CONFIG: i32 = -3;
@@ -25,6 +27,7 @@ pub const VELARK_CHANNEL_MAX_AGE_MS: u32 = 4;
 pub const VELARK_CHANNEL_WINDOW: u32 = 5;
 pub const VELARK_CHANNEL_ORDERED: u32 = 6;
 pub const VELARK_CHANNEL_REPAIR: u32 = 7;
+pub const VELARK_CHANNEL_EARLY: u32 = 8;
 pub const VELARK_MAX_SESSIONS: u32 = 1;
 pub const VELARK_MAX_SESSIONS_PER_PEER: u32 = 2;
 pub const VELARK_MAX_STRANGERS: u32 = 3;

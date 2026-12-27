@@ -4,7 +4,7 @@ use crate::{
     arena::{Invite, Spot},
     host::below,
     line::{Line, Weather},
-    player::{Facts, News, Player, STEP},
+    player::{Facts, News, Player, STEP, Transfer, send_file},
 };
 use std::{
     collections::BTreeMap,
@@ -41,6 +41,8 @@ pub struct Plan {
     pub talk: Duration,
     /// Each bot gets a line of its own with this weather.
     pub weather: Option<Weather>,
+    /// The first one sends the big file meanwhile, again and again.
+    pub file: bool,
 }
 
 /// What one bot did and what it knows of the others.
@@ -64,6 +66,8 @@ pub struct Report {
     pub delays: Vec<Duration>,
     pub calls: Vec<Duration>,
     pub failed_calls: u32,
+    /// Bytes of files that are on their way or there.
+    pub filed: usize,
     /// Sessions that were lost.
     pub losses: u32,
 }
@@ -79,7 +83,8 @@ pub struct Reports {
 
 /// Let them play. At the end they stand still and are silent until everything has arrived.
 pub async fn run(invite: Invite, plan: Plan) -> Result<Reports, Failure> {
-    let end = plan.time.map(|time| Instant::now() + time);
+    // Nobody says anything before all are there, or some would miss it.
+    let (start, started) = watch::channel(None);
     let mut tasks = JoinSet::new();
     let mut reports = vec![];
     for i in 0..plan.bots {
@@ -93,14 +98,18 @@ pub async fn run(invite: Invite, plan: Plan) -> Result<Reports, Failure> {
         };
         // One after the other, because a server takes only so many handshakes a second.
         let player = Player::join(invite, line.as_ref().map(|l| l.addr), &name).await?;
+        let started = started.clone();
         let (tell, report) = watch::channel(Report::default());
         reports.push(report);
         tasks.spawn(async move {
             // The line lasts as long as its bot.
             let _line = line;
-            play(player, plan, i, end, tell).await
+            play(player, plan, i, started, tell).await
         });
     }
+    let begin = Instant::now();
+    start.send_replace(Some(begin));
+    let end = plan.time.map(|time| begin + time);
     let deadline = end.map(|end| end + PATIENCE);
     loop {
         tokio::select! {
@@ -122,7 +131,8 @@ pub async fn run(invite: Invite, plan: Plan) -> Result<Reports, Failure> {
     }
 }
 
-/// Whether everybody knows the same, has heard all and sees all others where they stand.
+/// Whether everybody knows the same, has heard all and sees all others where they stand. The
+/// state may lag behind an answer, so everybody must see their own coins in it as well.
 fn agree(bots: &[Report]) -> bool {
     let all = |of: &dyn Fn(&Report, &Report) -> bool| {
         bots.iter().all(|a| {
@@ -130,7 +140,11 @@ fn agree(bots: &[Report]) -> bool {
             others.all(|b| of(a, b))
         })
     };
-    all(&|a, b| {
+    let up_to_date = |bot: &Report| {
+        let own = bot.me.and_then(|me| bot.facts.players.get(&me));
+        own.is_some_and(|(_, score)| *score >= bot.won)
+    };
+    bots.iter().all(up_to_date) && all(&|a, b| {
         let Some(them) = b.me else { return false };
         let heard = a
             .heard
@@ -146,7 +160,7 @@ async fn play(
     mut player: Player,
     plan: Plan,
     number: usize,
-    end: Option<Instant>,
+    mut started: watch::Receiver<Option<Instant>>,
     tell: watch::Sender<Report>,
 ) -> Result<(), Failure> {
     let mut report = Report::default();
@@ -154,7 +168,11 @@ async fn play(
     beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut calls = JoinSet::new();
     // Not all at the same moment.
-    let mut talks = Instant::now() + plan.talk.mul_f64((number + 1) as f64 / plan.bots as f64);
+    let mut talks = plan.talk.mul_f64((number + 1) as f64 / plan.bots as f64);
+    let mut begin = None;
+    let file = watch::channel(None).0;
+    // Dropping this stops the file.
+    let mut files = JoinSet::new();
     let mut at = Spot {
         x: below(40).into(),
         y: below(26).into(),
@@ -175,10 +193,13 @@ async fn play(
                 Some(News::Back) | None => {}
             },
             _ = beat.tick() => {
-                let playing = end.is_none_or(|end| Instant::now() < end);
-                if playing {
+                begin = begin.or(*started.borrow_and_update());
+                let passed = begin.map(|b: Instant| b.elapsed());
+                let over = passed.zip(plan.time).is_some_and(|(now, end)| now >= end);
+                let playing = passed.filter(|_| !over);
+                if let Some(passed) = playing {
                     (at, goal) = step(at, goal, &player);
-                    if talks <= Instant::now() {
+                    if talks <= passed {
                         talks += plan.talk;
                         let line = LINES[(report.said as usize + number) % LINES.len()];
                         // It fails while the connection is lost.
@@ -190,6 +211,11 @@ async fn play(
                         }
                     }
                     player.walk(at).await;
+                    if plan.file && number == 0 && files.is_empty() {
+                        report.filed += sent(&file);
+                        files.spawn(send_file(player.pipe(), file.clone()));
+                    }
+                    while files.try_join_next().is_some() {}
                 } else {
                     // Standing still, and not taking a coin that happens to appear here.
                     player.stand();
@@ -201,7 +227,9 @@ async fn play(
                         Err(_) => report.failed_calls += 1,
                     }
                 }
-                if end.is_some() && !playing {
+                if over {
+                    files.abort_all();
+                    report.filed += sent(&file);
                     publish(&mut report, &mut player, calls.is_empty(), &tell);
                 }
             }
@@ -216,7 +244,7 @@ async fn play(
     }
 }
 
-/// Towards the nearest coin, but not always, or all would run to the same one.
+/// Towards a coin or, now and then, anywhere. Not the nearest coin, or all would run to one.
 fn step(at: Spot, goal: Spot, player: &Player) -> (Spot, Spot) {
     let (x, y) = (goal.x - at.x, goal.y - at.y);
     let far = x.hypot(y);
@@ -238,6 +266,11 @@ fn step(at: Spot, goal: Spot, player: &Player) -> (Spot, Spot) {
         y: f32::from(goal.1) + 0.5,
     };
     (at, goal)
+}
+
+/// What has been sent since the last time that this was asked.
+fn sent(file: &watch::Sender<Option<Transfer>>) -> usize {
+    file.send_replace(None).map_or(0, |t| t.sent)
 }
 
 fn publish(report: &mut Report, player: &mut Player, idle: bool, tell: &watch::Sender<Report>) {
@@ -309,6 +342,10 @@ impl fmt::Display for Reports {
             sum(|b| b.won.into()),
             sum(|b| b.unsure.into())
         )?;
+        let filed = sum(|b| b.filed as u64);
+        if filed > 0 {
+            writeln!(f, "file       {:.1} MB sent meanwhile", filed as f64 / 1e6)?;
+        }
         writeln!(f, "sessions   {} lost", sum(|b| b.losses.into()))?;
         f.write_str(match self.agreed {
             true => "at the end all heard everything and agree on the state",

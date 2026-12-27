@@ -17,7 +17,9 @@ namespace Velark
     }
     public enum ChannelSetting : uint
     {
-        Priority = 1, MaxMessage = 2, QueueBytes = 3, MaxAgeMs = 4, Window = 5, Ordered = 6, Repair = 7
+        Priority = 1, MaxMessage = 2, QueueBytes = 3, MaxAgeMs = 4, Window = 5, Ordered = 6, Repair = 7,
+        /// <summary>1 allows ConnectEarly. Both ends need it.</summary>
+        Early = 8
     }
     public enum Setting : uint
     {
@@ -31,8 +33,10 @@ namespace Velark
     }
     public enum Error
     {
-        Argument = -1, Address = -2, Config = -3, System = -4, NotConnected = -5,
-        UnknownChannel = -6, TooLarge = -7, Full = -8, Internal = -9
+        None = 0, Argument = -1, Address = -2, Config = -3, System = -4, NotConnected = -5,
+        UnknownChannel = -6, TooLarge = -7, Full = -8, Internal = -9,
+        // Only from Velark.Kit.
+        Gone = -10, Refused = -11, WrongRole = -12, NotRun = -13, Unknown = -14, Unsupported = -15
     }
 
     public sealed class VelarkException : Exception
@@ -41,7 +45,7 @@ namespace Velark
         internal VelarkException(int code) : base(Native.Text(code)) { Code = (Error)code; }
     }
 
-    /// <summary>Something that happened. Data stays valid when the next one is polled.</summary>
+    /// <summary>Something that happened.</summary>
     public struct Event
     {
         public EventKind Kind;
@@ -52,6 +56,8 @@ namespace Velark
         public ushort Code;
         /// <summary>The message. Empty, but never null, for other kinds.</summary>
         public byte[] Data;
+        /// <summary>How much of Data is the message. All of it, unless Poll was given a buffer.</summary>
+        public int Length;
         /// <summary>Whose session it is, if Kind is Connected. Otherwise null.</summary>
         public byte[] Key;
     }
@@ -125,7 +131,6 @@ namespace Velark
 
     public sealed class Socket : IDisposable
     {
-        static readonly byte[] Nothing = new byte[0];
         IntPtr at;
 
         Socket(IntPtr at) { this.at = at; }
@@ -164,25 +169,55 @@ namespace Velark
             return new Socket(at);
         }
 
-        /// <summary>The next event, waiting up to waitMs for it. False if there was none.</summary>
-        public bool Poll(out Event e, uint waitMs = 0)
+        /// <summary>The same, faster for those who were here before: the message, of up to 1000
+        /// bytes or null for none, travels with the handshake. With the token of an earlier session
+        /// its answer takes one round trip and not two. Without one nothing is saved yet. Its
+        /// channel needs ChannelSetting.Early on both ends. CAREFUL: whoever steals the key of the
+        /// server can read such a message later, and can make them up. No secrets in it.</summary>
+        public static Socket ConnectEarly(Config config, string remote, byte[] key, byte channel,
+                                          byte[] message, out uint session, byte[] token = null,
+                                          string local = null)
+        {
+            if (token != null && token.Length != 36) throw new ArgumentException("a token has 36 bytes");
+            IntPtr at;
+            int length = message == null ? 0 : message.Length;
+            int code = Native.velark_connect_early(config.At, local, remote, Native.Key(key), token, channel,
+                                                   message, new UIntPtr((uint)length), out at, out session);
+            GC.KeepAlive(config);
+            Native.Check(code);
+            return new Socket(at);
+        }
+        /// <summary>For the next ConnectEarly to this server. It works once, for up to an hour. Null
+        /// if there is none: only connected sessions of ConnectEarly have one.</summary>
+        public byte[] Token(uint session)
+        {
+            byte[] token = new byte[36];
+            int code = Native.velark_resume_token(Open(), session, token);
+            GC.KeepAlive(this);
+            if (code == (int)Error.NotConnected) return null;
+            Native.Check(code);
+            return token;
+        }
+
+        /// <summary>The next event, waiting up to waitMs for it. False if there was none. Each
+        /// message gets an array of its own, which is work for the garbage collector.</summary>
+        public bool Poll(out Event e, uint waitMs = 0) { return Poll(null, out e, waitMs); }
+        /// <summary>The same without garbage: a message is written to the start of your buffer,
+        /// which is then e.Data, until you use the buffer again. Only one that is longer than the
+        /// buffer gets an array of its own. So always read the first e.Length bytes of e.Data.</summary>
+        public bool Poll(byte[] buffer, out Event e, uint waitMs = 0)
         {
             Native.RawEvent raw;
             int got = Native.Check(Native.velark_poll(Open(), waitMs, out raw));
-            e = new Event { Data = Nothing };
+            e = new Event { Data = buffer ?? Native.Nothing };
             if (got == 0) return false;
             e.Kind = (EventKind)raw.Kind;
             e.Session = raw.Session;
             e.Channel = (byte)raw.Channel;
             e.Reason = (CloseReason)raw.Reason;
             e.Code = (ushort)raw.Code;
-            int length = checked((int)raw.Length.ToUInt64());
-            if (length > 0)
-            {
-                e.Data = new byte[length];
-                Marshal.Copy(raw.Data, e.Data, 0, length);
-            }
-            if (e.Kind == EventKind.Connected) e.Key = raw.Key;
+            e.Data = Native.Take(raw.Data, raw.Length, buffer, out e.Length);
+            if (e.Kind == EventKind.Connected) e.Key = raw.Key.ToArray();
             GC.KeepAlive(this);
             return true;
         }
@@ -252,9 +287,9 @@ namespace Velark
     {
         // On iOS a game cannot load a library, so there it is linked in.
 #if UNITY_IOS && !UNITY_EDITOR
-        const string Library = "__Internal";
+        internal const string Library = "__Internal";
 #else
-        const string Library = "velark_c";
+        internal const string Library = "velark_c";
 #endif
         const CallingConvention C = CallingConvention.Cdecl;
         internal const uint Abi = 1;
@@ -265,7 +300,31 @@ namespace Velark
             public uint Kind, Session, Channel, Reason, Code;
             public IntPtr Data;
             public UIntPtr Length;
-            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] Key;
+            public RawKey Key;
+        }
+        /// An array here would be made anew for every event.
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct RawKey
+        {
+            public uint a, b, c, d, e, f, g, h;
+            internal byte[] ToArray()
+            {
+                byte[] key = new byte[32];
+                uint[] parts = { a, b, c, d, e, f, g, h };
+                Buffer.BlockCopy(parts, 0, key, 0, 32);
+                return key;
+            }
+        }
+
+        internal static readonly byte[] Nothing = new byte[0];
+        /// Copy into the buffer if there is one and it is long enough, or else into a new array.
+        internal static byte[] Take(IntPtr from, UIntPtr size, byte[] buffer, out int length)
+        {
+            length = checked((int)size.ToUInt64());
+            if (length == 0) return buffer ?? Nothing;
+            if (buffer == null || buffer.Length < length) buffer = new byte[length];
+            Marshal.Copy(from, buffer, 0, length);
+            return buffer;
         }
 
         internal static int Check(int code)
@@ -297,6 +356,8 @@ namespace Velark
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_config_allow(IntPtr config, byte[] key);
         [DllImport(Library, CallingConvention = C, CharSet = CharSet.Ansi)] internal static extern int velark_listen(IntPtr config, string local, out IntPtr socket);
         [DllImport(Library, CallingConvention = C, CharSet = CharSet.Ansi)] internal static extern int velark_connect(IntPtr config, string local, string remote, byte[] key, out IntPtr socket, out uint session);
+        [DllImport(Library, CallingConvention = C, CharSet = CharSet.Ansi)] internal static extern int velark_connect_early(IntPtr config, string local, string remote, byte[] key, byte[] token, uint channel, byte[] data, UIntPtr length, out IntPtr socket, out uint session);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_resume_token(IntPtr socket, uint session, [Out] byte[] token);
         [DllImport(Library, CallingConvention = C)] internal static extern void velark_free(IntPtr socket);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_poll(IntPtr socket, uint waitMs, out RawEvent e);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_send(IntPtr socket, uint session, uint channel, byte[] data, UIntPtr length);

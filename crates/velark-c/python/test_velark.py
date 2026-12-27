@@ -62,6 +62,26 @@ class Together(unittest.TestCase):
         self.until(lambda heard: len(heard) == sent)
         self.assertTrue(self.client.send(self.session, 2, block))
 
+    def test_a_message_with_the_handshake(self):
+        channels, token = {2: velark.Channel(velark.RELIABLE, early=True)}, None
+        server = velark.listen("127.0.0.1:0", self.server_secret, channels, allow=[self.client_key])
+        self.addCleanup(server.free)
+        for _ in range(2):
+            client, session = velark.connect_early(
+                server.local_address(), self.server_key, self.client_secret, channels,
+                message=(2, b"\0first"), token=token, local="127.0.0.1:0")
+            self.addCleanup(client.free)
+            self.assertIsNone(client.token(session))
+            heard, end = [], time.monotonic() + 10
+            while not (heard and client.token(session)):
+                self.assertLess(time.monotonic(), end)
+                list(client.events(0.001))
+                heard += [e.data for e in server.events(0.001) if e.kind == velark.MESSAGE]
+            self.assertEqual(heard, [b"\0first"])
+            token = client.token(session)
+        with self.assertRaises(ValueError):
+            velark.connect_early("127.0.0.1:9", self.server_key, self.client_secret, channels, token=b"x")
+
     def test_mistakes_are_exceptions(self):
         with self.assertRaises(velark.VelarkError):
             self.client.send(self.session, 9, b"no such channel")
@@ -83,6 +103,7 @@ class Header(unittest.TestCase):
                    re.findall(r"^#define VELARK_(\w+) \(?(-?\d+)", header, re.M)}
         self.assertEqual(numbers["ABI"], velark.ABI)
         self.assertEqual(numbers["ERROR_FULL"], velark._FULL)
+        self.assertEqual(numbers["ERROR_NOT_CONNECTED"], velark._NOT_CONNECTED)
         for name in ("UNORDERED", "LATEST", "RELIABLE"):
             self.assertEqual(numbers[name], getattr(velark, name))
         for name in ("CONNECTED", "MESSAGE", "CLOSED"):

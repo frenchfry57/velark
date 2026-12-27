@@ -185,6 +185,92 @@ fn a_revoked_key_is_out_and_can_return() {
 }
 
 #[test]
+fn a_message_travels_with_the_handshake() {
+    assert_eq!(VELARK_EARLY_BYTES, velark_native::MAX_EARLY);
+    let ((s, server_key), (c, client_key)) = (keys(), keys());
+    let any = c"127.0.0.1:0".as_ptr();
+    let mut text = [0; 64];
+    // SAFETY: all pointers are to locals of the right type, and strings end in 0.
+    unsafe {
+        let configs = [&s, &c].map(|secret| {
+            let config = velark_config_new(secret);
+            assert_eq!(velark_config_channel(config, 2, VELARK_RELIABLE), 0);
+            assert_eq!(velark_config_channel(config, 3, VELARK_RELIABLE), 0);
+            let early = velark_config_channel_set(config, 2, VELARK_CHANNEL_EARLY, 1);
+            assert_eq!(early, 0);
+            config
+        });
+        assert_eq!(velark_config_allow(configs[0], &client_key), 0);
+        let mut server = null_mut();
+        assert_eq!(velark_listen(configs[0], any, &mut server), 0);
+        assert_eq!(velark_local_address(server, text.as_mut_ptr(), 64), 0);
+        let dial = |token, channel, data: *const u8, len| {
+            let (mut client, mut session) = (null_mut(), 0);
+            let (config, to) = (configs[1], text.as_ptr());
+            let (key, data) = (&raw const server_key, data.cast());
+            let got = velark_connect_early(
+                config,
+                any,
+                to,
+                key,
+                token,
+                channel,
+                data,
+                len,
+                &mut client,
+                &mut session,
+            );
+            (got, client, session)
+        };
+
+        let mut token = [0; VELARK_TOKEN_BYTES];
+        let mut before = null();
+        for message in [&b"hello"[..], b"", b"again"] {
+            let (got, client, session) = dial(before, 2, message.as_ptr(), message.len());
+            assert_eq!(got, 0);
+            let early = velark_resume_token(client, session, &mut token);
+            assert_eq!(early, VELARK_ERROR_NOT_CONNECTED);
+            let pair = std::mem::ManuallyDrop::new(Pair {
+                server,
+                client,
+                session,
+                keys: [server_key, client_key],
+            });
+            let (mut up, mut heard) = (false, None);
+            let heard = pair.until(|at_server, e| {
+                match (at_server, e.kind) {
+                    (true, VELARK_EVENT_MESSAGE) => heard = Some((e.channel, data(e))),
+                    (false, VELARK_EVENT_CONNECTED) => up = true,
+                    _ => {}
+                }
+                heard.take_if(|_| up)
+            });
+            assert_eq!(heard, (2, message.to_vec()));
+            assert_eq!(velark_resume_token(client, session, &mut token), 0);
+            before = &raw const token;
+            velark_free(client);
+        }
+
+        let long = [0; VELARK_EARLY_BYTES + 1];
+        assert_eq!(
+            dial(null(), 2, long.as_ptr(), 1001).0,
+            VELARK_ERROR_TOO_LARGE
+        );
+        let not_allowed = dial(null(), 3, long.as_ptr(), 1).0;
+        assert_eq!(not_allowed, VELARK_ERROR_UNKNOWN_CHANNEL);
+        assert_eq!(dial(null(), 2, null(), 1).0, VELARK_ERROR_ARGUMENT);
+        // No message, only for the token.
+        let (got, client, _) = dial(null(), 0, null(), 0);
+        assert_eq!(got, 0);
+        velark_free(client);
+        velark_free(server);
+        for config in configs {
+            velark_config_free(config);
+        }
+    }
+}
+
+#[test]
 fn wrong_arguments_give_errors() {
     const BAD: i32 = VELARK_ERROR_ARGUMENT;
     let (secret, key) = keys();

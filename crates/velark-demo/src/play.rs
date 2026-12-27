@@ -4,7 +4,7 @@ use crate::{
     arena::{MAX_CHAT, Spot, clean},
     keys::{self, Key},
     line::{Line, Weather},
-    player::{News, Player, STEP},
+    player::{FILE, News, Player, STEP, Transfer, send_file},
     screen::{ALARM, FAINT, Shown, TEXT, View, player_color},
 };
 use std::{
@@ -16,48 +16,12 @@ use tokio::{
     sync::{mpsc, watch},
     time::{MissedTickBehavior, interval},
 };
-use velark_kit::{CallError, Error, Grade, MemberId, PipeError, PipeWriter};
+use velark_kit::{CallError, Error, Grade, MemberId};
 use velark_sys::terminal;
 
 /// Cells a second.
 const SPEED: f32 = 14.0;
-const FILE: usize = 20_000_000;
-const CHUNK: usize = 64 * 1024;
 const LINES: usize = 50;
-
-/// How the big file is doing.
-#[derive(Clone, Copy)]
-struct Transfer {
-    start: Instant,
-    sent: usize,
-    /// How long it took, or why it failed.
-    end: Option<Result<Duration, PipeError>>,
-}
-
-/// Send the file. This runs beside the game, which should not notice it.
-async fn send_file(
-    pipe: impl Future<Output = Result<PipeWriter, PipeError>>,
-    tell: watch::Sender<Option<Transfer>>,
-) {
-    let start = Instant::now();
-    let mut sent = 0;
-    let result = async {
-        let mut pipe = pipe.await?;
-        let chunk = vec![0x5a; CHUNK];
-        while sent < FILE {
-            let n = CHUNK.min(FILE - sent);
-            // Waits while the network is slower.
-            pipe.write(&chunk[..n]).await?;
-            sent += n;
-            let end = None;
-            tell.send_replace(Some(Transfer { start, sent, end }));
-        }
-        // The server has read all of it.
-        pipe.finish().await
-    };
-    let end = Some(result.await.map(|()| start.elapsed()));
-    tell.send_replace(Some(Transfer { start, sent, end }));
-}
 
 struct Game {
     player: Player,
@@ -87,11 +51,13 @@ pub async fn play(
     bad: Weather,
 ) -> Result<(), Failure> {
     // A panic must not leave a terminal that shows nothing of what one types. It can happen
-    // in any thread, so waiting for `screen` to be dropped is not enough.
+    // in any thread, and then waiting for `screen` to be dropped is not enough.
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         terminal::give_back();
         before(info);
+        // Else the game would go on, on a terminal that is no longer its own.
+        std::process::exit(101);
     }));
     let screen = terminal::Screen::take()?;
     let mut keys = keys::read();
