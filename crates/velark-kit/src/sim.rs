@@ -18,6 +18,15 @@ use velark_native::{
 
 mod memory;
 
+/// The seeds of a test that tries `count` of them. `SEED_TIMES=100` tries a hundred times as
+/// many, and `SEED_FROM` others. A test that fails shows the seed as the last one it named.
+pub fn seeds(count: u64) -> impl Iterator<Item = u64> {
+    let number = |name| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap());
+    let from = number("SEED_FROM").unwrap_or(1);
+    let count = count * number("SEED_TIMES").unwrap_or(1);
+    (from..from + count).inspect(|seed| println!("seed {seed}"))
+}
+
 pub struct Link {
     pub delay: Duration,
     /// Up to this much more, which reorders.
@@ -366,7 +375,7 @@ mod tests {
 
     #[test]
     fn everyone_says_hello_on_a_terrible_link() {
-        for seed in 1..40 {
+        for seed in crate::sim::seeds(39) {
             let mut w = world(seed, 5, Link::bad(20));
             assert!(w.run(LONG, met), "seed {seed}");
             for n in &w.nodes {

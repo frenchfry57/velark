@@ -1124,7 +1124,7 @@ mod tests {
 
     #[test]
     fn state_that_does_not_fit_in_one_message_reaches_everyone_despite_loss() {
-        for seed in 1..6 {
+        for seed in crate::sim::seeds(5) {
             let mut g = Game::new(seed, 3, Link::bad(20), Limits::default());
             for key in 0..200 {
                 g.set(key, &big(key, 0));
@@ -1219,7 +1219,7 @@ mod tests {
 
     #[test]
     fn every_history_ends_with_the_same_state_on_both_sides() {
-        for seed in 1..25 {
+        for seed in crate::sim::seeds(24) {
             let limits = Limits {
                 state_removals: 4,
                 ..Limits::default()
