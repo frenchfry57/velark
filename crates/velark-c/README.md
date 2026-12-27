@@ -102,7 +102,10 @@ sends one and makes calls meanwhile:
 
 `velark_room_route` limits who hears a member, for example to the players near it.
 
-Missing in it: direct connections between clients.
+Two clients can also go past the server. It calls `velark_node_introduce`, both get
+`VELARK_KIT_INTRODUCED`, and `velark_node_meet` gives each a node of its own for the other. If their
+routers let nothing through, that node says so and both carry on through the server. See
+[the kit](../velark-kit/README.md#straight-to-another-client).
 
 ## Safety
 

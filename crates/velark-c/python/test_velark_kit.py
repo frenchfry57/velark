@@ -130,6 +130,29 @@ class Together(unittest.TestCase):
         self.assertEqual((failed.request, failed.code), (request, 500))
         self.assertIsInstance(failed.error, velark.VelarkError)
 
+    def test_two_clients_meet(self):
+        a, b, peers = self.client(), self.client(), []
+        for client in (a, b):
+            client.call(1)
+            peers.append(self.wait(self.server, kit.CALL).peer)
+        self.server.introduce(*peers)
+        to_b, to_a = self.wait(a, kit.INTRODUCED), self.wait(b, kit.INTRODUCED)
+        self.assertEqual((to_b.value, to_a.value), (1, 0))
+        at_a, at_b = a.meet(to_b.request), b.meet(to_a.request)
+        self.addCleanup(at_a.free)
+        self.addCleanup(at_b.free)
+        peer = self.wait(at_a, kit.CONNECTED)
+        self.assertEqual(peer.key, to_b.key)
+        self.assertEqual(self.wait(at_b, kit.CONNECTED).key, to_a.key)
+        self.server.free()
+        at_a.call(5, b"past the server", peer=peer.peer)
+        self.assertEqual(self.wait(at_b, kit.CALL).data, b"past the server")
+        at_a.free()
+        self.assertEqual(self.wait(at_b, kit.DISCONNECTED).value, 0)
+
+        with self.assertRaises(velark.VelarkError):
+            a.decline(to_b.request)
+
     def test_a_file(self):
         client = self.client()
         file = bytes(i * i >> 7 & 255 for i in range(600_000))
@@ -183,7 +206,7 @@ class Header(unittest.TestCase):
         numbers = {name: int(value) for name, value in
                    re.findall(r"^#define VELARK_(\w+) (\d+)", header, re.M)}
         kinds = [name for name in numbers if name.startswith("KIT_")]
-        self.assertEqual(len(kinds), 28)
+        self.assertEqual(len(kinds), 29)
         for name in kinds:
             self.assertEqual(getattr(kit, name[4:]), numbers[name], name)
         for prefix, names in (("STREAM_", ("VOICE", "VIDEO", "DATA")),

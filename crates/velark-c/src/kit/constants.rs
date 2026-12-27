@@ -54,6 +54,7 @@ pub const VELARK_KIT_PIPE_OFFERED: u32 = 25;
 pub const VELARK_KIT_PIPE_DATA: u32 = 26;
 pub const VELARK_KIT_PIPE_WRITABLE: u32 = 27;
 pub const VELARK_KIT_PIPE_ENDED: u32 = 28;
+pub const VELARK_KIT_INTRODUCED: u32 = 29;
 pub const VELARK_REASON_LOCAL: u32 = 1;
 pub const VELARK_REASON_REMOTE: u32 = 2;
 pub const VELARK_REASON_LOST: u32 = 3;

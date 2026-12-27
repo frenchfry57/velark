@@ -505,6 +505,101 @@ fn a_server_chooses_who_hears_whom() {
     assert_eq!((failed.error, failed.room), (VELARK_ERROR_GONE, 99));
 }
 
+/// The server introduces its two clients. Returns what both have to answer.
+fn introduced(server: &Owned, peers: [u64; 2], clients: &mut [Owned]) -> [RawKitEvent; 2] {
+    // SAFETY: the node lives.
+    let asked = unsafe { velark_node_introduce(server.node, peers[0], peers[1]) };
+    assert_eq!(asked, 0);
+    [0, 1].map(|i| clients[i].wait(VELARK_KIT_INTRODUCED).raw)
+}
+fn meet(client: &Owned, request: u32) -> Owned {
+    let mut node = null_mut();
+    // SAFETY: the node lives, and there is room for a pointer.
+    let begun = unsafe { velark_node_meet(client.node, request, null(), &mut node) };
+    assert_eq!(begun, 0);
+    let passed = VecDeque::new();
+    Owned { node, passed }
+}
+/// Two clients of a server that knows them by these numbers.
+fn two() -> (Owned, Vec<Owned>, [u64; 2]) {
+    let (mut server, mut clients) = nodes(2);
+    let peers = [0, 1].map(|i| {
+        let mut call = 0;
+        // SAFETY: the node lives.
+        let asked = unsafe { velark_node_call(clients[i].node, 0, 1, null(), 0, 5000, &mut call) };
+        assert_eq!(asked, 0);
+        let asked = server.wait(VELARK_KIT_CALL).raw;
+        // SAFETY: the node lives.
+        unsafe { velark_node_answer(server.node, asked.request, null(), 0) };
+        clients[i].wait(VELARK_KIT_ANSWER);
+        asked.peer
+    });
+    (server, clients, peers)
+}
+
+#[test]
+fn two_clients_go_on_without_the_server() {
+    let (server, mut clients, peers) = two();
+    let [to_b, to_a] = introduced(&server, peers, &mut clients);
+    assert_eq!((to_b.value, to_a.value), (1, 0));
+    let mut at_a = meet(&clients[0], to_b.request);
+    let mut at_b = meet(&clients[1], to_a.request);
+    // SAFETY: the node lives.
+    unsafe {
+        let mut again = null_mut();
+        let twice = velark_node_meet(clients[0].node, to_b.request, null(), &mut again);
+        assert_eq!((twice, again), (VELARK_ERROR_GONE, null_mut()));
+        let late = velark_node_decline(clients[0].node, to_b.request);
+        assert_eq!(late, VELARK_ERROR_GONE);
+    }
+    let guest = at_a.wait(VELARK_KIT_CONNECTED).raw;
+    assert_eq!(guest.key, to_b.key);
+    assert_eq!(at_b.wait(VELARK_KIT_CONNECTED).raw.key, to_a.key);
+    // It needs nobody else.
+    drop((server, clients));
+    let (room, at_guest, _) = in_room(&mut at_a, &mut at_b);
+    at_a.send(room, "hello");
+    assert_eq!(at_b.wait(VELARK_KIT_MESSAGE).data, b"hello");
+    at_b.send(at_guest, "you");
+    assert_eq!(at_a.wait(VELARK_KIT_MESSAGE).data, b"you");
+    // The guest does not dial into nothing.
+    drop(at_a);
+    assert_eq!(at_b.wait(VELARK_KIT_DISCONNECTED).raw.value, 0);
+    assert!(at_b.next(100).is_none());
+}
+
+#[test]
+fn who_is_declined_hears_it_soon() {
+    let (server, mut clients, peers) = two();
+    let [to_b, to_a] = introduced(&server, peers, &mut clients);
+    let begun = Instant::now();
+    let mut at_a = meet(&clients[0], to_b.request);
+    // SAFETY: the nodes live, and there is room for a pointer.
+    unsafe {
+        assert_eq!(velark_node_decline(clients[1].node, to_a.request), 0);
+        let ended = at_a.wait(VELARK_KIT_ENDED).raw;
+        assert_eq!(ended.error, VELARK_ERROR_REFUSED);
+        assert!(begun.elapsed() < Duration::from_secs(5));
+
+        let [a, b] = peers;
+        let introduce = |node, a, b| velark_node_introduce(node, a, b);
+        assert_eq!(introduce(server.node, a, 99), VELARK_ERROR_GONE);
+        assert_eq!(introduce(server.node, a, a), VELARK_ERROR_GONE);
+        assert_eq!(introduce(clients[0].node, a, b), VELARK_ERROR_GONE);
+        assert_eq!(introduce(null_mut(), a, b), VELARK_ERROR_ARGUMENT);
+        let nowhere = velark_node_meet(clients[0].node, 1, null(), null_mut());
+        assert_eq!(nowhere, VELARK_ERROR_ARGUMENT);
+    }
+    // A node may go while it still looks for the other.
+    let [to_b, _] = introduced(&server, peers, &mut clients);
+    drop(meet(&clients[0], to_b.request));
+    // And the one it came from may go first.
+    let [to_b, _] = introduced(&server, peers, &mut clients);
+    let mut at_a = meet(&clients[0], to_b.request);
+    drop(clients);
+    assert_eq!(at_a.wait(VELARK_KIT_ENDED).raw.error, VELARK_ERROR_REFUSED);
+}
+
 #[test]
 fn a_client_comes_back_to_a_server_that_was_restarted() {
     let ((secret, server_key), (mine, key)) = (identity(), identity());

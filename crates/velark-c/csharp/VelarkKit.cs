@@ -69,7 +69,9 @@ namespace Velark.Kit
         /// <summary>Request, Peer. There is room again: WritePipe.</summary>
         PipeWritable = 27,
         /// <summary>Request, Peer. Without an Error nothing is missing. Else Error, and Code.</summary>
-        PipeEnded = 28
+        PipeEnded = 28,
+        /// <summary>Client: Request, Key of the other, Value is 1 if the new node is the server of the two.</summary>
+        Introduced = 29
     }
     public enum StreamKind : uint { Voice = 0, Video = 1, Data = 2 }
     /// <summary>Who gets what members send: only members, the server too, or it alone.</summary>
@@ -219,7 +221,8 @@ namespace Velark.Kit
             int length;
             byte[] name = Native.Take(raw.Name, raw.NameLength, null, out length);
             if (length > 0) e.Name = Encoding.UTF8.GetString(name);
-            if (e.Kind == NodeEventKind.Connected || e.Kind == NodeEventKind.JoinRequest) e.Key = raw.Key.ToArray();
+            if (e.Kind == NodeEventKind.Connected || e.Kind == NodeEventKind.JoinRequest
+                || e.Kind == NodeEventKind.Introduced) e.Key = raw.Key.ToArray();
             GC.KeepAlive(this);
             return true;
         }
@@ -244,6 +247,28 @@ namespace Velark.Kit
         {
             Check(NativeKit.velark_node_disconnect(Open(), peer, code));
         }
+
+        // ---- straight to another client ----
+
+        /// <summary>Server: suggest a direct connection to two clients, which both get Introduced.
+        /// In that connection the host is the server, and the guest its client.</summary>
+        public void Introduce(ulong host, ulong guest)
+        {
+            Check(NativeKit.velark_node_introduce(Open(), host, guest));
+        }
+        /// <summary>Client: go along with an Introduced. This tells the other the address of this
+        /// device. The new node is for the two alone, with the settings of this one unless you give
+        /// others. Connected says that it is there, and Ended that nothing comes of it. After a
+        /// Disconnected it is of no more use.</summary>
+        public Node Meet(uint request, NodeConfig config = null)
+        {
+            IntPtr direct;
+            Check(NativeKit.velark_node_meet(Open(), request, config == null ? IntPtr.Zero : config.At, out direct));
+            GC.KeepAlive(config);
+            return new Node(direct);
+        }
+        /// <summary>Client: do not let the other wait.</summary>
+        public void Decline(uint request) { Check(NativeKit.velark_node_decline(Open(), request)); }
 
         // ---- rooms ----
 
@@ -458,6 +483,9 @@ namespace Velark.Kit
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_refuse(IntPtr node, uint request, uint code);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_open_stream(IntPtr node, ulong room, uint kind, out uint stream);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_open_stream_to(IntPtr node, ulong room, uint member, uint kind, out uint stream);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_introduce(IntPtr node, ulong host, ulong guest);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_meet(IntPtr node, uint request, IntPtr config, out IntPtr direct);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_decline(IntPtr node, uint request);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_hear(IntPtr node, ulong room, uint kind, uint hear);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_route(IntPtr node, ulong room, uint member, uint route, uint[] listeners, UIntPtr count);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_route_stream(IntPtr node, ulong room, uint member, uint stream, uint route, uint[] listeners, UIntPtr count);

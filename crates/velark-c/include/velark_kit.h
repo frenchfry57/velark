@@ -89,6 +89,10 @@ extern "C" {
 #define VELARK_KIT_PIPE_WRITABLE 27 /* request, peer. There is room again */
 #define VELARK_KIT_PIPE_ENDED 28    /* request, peer, error, code. See velark_pipe_finish */
 
+/* Straight to another client. */
+#define VELARK_KIT_INTRODUCED 29    /* client: request, key of the other, `value` is 1 if the new
+                                     * node is the server of the two. Meet it or decline */
+
 /* ---- why a session ended ---- */
 #define VELARK_REASON_LOCAL 1     /* by us */
 #define VELARK_REASON_REMOTE 2    /* by the other side, with `code` */
@@ -158,6 +162,28 @@ int32_t velark_node_allow(velark_node *node, const uint8_t key[VELARK_KEY_BYTES]
 int32_t velark_node_revoke(velark_node *node, const uint8_t key[VELARK_KEY_BYTES], uint32_t code);
 /* Queued: end the session with a peer and tell it `code`, 0 to 255. */
 int32_t velark_node_disconnect(velark_node *node, uint64_t peer, uint32_t code);
+
+/* ---- straight to another client ---- */
+
+/* Server, asks: suggest a direct connection to two of its clients, which both get
+ * VELARK_KIT_INTRODUCED. In that connection `host` is the server, and `guest` its client. Fails with
+ * VELARK_ERROR_GONE if one has left, VELARK_ERROR_UNSUPPORTED if one is too old for it, and
+ * VELARK_ERROR_FULL if one has too much going on. */
+int32_t velark_node_introduce(velark_node *node, uint64_t host, uint64_t guest);
+/* Client: go along with a VELARK_KIT_INTRODUCED, within half a minute. This tells the other the
+ * address of this device. `direct` is a new node for the two alone, with a thread of its own. Take
+ * events from it, and free it, like from any other. Its first one is
+ * - VELARK_KIT_CONNECTED, usually after a few round trips once the other goes along too, or
+ * - VELARK_KIT_ENDED if nothing comes of it, with VELARK_ERROR_REFUSED if the other did not come, and
+ *   VELARK_ERROR_NOT_CONNECTED if their routers let nothing through. Carry on through the server.
+ * What they send goes past the server, encrypted between the two. The other one is who holds the
+ * `key` of the event. A lost direct connection is not dialed again: VELARK_KIT_DISCONNECTED is its
+ * last event on both sides. Free it then, and ask the server for a new introduction.
+ * `config` gives the settings, and only those. Null takes those of this node. */
+int32_t velark_node_meet(velark_node *node, uint32_t request, const velark_node_config *config,
+                         velark_node **direct);
+/* Client: do not let the other wait. */
+int32_t velark_node_decline(velark_node *node, uint32_t request);
 
 /* ---- rooms ---- */
 

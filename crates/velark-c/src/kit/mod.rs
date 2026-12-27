@@ -191,6 +191,34 @@ pub unsafe extern "C" fn velark_node_connect(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_node_introduce(node: *mut Node, host: u64, guest: u64) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.introduce(host, guest))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_node_meet(
+    node: *mut Node,
+    request: u32,
+    config: *const NodeConfig,
+    direct: *mut *mut Node,
+) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses, null or a config that nobody
+    // changes meanwhile, and room for a pointer.
+    unsafe {
+        give(direct, || {
+            change(node)?.meet(request, config.as_ref().map(|c| c.limits))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_node_decline(node: *mut Node, request: u32) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.decline(request))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn velark_node_free(node: *mut Node) {
     if !node.is_null() {
         // SAFETY: it came from `give`, and the caller frees it once.

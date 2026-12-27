@@ -6,7 +6,6 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::{Pin, pin},
-    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -17,9 +16,10 @@ use tokio::{
     time::timeout,
 };
 use velark_kit::{
-    Call, CallError, Error, Event, FrameKind, Grade, Hear, Identity, JoinError, JoinRequest,
-    Limits, MemberId, PeerId, PipeError, PipeOffer, PipeReader, PipeWriter, PublicKey, Reason,
-    Room, RoomError, Route, StateError, Stream, StreamError, StreamId, StreamKind,
+    Call, CallError, Error, Event, FrameKind, Grade, Hear, Identity, IntroduceError, Introduction,
+    JoinError, JoinRequest, Limits, MeetError, MemberId, PeerId, PipeError, PipeOffer, PipeReader,
+    PipeWriter, PublicKey, Reason, Room, RoomError, Route, StateError, Stream, StreamError,
+    StreamId, StreamKind,
 };
 
 /// How long a function that asks the thread of the node waits for it, and how long the peers
@@ -27,6 +27,8 @@ use velark_kit::{
 const PATIENCE: Duration = Duration::from_secs(1);
 /// Things to do that may wait for the thread.
 const JOBS: usize = 1024;
+/// As many introductions as one client can be part of at once. Older ones are of no use.
+const INTRODUCTIONS: usize = 8;
 
 /// `velark_node_config`
 #[derive(Clone)]
@@ -37,6 +39,8 @@ pub struct NodeConfig {
 }
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Why a node ended, and why its session did if that is what it was.
+type End = (Failure, Option<Reason>);
 
 /// The end of something that was asked for earlier.
 enum Done {
@@ -85,7 +89,7 @@ impl Pipe {
 }
 
 enum State {
-    Dialing(JoinHandle<Result<velark_kit::Node, Error>>),
+    Dialing(JoinHandle<Result<velark_kit::Node, End>>),
     Up(Box<velark_kit::Node>),
     Over,
 }
@@ -93,18 +97,20 @@ enum State {
 /// `velark_node`
 pub struct Node {
     state: State,
+    limits: Limits,
     jobs: mpsc::Sender<Job>,
     done: mpsc::UnboundedSender<Done>,
     finished: mpsc::UnboundedReceiver<Done>,
     asks: HashMap<u32, JoinRequest>,
     calls: HashMap<u32, Call>,
+    introductions: BTreeMap<u32, Introduction>,
     streams: HashMap<u32, (u64, Stream)>,
     /// With the peer at the other end.
     pipes: BTreeMap<u32, (u64, Pipe)>,
     /// The pipe that had news last. The one after it is looked at first.
     turn: u32,
     /// Why the node ended. Said after the end of every pipe, which may still hold data.
-    ended: Option<Arc<Error>>,
+    ended: Option<End>,
     /// The rooms of a client, by the id that `Rejoined` names them with.
     rooms: HashMap<u16, u64>,
     /// Those of a session that was lost.
@@ -151,15 +157,17 @@ impl Node {
         });
         Ok((runtime, jobs))
     }
-    fn new(runtime: Runtime, jobs: mpsc::Sender<Job>, state: State) -> Self {
+    fn new(runtime: Runtime, jobs: mpsc::Sender<Job>, state: State, limits: Limits) -> Self {
         let (done, finished) = mpsc::unbounded_channel();
         Self {
             state,
+            limits,
             jobs,
             done,
             finished,
             asks: HashMap::new(),
             calls: HashMap::new(),
+            introductions: BTreeMap::new(),
             streams: HashMap::new(),
             pipes: BTreeMap::new(),
             turn: 0,
@@ -182,13 +190,38 @@ impl Node {
         } = config;
         let node = runtime.block_on(velark_kit::Node::listen(local, identity, allowed, limits));
         let node = node.map_err(|e| ending(&e).0)?;
-        Ok(Self::new(runtime, jobs, State::Up(Box::new(node))))
+        Ok(Self::new(runtime, jobs, State::Up(Box::new(node)), limits))
     }
     pub(super) fn connect(remote: SocketAddr, key: PublicKey, config: NodeConfig) -> Outcome<Self> {
         let (runtime, jobs) = Self::start()?;
         let dial = velark_kit::Node::connect(remote, key, config.identity, config.limits);
-        let dialing = runtime.spawn(dial);
-        Ok(Self::new(runtime, jobs, State::Dialing(dialing)))
+        let dialing = runtime.spawn(async move { dial.await.map_err(|e| ending(&e)) });
+        let state = State::Dialing(dialing);
+        Ok(Self::new(runtime, jobs, state, config.limits))
+    }
+    /// A node for the other client of an introduction, or one that says why there is none.
+    pub(super) fn meet(&mut self, request: u32, limits: Option<Limits>) -> Outcome<Self> {
+        let limits = limits.unwrap_or(self.limits);
+        let (runtime, jobs) = Self::start()?;
+        let introduction = self.introductions.remove(&request);
+        let introduction = introduction.ok_or(VELARK_ERROR_GONE)?;
+        let meeting = self.up()?.meet(introduction, limits);
+        let meeting = runtime.spawn(async move { meeting.await.map_err(meet_error) });
+        Ok(Self::new(runtime, jobs, State::Dialing(meeting), limits))
+    }
+    pub(super) fn decline(&mut self, request: u32) -> Outcome {
+        let introduction = self.introductions.remove(&request);
+        introduction.ok_or(VELARK_ERROR_GONE)?.refuse();
+        Ok(())
+    }
+    pub(super) fn introduce(&self, host: u64, guest: u64) -> Outcome {
+        let node = self.up()?;
+        let introduced =
+            async { timeout(PATIENCE, node.introduce(host.into(), guest.into())).await };
+        let introduced = self.runtime.block_on(introduced);
+        introduced
+            .map_err(|_| VELARK_ERROR_FULL)?
+            .map_err(introduce_error)
     }
     /// End all sessions and tell the peers.
     pub(super) fn close(mut self) {
@@ -289,7 +322,7 @@ impl Node {
                 }
             }
             if let Some(e) = self.ended.take_if(|_| self.pipes.is_empty()) {
-                return Some(over(&e));
+                return Some(over(e));
             }
             let held = self.held.is_some();
             // Timers and sockets are the business of the other thread, so without waiting a
@@ -444,6 +477,7 @@ impl Node {
             } => {
                 self.asks.retain(|_, a| a.peer() != peer);
                 self.calls.retain(|_, c| c.peer() != peer);
+                self.introductions.clear();
                 let gone = |p: &Pipe| matches!(p, Pipe::Offered(o) if o.peer() == peer);
                 self.pipes.retain(|_, (_, p)| !gone(p));
                 self.parked.extend(self.rooms.drain());
@@ -609,7 +643,21 @@ impl Node {
                     ..self.lend(VELARK_KIT_PIPE_OFFERED, label)
                 }
             }
-            // Direct connections do not exist here yet.
+            Event::Introduced(introduction) => {
+                let request = self.number();
+                let (key, hosts) = (introduction.key(), introduction.hosts());
+                self.introductions.insert(request, introduction);
+                if self.introductions.len() > INTRODUCTIONS {
+                    self.introductions.pop_first();
+                }
+                RawKitEvent {
+                    request,
+                    key,
+                    value: hosts.into(),
+                    ..new(VELARK_KIT_INTRODUCED)
+                }
+            }
+            // One that the header has no number for yet.
             _ => return None,
         })
     }
@@ -930,7 +978,7 @@ enum Next {
     Done(Done),
     Up(Box<velark_kit::Node>),
     Event(Event),
-    Over(Arc<Error>),
+    Over(End),
     Pipe(u32, News),
 }
 /// Whether an event has to wait for the answer to a join: the caller does not know its room yet,
@@ -964,12 +1012,12 @@ async fn wake(
             _ if held => std::future::pending().await,
             State::Dialing(dialing) => match dialing.await {
                 Ok(Ok(node)) => Next::Up(Box::new(node)),
-                Ok(Err(e)) => Next::Over(Arc::new(e)),
-                Err(_) => Next::Over(Arc::new(Error::Closed)),
+                Ok(Err(e)) => Next::Over(e),
+                Err(_) => Next::Over(ending(&Error::Closed)),
             },
             State::Up(node) => match node.next().await {
                 Ok(event) => Next::Event(event),
-                Err(e) => Next::Over(Arc::new(e)),
+                Err(e) => Next::Over(ending(&e)),
             },
             State::Over => std::future::pending().await,
         }
@@ -1037,8 +1085,7 @@ fn reason_code(reason: Reason) -> (u32, u32) {
     };
     (reason, code)
 }
-/// An error of the whole node, and why the session ended if that is what it was.
-fn ending(e: &Error) -> (Failure, Option<Reason>) {
+fn ending(e: &Error) -> End {
     match e {
         Error::Io(_) => (VELARK_ERROR_SYSTEM, None),
         Error::Refused(reason) => (VELARK_ERROR_REFUSED, Some(*reason)),
@@ -1046,8 +1093,24 @@ fn ending(e: &Error) -> (Failure, Option<Reason>) {
         _ => (VELARK_ERROR_GONE, None),
     }
 }
-fn over(e: &Error) -> RawKitEvent {
-    let (error, reason) = ending(e);
+fn meet_error(e: MeetError) -> End {
+    let error = match e {
+        MeetError::Declined => VELARK_ERROR_REFUSED,
+        MeetError::NotAClient => VELARK_ERROR_WRONG_ROLE,
+        MeetError::Io(_) => VELARK_ERROR_SYSTEM,
+        // `NoWay`
+        _ => VELARK_ERROR_NOT_CONNECTED,
+    };
+    (error, None)
+}
+fn introduce_error(e: IntroduceError) -> Failure {
+    match e {
+        IntroduceError::Unsupported => VELARK_ERROR_UNSUPPORTED,
+        IntroduceError::Busy => VELARK_ERROR_FULL,
+        _ => VELARK_ERROR_GONE,
+    }
+}
+fn over((error, reason): End) -> RawKitEvent {
     let (reason, code) = reason.map_or((0, 0), reason_code);
     RawKitEvent {
         error,

@@ -28,6 +28,7 @@ STATE, RESYNCED = 14, 15
 CALL, ANSWER, CALL_FAILED = 16, 17, 18
 STREAM_OPENED, STREAM, STREAM_CLOSED, BITRATE, KEY_WANTED, QUALITY = 19, 20, 21, 22, 23, 24
 PIPE_OFFERED, PIPE_DATA, PIPE_WRITABLE, PIPE_ENDED = 25, 26, 27, 28
+INTRODUCED = 29
 VOICE, VIDEO, DATA = 0, 1, 2
 HEAR_OFF, HEAR_TOO, HEAR_ALONE = 0, 1, 2
 ROUTE_EVERYONE, ROUTE_ONLY = 0, 1
@@ -82,6 +83,8 @@ def _declare():
         ("node_open_pipe", any_, u64, text, size, out32), ("pipe_accept", any_, u32),
         ("pipe_write", any_, u32, any_, size, c.POINTER(size)), ("pipe_finish", any_, u32),
         ("pipe_stop", any_, u32, u32),
+        ("node_introduce", any_, u64, u64), ("node_decline", any_, u32),
+        ("node_meet", any_, u32, any_, c.POINTER(any_)),
     ]:
         f = getattr(_lib, "velark_" + function)
         f.argtypes, f.restype = arguments, i32
@@ -177,7 +180,7 @@ class Node:
                 event.kind,
                 c.string_at(event.data, event.len) if event.len else b"",
                 c.string_at(event.name, event.name_len).decode() if event.name_len else "",
-                bytes(event.key) if event.kind in (CONNECTED, JOIN_REQUEST) else b"",
+                bytes(event.key) if event.kind in (CONNECTED, JOIN_REQUEST, INTRODUCED) else b"",
                 VelarkError(event.error) if event.error else None,
                 *(getattr(event, name) for name in _NUMBERS))
 
@@ -194,6 +197,25 @@ class Node:
 
     def disconnect(self, peer, code=0):
         self._do(_lib.velark_node_disconnect, peer, code)
+
+    # ---- straight to another client ----
+
+    def introduce(self, host, guest):
+        """Server: suggest a direct connection to two clients, which both get INTRODUCED. In that
+        connection `host` is the server, and `guest` its client."""
+        self._do(_lib.velark_node_introduce, host, guest)
+
+    def meet(self, request):
+        """Client: go along with an INTRODUCED. This tells the other the address of this device.
+        Returns a new node for the two, with the settings of this one. A CONNECTED event says that
+        it is there, and ENDED that nothing comes of it. After a DISCONNECTED it is of no more use."""
+        at = c.c_void_p()
+        self._do(_lib.velark_node_meet, request, None, at)
+        return Node(at)
+
+    def decline(self, request):
+        """Client: do not let the other wait."""
+        self._do(_lib.velark_node_decline, request)
 
     # ---- rooms ----
 
