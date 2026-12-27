@@ -898,6 +898,7 @@ impl Recovery {
         let before = std::mem::replace(&mut self.lately_rtt, least);
         let rising = least.saturating_sub(before).as_secs_f64() >= K.grad * took.as_secs_f64();
         let fell = match hurried && K.grad > 0.0 {
+            true if K.either > 0.0 => rising || rate <= self.arrival.max(self.earlier) * slower,
             true => rising,
             false => rate <= self.arrival.max(self.earlier) * slower,
         };
@@ -931,6 +932,7 @@ impl Recovery {
         self.top = self.window.max(match self.drain { Some(d) if hurried => d.window, _ => 0 });
         (self.window, self.threshold) = (holds, holds);
         self.climb = None;
+        self.deep |= hurried;
         self.recovering_since = Some(now);
         (self.arrival, self.earlier) = (rate, rate);
         // What is under way says nothing of the new window.
@@ -2051,6 +2053,7 @@ pub(crate) struct Knobs {
     pub topmax: f64,
     pub early: f64,
     pub grad: f64,
+    pub either: f64,
 }
 pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let get = |name: &str, default: f64| {
@@ -2078,6 +2081,7 @@ pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         topmax: get("K_TOPMAX", 0.0),
         early: get("K_EARLY", 0.0),
         grad: get("K_GRAD", 0.0),
+        either: get("K_EITHER", 0.0),
     }
 });
 fn ms(x: f64) -> Duration {
