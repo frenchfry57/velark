@@ -280,7 +280,7 @@ The engine already survives a change of network and short outages. If a session 
    fails with `Error::Ended` once it dials no more. A refused key looks like a server that does
    not answer, so it ends by giving up.
 4. It joins its rooms again with the same tickets, as a new member, and the application on
-   the server decides again. `Rejoined` names the new `Room` and the old id, before anything
+   the server decides again. `Rejoined` names the new `Room` and the number of the old one, before anything
    else about that room. `RejoinFailed` says that the server refused, and the room is
    forgotten. Until then `join` for that name gives `AlreadyJoined`, and `leave` on the old
    `Room` stops it from being joined again. Everything else on an old `Room` gives `Gone`,

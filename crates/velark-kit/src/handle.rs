@@ -134,8 +134,12 @@ impl Room {
     /// again soon: a server numbers four billion rooms before one comes back, and a client as
     /// many memberships.
     pub fn number(&self) -> u64 {
-        u64::from(self.handle.era()) << 16 | u64::from(self.id.0)
+        number(self.id, self.handle.era())
     }
+}
+/// `Room::number` of the room with this id and generation.
+pub(crate) fn number(id: RoomId, era: u32) -> u64 {
+    u64::from(era) << 16 | u64::from(id.0)
 }
 impl std::fmt::Debug for Room {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -17,7 +17,7 @@
 //! * `SAID` room (2), sender (4), body
 use crate::{
     event::Event,
-    handle::{Back, Handle, Room},
+    handle::{Back, Handle, Room, number},
     hello::{Agreed, Limits, wire},
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
     wire::{Channel, Reader},
@@ -1284,7 +1284,8 @@ impl Rooms {
                     Waiter::Rejoin(key) => {
                         if let Some(r) = self.client.rejoin.remove(&key) {
                             self.client.carried.push(Carry::Forget { key });
-                            out.event(Event::RejoinFailed { was: r.was, error });
+                            let was = number(r.was, r.era);
+                            out.event(Event::RejoinFailed { was, error });
                         }
                     }
                 }
@@ -1442,6 +1443,7 @@ impl Rooms {
                 now: generation,
                 taken,
             });
+            let was = number(was, era);
             out.event(Event::Rejoined { room, was });
         }
         for &member in &others {
