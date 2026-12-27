@@ -69,6 +69,7 @@ def _declare():
         ("room_send_to_others", any_, u64, u32, text, size), ("room_kick", any_, u64, u32, u32),
         ("room_leave", any_, u64), ("room_members", any_, u64, out32, size),
         ("room_set", any_, u64, u32, text, size), ("room_remove", any_, u64, u32),
+        ("room_set_for", any_, u64, u32, text, size, out32, size),
         ("node_call", any_, u64, u32, text, size, u32, out32),
         ("node_answer", any_, u32, text, size), ("node_refuse", any_, u32, u32),
         ("room_open_stream", any_, u64, u32, out32), ("room_hear", any_, u64, u32, u32),
@@ -227,10 +228,15 @@ class Node:
         count = self._do(_lib.velark_room_members, room, found, len(found))
         return found[:count]
 
-    def set(self, room, item, value):
-        """Give an item of the shared state a value, or take it away with None."""
+    def set(self, room, item, value, members=None):
+        """Give an item of the shared state a value, or take it away with None. Only the given
+        members learn of it, or all without any given."""
         if value is None:
             self._do(_lib.velark_room_remove, room, item)
+        elif members is not None:
+            value, members = bytes(value), list(members)
+            numbers = (c.c_uint32 * len(members))(*members)
+            self._do(_lib.velark_room_set_for, room, item, value, len(value), numbers, len(members))
         else:
             value = bytes(value)
             self._do(_lib.velark_room_set, room, item, value, len(value))

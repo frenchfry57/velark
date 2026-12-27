@@ -17,6 +17,10 @@ use velark_native::{
 };
 
 mod memory;
+mod tamper;
+
+/// Changes what a node sends: a message comes in, and any number of them go out.
+pub type Tamper = Box<dyn FnMut(&mut Vec<(Channel, Vec<u8>)>)>;
 
 /// The seeds of a test that tries `count` of them. `SEED_TIMES=100` tries a hundred times as
 /// many, and `SEED_FROM` others. A test that fails shows the seed as the last one it named.
@@ -106,6 +110,8 @@ pub struct World {
     key: PublicKey,
     /// What each node was made from, to start one anew.
     configs: Vec<Config>,
+    /// The node whose messages are changed, and how.
+    pub tamper: Option<(usize, Tamper)>,
     wire: BTreeMap<(Instant, u64), (usize, SocketAddr, Vec<u8>)>,
     serial: u64,
     dice: u64,
@@ -154,6 +160,7 @@ impl World {
             serial: 0,
             sent: (0, 0),
             dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            tamper: None,
         }
     }
     /// The sessions of a node end at once, as if its network had been gone for long. The
@@ -243,10 +250,20 @@ impl World {
                     Action::Admit(key, true) => n.end.allow(key),
                     Action::Admit(key, false) => n.end.revoke(&key),
                     Action::Send(conn, channel, message) => {
-                        match n.end.send(now, conn, channel as u8, &message, &mut out) {
-                            Ok((Sent::Datagram(k), to)) => leaving.push((to, out[..k].to_vec())),
-                            Ok(_) => {}
-                            Err(e) => n.hub.refused(conn, channel, e),
+                        let mut sends = vec![(channel, message)];
+                        let mut honest = true;
+                        if let Some((_, f)) = self.tamper.as_mut().filter(|t| t.0 == i) {
+                            honest = false;
+                            f(&mut sends);
+                        }
+                        for (channel, message) in sends {
+                            match n.end.send(now, conn, channel as u8, &message, &mut out) {
+                                Ok((Sent::Datagram(k), to)) => {
+                                    leaving.push((to, out[..k].to_vec()));
+                                }
+                                Err(e) if honest => n.hub.refused(conn, channel, e),
+                                _ => {}
+                            }
                         }
                     }
                     Action::Close(conn, code) => n.end.close(conn, code),

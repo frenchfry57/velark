@@ -91,14 +91,21 @@ impl Handle {
         &self,
         f: impl FnOnce(&mut Hub) -> T + Send + 'static,
     ) -> Result<T, Error> {
-        let (reply, answer) = oneshot::channel();
+        let (reply, mut answer) = oneshot::channel();
         let command: Command = Box::new(|hub| {
             // Nobody waits for the answer if the caller was cancelled.
             let _ = reply.send(f(hub));
         });
         let sent = self.sender.send(command).await;
         sent.map_err(|_| Error::Closed)?;
-        answer.await.map_err(|_| Error::Closed)
+        let answer = tokio::select! {
+            biased;
+            answer = &mut answer => answer.ok(),
+            // A request that is handed over just as the node stops stays in the queue for as
+            // long as we hold on to it. Nobody would ever answer or drop it.
+            () = self.sender.closed() => answer.try_recv().ok(),
+        };
+        answer.ok_or(Error::Closed)
     }
 }
 
@@ -151,5 +158,45 @@ impl Room {
             id: RoomId(id),
             handle: Handle::new().0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Barrier, time::Duration};
+
+    #[test]
+    fn a_request_ends_even_if_the_node_stops_while_it_is_handed_over() {
+        const ROUNDS: usize = 100_000;
+        let runtime = || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            runtime.enable_time().build().unwrap()
+        };
+        let both = Barrier::new(2);
+        let (give, take) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // As a node does that stops with its session.
+                for requests in take {
+                    both.wait();
+                    drop::<mpsc::Receiver<Command>>(requests);
+                }
+            });
+            let give = give;
+            runtime().block_on(async {
+                for round in 0..ROUNDS {
+                    let (handle, requests) = Handle::new();
+                    give.send(requests).unwrap();
+                    both.wait();
+                    // So that the two meet at different points.
+                    (0..round % 64).for_each(|_| std::hint::spin_loop());
+                    let asked = handle.ask(|_| ());
+                    let ended = tokio::time::timeout(Duration::from_secs(5), asked).await;
+                    assert!(ended.is_ok(), "stuck in round {round}");
+                    assert!(ended.unwrap().is_err(), "nobody ran it");
+                }
+            });
+        });
     }
 }

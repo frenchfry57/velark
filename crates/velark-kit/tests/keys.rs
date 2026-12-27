@@ -117,7 +117,7 @@ async fn member(server: &Server, me: Identity, name: u8) -> (Log, JoinHandle<()>
     (log, talk)
 }
 /// Waits for the first of these that is wanted, and returns what came before it.
-async fn until(log: &mut Log, wanted: impl Fn(&Seen) -> bool) -> Vec<Seen> {
+async fn until(log: &mut Log, mut wanted: impl FnMut(&Seen) -> bool) -> Vec<Seen> {
     let mut before = Vec::new();
     loop {
         let seen = soon(log.recv()).await.expect("still running");
@@ -186,13 +186,18 @@ async fn a_revoked_key_is_out_at_once_and_nobody_else_notices() {
     let host_heard = drain(&mut server.log);
     // What the server had passed on before may have reached Ann after that.
     drain(&mut to_ann);
-    sleep(Duration::from_millis(500)).await;
-    let ann_heard = drain(&mut to_ann);
+    // Counted and not timed, since a busy machine says less in the same time.
+    let mut more = 0;
+    let enough = |s: &Seen| {
+        more += u32::from(matches!(s, Seen::Said(b'b', _)));
+        more > 100
+    };
+    let ann_heard = until(&mut to_ann, enough).await;
     for who in *b"ef" {
         assert_eq!(heard(&host_heard, who), 0, "the server heard her");
         assert_eq!(heard(&ann_heard, who), 0, "Ann heard her");
     }
-    assert!(heard(&ann_heard, b'b') > 100);
+    assert!(heard(&ann_heard, b'b') >= 100);
     assert!(heard(&host_heard, b'a') > 100 && heard(&host_heard, b'b') > 100);
     assert!(
         !host_heard

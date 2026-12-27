@@ -181,7 +181,10 @@ fn run(seed: u64) -> [u64; 3] {
                 let _ = with(&mut w, 0, |p, out| p.rooms.kick(room, member, 1, out));
             }
             9 => {
-                let _ = with(&mut w, 0, |p, _| p.state.set(room, key, &value));
+                let _ = with(&mut w, 0, |p, _| match step % 2 {
+                    0 => p.state.set(room, key, &value),
+                    _ => p.state.set_for(room, key, &value, &[member]),
+                });
             }
             10 => {
                 let _ = with(&mut w, 0, |p, _| p.state.remove(room, key));

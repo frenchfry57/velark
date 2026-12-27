@@ -160,6 +160,21 @@ impl Hub {
         let hello = self.hello.write();
         self.actions
             .push_back(Action::Send(conn, Channel::Control, hello));
+        self.replace(key);
+    }
+    /// End the oldest session of a key that has one too many, and say so. The engine would
+    /// only forget it, and the client would talk to nobody until it takes itself for lost.
+    fn replace(&mut self, key: PublicKey) {
+        if self.role != Role::Server {
+            return;
+        }
+        let its = |s: &Session| s.key == key && s.closing.is_none();
+        let its = || self.sessions.iter().filter(|(_, s)| its(s));
+        if its().count() > self.sessions_per_key.max(1)
+            && let Some((&oldest, _)) = its().min_by_key(|(_, s)| s.peer.0)
+        {
+            self.close(oldest, Reason::Replaced);
+        }
     }
 
     pub fn message(&mut self, now: Instant, conn: ConnId, channel: u8, message: &[u8]) {
@@ -467,6 +482,7 @@ impl Hub {
             if let Some(stats) = stats(conn) {
                 self.parts.meters.sample(peer, &stats, &mut self.out);
                 self.parts.streams.measured(now, peer, &stats);
+                self.parts.pipes.measured(peer, &stats);
             }
         }
         self.parts.streams.advise(now, &mut self.out);

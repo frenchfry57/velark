@@ -55,6 +55,15 @@ class Together(unittest.TestCase):
         self.assertEqual(self.wait(a, kit.STATE).value, 1)
         self.assertEqual(sorted(b.members(at_b)), sorted([who_a, who_b]))
 
+        # Only B learns of the first, so the second is what A hears of first.
+        self.server.set(room, 8, b"ace", members=[who_b])
+        card = self.wait(b, kit.STATE)
+        if card.item == 7:
+            card = self.wait(b, kit.STATE)
+        self.assertEqual((card.item, card.data), (8, b"ace"))
+        self.server.set(room, 9, b"two", members=[who_a])
+        self.assertEqual(self.wait(a, kit.STATE).item, 9)
+
         a.send(at_a, b"\0hi")
         said = self.wait(self.server, kit.MESSAGE)
         self.assertEqual((said.room, said.member, said.data), (room, who_a, b"\0hi"))
