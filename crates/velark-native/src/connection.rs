@@ -837,7 +837,7 @@ impl Connection {
         let (mut eliciting, mut lazy) = (false, false);
         let (mut covered, mut any_small) = (false, false);
         let free = probe || self.recovery.can_send(now);
-        let ahead = !free && self.overtakes() && self.recovery.can_overtake();
+        let ahead = !free && self.overtakes() && self.recovery.can_overtake(now);
         if self.backlog.any() && (free || ahead) {
             let channels = &mut self.channels;
             self.recovery.go_along(now, |s| {

@@ -403,6 +403,8 @@ pub(crate) struct Recovery {
     earlier: f64,
     /// Since when and how much, for [`COLLAPSE`].
     lately: (Instant, u64),
+    lately_rtt: Duration,
+    top: u64,
     /// Packets from this one on were sent after the window followed a slower line.
     followed: u64,
     arrival: f64,
@@ -499,6 +501,8 @@ impl Recovery {
             round_bytes: 0,
             earlier: 0.0,
             lately: (now, 0),
+            lately_rtt: Duration::MAX,
+            top: 0,
             followed: 0,
             arrival: 0.0,
             round_due: now,
@@ -891,11 +895,18 @@ impl Recovery {
         self.lately = (now, 0);
         let rate = bytes as f64 / took.as_secs_f64();
         let least = self.recent.iter().min().copied().unwrap_or_default();
+        let before = std::mem::replace(&mut self.lately_rtt, least);
+        let rising = least.saturating_sub(before).as_secs_f64() >= K.grad * took.as_secs_f64();
+        let fell = match hurried && K.grad > 0.0 {
+            true => rising,
+            false => rate <= self.arrival.max(self.earlier) * slower,
+        };
+        let wait = if hurried { wait.max(Duration::from_secs_f64(self.min_rtt.0.as_secs_f64() * K.qfrac)) } else { wait };
         let holds = (rate * (self.min_rtt.0 + extra).as_secs_f64()) as u64;
         let holds = holds.max(INITIAL_WINDOW);
         if self.samples < 8
             || least <= self.min_rtt.0 + self.reorder + wait
-            || rate > self.arrival.max(self.earlier) * slower
+            || !fell
             || holds as f64 * cut > self.window as f64
             || self.contended(now)
             || (self.largest_acked.is_none_or(|pn| pn < self.followed)
@@ -917,6 +928,7 @@ impl Recovery {
             floor: Duration::MAX,
             rounds: 0,
         });
+        self.top = self.window.max(match self.drain { Some(d) if hurried => d.window, _ => 0 });
         (self.window, self.threshold) = (holds, holds);
         self.climb = None;
         self.recovering_since = Some(now);
@@ -1044,7 +1056,11 @@ impl Recovery {
     fn room(&self, now: Instant) -> u64 {
         let more = if self.target(now) < DELAY_TARGET {
             let first = MTU.max((self.window as f64 / K.room0) as u64);
-            (first << (self.empty - K.roomn as u32).min(20)).min((self.window as f64 / K.roommax) as u64)
+            let below = K.topmax > 0.0 && self.window < self.top;
+            let part = if below { K.topmax } else { K.roommax };
+            let first = if below { first.max(self.window / 16) } else { first };
+            let more = (first << (self.empty - K.roomn as u32).min(20)).min((self.window as f64 / part) as u64);
+            if below { more.min(self.top - self.window) } else { more }
         } else {
             (MTU << (self.empty - ROOM).min(20)).min(self.window / 8)
         };
@@ -1186,7 +1202,8 @@ impl Recovery {
         if let Some(d) = &mut self.drain {
             d.floor = d.floor.min(round_rtt);
             d.rounds += 1;
-            if d.rounds < if hurried { K.rounds as u8 } else { 3 } {
+            let gone = K.early > 0.0 && hurried && !d.refresh && d.floor <= self.min_rtt.0 + QUEUE_EVIDENCE;
+            if !gone && d.rounds < if hurried { K.rounds as u8 } else { 3 } {
                 return;
             }
             let (d, queue) = (*d, d.floor.saturating_sub(self.min_rtt.0));
@@ -2028,6 +2045,12 @@ pub(crate) struct Knobs {
     pub rounds: f64,
     pub keep: f64,
     pub memory: f64,
+    pub lossmem: f64,
+    pub qfrac: f64,
+    pub aheadrival: f64,
+    pub topmax: f64,
+    pub early: f64,
+    pub grad: f64,
 }
 pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let get = |name: &str, default: f64| {
@@ -2049,6 +2072,12 @@ pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         rounds: get("K_ROUNDS", 3.0),
         keep: get("K_KEEP", 0.0),
         memory: get("K_MEMORY", 0.0),
+        lossmem: get("K_LOSSMEM", 0.0),
+        qfrac: get("K_QFRAC", 0.0),
+        aheadrival: get("K_AHEADRIVAL", 1.0),
+        topmax: get("K_TOPMAX", 0.0),
+        early: get("K_EARLY", 0.0),
+        grad: get("K_GRAD", 0.0),
     }
 });
 fn ms(x: f64) -> Duration {
@@ -2062,8 +2091,9 @@ impl Recovery {
     pub fn rivalled(&self, now: Instant) -> bool {
         self.contended(now)
     }
-    pub fn can_overtake(&self) -> bool {
+    pub fn can_overtake(&self, now: Instant) -> bool {
         K.ahead >= 0.0
+            && (K.aheadrival > 0.0 || !(self.rival_lately(now) || self.contended(now)))
             && self.timeouts == 0
             && self.has_room()
             && self.in_flight + MTU <= self.window + (K.ahead * MTU as f64) as u64
