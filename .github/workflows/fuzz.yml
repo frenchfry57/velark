@@ -1,0 +1,51 @@
+name: Fuzz
+on:
+  push:
+    branches: [bench/security]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [velark-native, velark-kit]
+        seed: [500000000, 600000000, 700000000]
+    name: ${{ matrix.crate }} ${{ matrix.seed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --locked --release -p ${{ matrix.crate }} --lib --no-run
+      # What a fault looks like is for the maintainer first, so it is not printed readably.
+      - env:
+          FUZZ_SECS: 3000
+          FUZZ_SEED: ${{ matrix.seed }}
+        run: |
+          cat > ../pub.pem <<'KEY'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArHyztekwavWiioOC1d9u
+          54cyQYf8rTlTAyvVLeOX7qLfv688vDlJ7itCyghIuI6AJhf/IsVtNb/UBUxJmw/m
+          PIDxFdtyJTxdosFkWS4vF11KL4ygUdcZOL5K6OGYw3J4cd5AlZKECiT1OGpRqtHl
+          BAoPHclnSxjcNAuAs1fZfFHi7p0O/+DVWSC8/2uYcUnem6rOO4Bwz/0S+w2V/N6K
+          yzw42U/YUyL05zg/+yCamlkp2dWokCRi9TtJ8VUlQlYR7BA7tNgnG6HpyPkI1qkH
+          kVf/i9dsVCu61K1ANIjFvwcMwVPuxakoG+ZmDXRmRiRy3e1nSTnHYmPGMcvONyjZ
+          sPD93yt/5Gb99/C3Pwoqau+aonedm4CdssczMfkJHAPR+gQIhO+fT1O/04F8Mfsk
+          AjBeeg3rES2/LgsDr7DBaJvzn7eh+WHuVSvnJmnaxUyzmSOhfbhF7x0l3WwJKLka
+          Xnl4819d6BW9GxnHyxIjCMnbhxWUeon9rRHZ+dhmZxJhAgMBAAE=
+          -----END PUBLIC KEY-----
+          KEY
+          if cargo +stable test --locked --release -p ${{ matrix.crate }} --lib -- fuzz_ --nocapture > ../log 2>&1; then
+            grep -E '^fuzz: seeds|test result' ../log
+          else
+            grep -aoE 'fuzz failed at step.*' ../log | head -c 200 > ../line
+            [ -s ../line ] || echo "no seed" > ../line
+            openssl pkeyutl -encrypt -pubin -inkey ../pub.pem -pkeyopt rsa_padding_mode:oaep -in ../line | base64 -w0
+            echo; exit 1
+          fi
