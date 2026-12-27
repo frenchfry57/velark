@@ -187,6 +187,12 @@ negotiation is involved. A receiver tries the next epoch's key when a packet
 number calls for it, and moves on only if that packet authenticates. It keeps the
 previous key for 3 seconds for reordered packets.
 
+Every change costs a receiver several times what a packet does, so it takes only 64 in a
+row, and one more for each 100 ms that has passed. It drops a packet that would change
+keys sooner, before it derives anything, and the session goes on. Senders that keep to the
+rules above stay far below that: 64 changes by time are more than two hours of packets that
+all waited for the receiver, and nobody sends 2^20 packets in 100 ms.
+
 A jump leaves the replay window behind, so packets that it overtakes are dropped
 whatever their key. Repairs replace what is reliable or repaired. The acknowledgement
 of what arrived before the jump goes out as a frame of its own.
@@ -535,6 +541,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 | Memory exhaustion | Caps on sessions, half-open sessions, channels, windows, queues and reassembly, listed above |
 | Misuse of repair | Parity rows, counts and lengths are checked before use. A finished message ignores further frames. Sums are limited in number, span and size, and only messages come out of them. Forged loss reports only make a sender spend its own bounded redundancy |
 | CPU exhaustion by handshake | A global rate limit, of which requests without a cookie get a part |
+| CPU exhaustion by changes of keys | A limit on how often a peer may change them |
 | Optimistic ACKs | Random skipped packet numbers |
 | Redirecting a session with copied packets | A new address must return a token before it receives anything else |
 | ICMP forgeries | Ignored; only the idle timeout ends a silent session |

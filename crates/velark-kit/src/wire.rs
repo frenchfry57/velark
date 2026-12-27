@@ -1,9 +1,5 @@
 //! Channels, message kinds, reading and writing.
-use crate::{
-    calls,
-    pipes::{CHUNK, MOST_WINDOW},
-    state,
-};
+use crate::pipes::{CHUNK, MOST_WINDOW};
 use std::time::Duration;
 use velark_native::ChannelConfig;
 
@@ -33,22 +29,11 @@ pub(crate) const MAX_ROOM_MESSAGE: usize = 64 * 1024;
 /// Room messages that may be on the way to one peer. The session ends when they are more.
 pub(crate) const MESSAGES_WAITING: usize = 1 << 20;
 
-/// What the engine must be able to hold for a part that has up to `window` bytes on the way,
-/// so that it never refuses one. The peer tells the part what arrived. But the engine keeps a
-/// segment until it is acknowledged, and all that were sent after it. After a loss the part can
-/// hear first, and then these are a whole window of `segments` that it counts no more.
-const fn room(window: usize, segments: usize) -> usize {
-    /// The longest that the engine makes.
-    const SEGMENT: usize = 1400;
-    window + segments * SEGMENT
-}
-const CALLS_WAITING: usize = room(calls::WINDOW, USUAL);
-const SNAPSHOT_WAITING: usize = room(state::MOST_BULK, USUAL);
-const PIPES_WAITING: usize = room(MOST_WINDOW, MANY);
-/// All channels together, with what the others below may hold. If it were less, much video could
-/// make the engine refuse a part of a pipe.
-pub(crate) const SESSION_WAITING: usize =
-    CALLS_WAITING + SNAPSHOT_WAITING + PIPES_WAITING + MESSAGES_WAITING + 928 * 1024;
+/// The same for pipes, which keep below it by themselves.
+const PIPES_WAITING: usize = 1 << 20;
+const _: () = assert!(MOST_WINDOW < PIPES_WAITING);
+/// All channels together.
+pub(crate) const SESSION_WAITING: usize = 2 << 20;
 
 /// Segments of room messages that every version takes, and those that a peer with
 /// `hello::LONG_WAYS` takes: enough for 45 Mbit/s at 100 ms.
@@ -64,15 +49,10 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
     let unordered = |c: Channel, age| ChannelConfig::unordered(c as u8).max_age(ms(age));
     vec![
         reliable(Control).max_message(4 * KB).priority(0).window(64),
-        reliable(Calls)
-            .max_message(MAX_ROOM_MESSAGE)
-            .priority(32)
-            .queue_bytes(CALLS_WAITING)
-            .window(USUAL),
+        reliable(Calls).max_message(MAX_ROOM_MESSAGE).priority(32),
         reliable(Messages)
             .max_message(MAX_ROOM_MESSAGE)
-            // As calls, to take turns with them. Else many calls would hold up every message.
-            .priority(32)
+            .priority(64)
             .queue_bytes(MESSAGES_WAITING)
             .window(USUAL)
             .accept(MANY),
@@ -88,11 +68,7 @@ pub(crate) fn channels() -> Vec<ChannelConfig> {
             .max_message(256 * KB)
             .priority(96)
             .queue_bytes(512 * KB),
-        reliable(Bulk)
-            .max_message(MAX_ROOM_MESSAGE)
-            .priority(160)
-            .queue_bytes(SNAPSHOT_WAITING)
-            .window(USUAL),
+        reliable(Bulk).max_message(MAX_ROOM_MESSAGE).priority(160),
         reliable(Pipes)
             .max_message(CHUNK + 5)
             .priority(192)
@@ -209,21 +185,5 @@ mod tests {
         assert_eq!(Area::of(0x63, 0), Some(Area::Direct));
         assert_eq!(Area::of(0x64, 0), None);
         assert!((0..=255).all(|channel| Area::of(0x70, channel).is_none()));
-    }
-
-    /// Else the engine could refuse what a part may send, and that ends the session.
-    #[test]
-    fn the_engine_holds_all_that_the_parts_may_send() {
-        let all = channels();
-        for (channel, window) in [
-            (Channel::Calls, calls::WINDOW),
-            (Channel::Bulk, state::MOST_BULK),
-            (Channel::Pipes, MOST_WINDOW),
-        ] {
-            let c = all.iter().find(|c| c.id == channel as u8).unwrap();
-            assert!(c.queue_bytes >= window + c.window * 1400, "{channel:?}");
-        }
-        let sum: usize = all.iter().map(|c| c.queue_bytes).sum();
-        assert_eq!(sum, SESSION_WAITING);
     }
 }

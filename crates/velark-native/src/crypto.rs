@@ -9,6 +9,12 @@ pub(crate) const EPOCH_BITS: u32 = 20;
 pub(crate) const REKEY_AFTER: Duration = Duration::from_secs(120);
 /// How long the previous epoch's key survives to admit reordered packets.
 pub(crate) const KEY_GRACE: Duration = Duration::from_secs(3);
+/// Changes of keys taken from a peer in a row. Each one costs far more than a packet does. Of an
+/// honest peer, which changes by time, they are what it sends in two hours. So many may have waited
+/// for us if we slept.
+const CHANGES_AT_ONCE: u32 = 64;
+/// And one more for each time this has passed. No peer sends 2^20 packets in it.
+const CHANGE_EVERY: Duration = Duration::from_millis(100);
 /// Refuse to send near counter exhaustion. Unreachable in practice.
 const PN_LIMIT: u64 = 1 << 62;
 
@@ -154,6 +160,8 @@ pub(crate) struct Opener {
     /// Derived on demand. Holding it cannot advance state until a packet authenticates.
     next: Option<Epoch>,
     previous: Option<(Epoch, Instant)>,
+    /// When all changes of keys so far have been made up for.
+    settled: Option<Instant>,
 }
 impl Opener {
     pub fn new(split: &[u8; 32], transcript: &[u8]) -> Self {
@@ -161,6 +169,7 @@ impl Opener {
             current: Epoch::first(split, transcript),
             next: None,
             previous: None,
+            settled: None,
         }
     }
     /// Authenticate and decrypt a data packet in place.
@@ -177,6 +186,10 @@ impl Opener {
         let epoch = if number == self.current.number {
             &self.current
         } else if number == self.current.number + 1 {
+            // Before the keys are derived, since that is what costs.
+            if self.owed(now) >= CHANGE_EVERY * CHANGES_AT_ONCE {
+                return None;
+            }
             self.next.get_or_insert_with(|| self.current.next())
         } else {
             let (old, _) = self.previous.as_ref()?;
@@ -192,8 +205,13 @@ impl Opener {
         {
             let old = std::mem::replace(&mut self.current, next);
             self.previous = Some((old, now + KEY_GRACE));
+            self.settled = Some(now + self.owed(now) + CHANGE_EVERY);
         }
         Some(body)
+    }
+    fn owed(&self, now: Instant) -> Duration {
+        let settled = self.settled.unwrap_or(now);
+        settled.saturating_duration_since(now)
     }
     /// When the previous key must be erased.
     pub fn expiry(&self) -> Option<Instant> {
@@ -290,6 +308,58 @@ mod tests {
         s.next_pn = PN_LIMIT;
         s.epoch.number = PN_LIMIT >> EPOCH_BITS;
         assert!(s.seal(now, 1, &mut [0; 64], HEADER, 20).is_none());
+    }
+
+    /// Seal packets, each after the longest use of a key.
+    fn changes(s: &mut Sealer, at: &mut Instant, count: u32) -> Vec<(u64, Vec<u8>)> {
+        let one = |_| {
+            *at += REKEY_AFTER;
+            seal(s, *at)
+        };
+        (0..count).map(one).collect()
+    }
+
+    #[test]
+    fn a_peer_that_changes_keys_all_the_time_is_slowed_down() {
+        let now = Instant::now();
+        let (mut s, mut o) = pair(now);
+        let mut theirs = now;
+        for (pn, mut packet) in changes(&mut s, &mut theirs, CHANGES_AT_ONCE) {
+            assert!(o.open(now, pn, &mut packet, HEADER).is_some());
+        }
+        // Without a change there is no limit.
+        for _ in 0..1000 {
+            let (pn, mut packet) = seal(&mut s, theirs);
+            assert!(o.open(now, pn, &mut packet, HEADER).is_some());
+        }
+        let more = changes(&mut s, &mut theirs, 2);
+        let mut open = |at, i: usize| {
+            let (pn, packet) = &more[i];
+            o.open(at, *pn, &mut packet.clone(), HEADER).is_some()
+        };
+        assert!(!open(now, 0));
+        // It is like a loss: what repeats it gets through a little later.
+        let later = now + CHANGE_EVERY;
+        assert!(open(later, 0));
+        assert!(!open(later, 1));
+        assert!(o.next.is_none(), "it derived keys for a packet it refused");
+    }
+
+    #[test]
+    fn honest_changes_of_keys_stay_below_the_limit() {
+        // Almost two hours of packets that all waited while we slept.
+        let mut at = Instant::now();
+        let (mut s, mut o) = pair(at);
+        for (pn, mut packet) in changes(&mut s, &mut at, 58) {
+            assert!(o.open(at, pn, &mut packet, HEADER).is_some());
+        }
+        // Then ten million packets a second.
+        for _ in 0..1000 {
+            at += Duration::from_millis(105);
+            s.next_pn = (s.epoch.number + 1) << EPOCH_BITS;
+            let (pn, mut packet) = seal(&mut s, at);
+            assert!(o.open(at, pn, &mut packet, HEADER).is_some());
+        }
     }
 
     /// Acknowledgements carry 16 bits of a packet number, and a change of keys skips many.

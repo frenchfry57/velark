@@ -90,10 +90,6 @@ impl Path {
         let tolerated = target / self.retry_fails().powi(retries);
         (self.loss > tolerated).then_some(tolerated)
     }
-    /// Whether [`Path::rate`] is above zero, which is much quicker to tell.
-    pub fn needs_sums(&self, lifetime: Duration) -> bool {
-        self.residual(lifetime).is_some()
-    }
     /// Chance that a retransmission does not help either.
     fn retry_fails(&self) -> f64 {
         let same_burst = (self.burst.as_secs_f64() / self.rtt.as_secs_f64().max(1e-6)).min(1.0);
@@ -147,65 +143,54 @@ impl Path {
         let packets = (packets as usize).clamp(1, crate::shield::COVERED);
         let most = if self.congested { 0.5 } else { 3.0 };
         // If all that is allowed cannot reach the goal, take the least that does nearly as well.
-        let enough = tolerated.max(self.unrepaired(most, packets, f64::MAX) * 1.2);
+        let enough = tolerated.max(self.unrepaired(most, packets) * 1.2);
         [0.2, 0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 1.5, 2.0]
             .into_iter()
-            .find(|r| *r >= most || self.unrepaired(*r, packets, enough) <= enough)
+            .find(|r| *r >= most || self.unrepaired(*r, packets) <= enough)
             .unwrap_or(most) as f32
     }
     /// Chance that a message is lost and that the sums in the next `packets` packets, `rate`
     /// in each, do not make up for it. A sum that arrives makes up for one of the packets lost
-    /// before it, but any of them is back only once all are. Stops once it is above `limit`.
-    fn unrepaired(&self, rate: f64, packets: usize, limit: f64) -> f64 {
+    /// before it, but any of them is back only once all are.
+    fn unrepaired(&self, rate: f64, packets: usize) -> f64 {
         /// More losses than this at once count as this many.
         const MOST: usize = 24;
         const BEFORE: usize = 16;
         let enter = (self.loss * (1.0 - self.again) / (1.0 - self.loss)).clamp(0.0, 1.0);
-        let again = self.again;
         // How far the message is from the next sum matters if not every packet has one.
-        let phases = (1.0 / rate).ceil().clamp(1.0, 5.0);
+        let phases = (1.0 / rate).ceil().clamp(1.0, 5.0) as usize;
         let mut total = 0.0;
-        for phase in 0..phases as usize {
-            // Chance of each number of losses not made up for, if the last packet arrived and
-            // if it was lost.
-            let (mut arrived, mut lost) = ([0.0; MOST + 1], [0.0; MOST + 1]);
-            arrived[0] = 1.0 - self.loss;
-            lost[1] = self.loss;
+        for phase in 0..phases {
+            // Chance of each number of losses not made up for, by whether the last packet
+            // arrived or was lost.
+            let mut states = [[0.0; MOST + 1]; 2];
+            states[0][0] = 1.0 - self.loss;
+            states[1][1] = self.loss;
             let mut owed = 0.0;
             let mine = BEFORE + phase;
             for step in 0..=mine + packets {
                 owed += rate;
                 let sums = owed as usize;
                 owed -= sums as f64;
-                // What the next packet makes of it. Kept plain, so that it runs on vectors.
-                let (mut arrives, mut fails) = ([0.0; MOST + 1], [0.0; MOST + 1]);
-                for n in 0..=MOST {
-                    arrives[n] = arrived[n] * (1.0 - enter) + lost[n] * (1.0 - again);
-                    fails[n] = arrived[n] * enter + lost[n] * again;
-                }
-                // One more is missing.
-                lost[0] = 0.0;
-                lost[1..].copy_from_slice(&fails[..MOST]);
-                lost[MOST] += fails[MOST];
-                // Or some are made up for.
-                arrived = [0.0; MOST + 1];
-                // The message itself has to be lost to need repair.
-                if step != mine {
-                    let (made_up, rest) = arrives.split_at(sums.min(MOST));
-                    arrived[..rest.len()].copy_from_slice(rest);
-                    arrived[0] += made_up.iter().sum::<f64>();
+                let mut next = [[0.0; MOST + 1]; 2];
+                for (row, loses) in states.iter().zip([enter, self.again]) {
+                    for (missing, chance) in row.iter().enumerate() {
+                        next[1][(missing + 1).min(MOST)] += chance * loses;
+                        // The message itself has to be lost to need repair.
+                        if step != mine {
+                            next[0][missing.saturating_sub(sums)] += chance * (1.0 - loses);
+                        }
+                    }
                 }
                 if step > mine {
                     // All losses are made up for, and so is this message.
-                    arrived[0] = 0.0;
+                    next[0][0] = 0.0;
                 }
+                states = next;
             }
-            total += arrived.iter().chain(&lost).sum::<f64>();
-            if total > limit * phases {
-                break;
-            }
+            total += states.iter().flatten().sum::<f64>();
         }
-        total / phases
+        total / phases as f64
     }
 
     /// Parity shards for a message of `k` data shards.
@@ -306,7 +291,7 @@ mod tests {
                 again,
                 ..path(100, loss)
             };
-            p.unrepaired(rate, packets, f64::MAX)
+            p.unrepaired(rate, packets)
         });
     }
 

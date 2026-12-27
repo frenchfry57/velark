@@ -82,7 +82,7 @@ declares these for every session. Applications do not use the engine's channels 
 | ---: | --- | ---: | --- |
 | 0 | reliable | 0 | Hello, join, leave, errors, introductions |
 | 1 | reliable | 32 | Calls and answers |
-| 2 | reliable | 32 | Room messages |
+| 2 | reliable | 64 | Room messages |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
@@ -92,8 +92,6 @@ declares these for every session. Applications do not use the engine's channels 
 
 * **State does not use a `latest` channel.** Such a channel keeps one message, so a
   newer value of one key would throw away the value of another. State has versions of its own.
-* **Calls and room messages take turns,** since they have the same priority. A client that keeps
-  many calls going would otherwise get no message, and lose its session once too many wait.
 * **A slow call delays later calls to the same peer only while its bytes are in transit.**
   Answers may return in any order.
 
@@ -133,12 +131,6 @@ and all keys changed or removed since. A client applies it only if it has that b
 acknowledges the tick. The server always builds on the newest tick the client acknowledged,
 so a lost update needs no repair: the next one contains it. A new member, or one that fell
 behind the oldest remembered removal, gets a full snapshot on channel 6.
-
-A key can be for some members only. The others get neither the key nor a message because of it,
-and one that may see it no more gets a removal. The server remembers for each member which keys
-turned to it or away and at which version, as many as it remembers removals. Clients do not know
-of any of this. The versions count the changes of all rooms, so the number itself still tells how
-many there were.
 
 **Calls.** A request holds an id (4), a method (2), the time the caller will still wait in
 milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
@@ -306,7 +298,7 @@ disconnected, and never slows down others.
 | Rooms joined | 8 |
 | Calls in flight | 64 |
 | Open streams | 8 |
-| Waiting to be sent | 3.8 MiB, of these 1 MiB of room messages |
+| Waiting to be sent | 1 MiB |
 
 | Per room | Default |
 | --- | ---: |
@@ -326,11 +318,9 @@ chooses who hears whom, for example the nearest speakers, with `room.route(membe
   members, and the documentation must say so wherever it talks about voice.
 * Early messages stay off. Anything that has an effect must not travel with a handshake.
 
-The kit sets `Config::session_queue_bytes` to 3.8 MiB. The limit includes payloads
+The kit sets `Config::session_queue_bytes` to 1 MiB. The limit includes payloads
 retained for repair across all channels. If the queue cannot admit a reliable
-message, the session closes. Calls, snapshots and pipes never cause that. Each keeps to a
-window of its own, and the queue holds that window and one of the engine, since after a loss
-the peer can report what arrived before the engine hears of it. A refused media frame is dropped and an unacknowledged
+message, the session closes. A refused media frame is dropped and an unacknowledged
 state change is offered again.
 
 ## What the engine lacks
