@@ -49,3 +49,8 @@ pub use video::FrameKind;
 
 #[cfg(test)]
 mod attack;
+
+/// Runs the first program in the README of the repository, which is not part of the package.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct FirstProgram;

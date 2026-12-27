@@ -1,7 +1,7 @@
 # Framework design
 
-**Only step 0 of this exists**, the skeleton in [`crates/velark-kit`](../crates/velark-kit/README.md).
-This is the plan for that crate on top of
+**Steps 0 to E and most of G exist** in [`crates/velark-kit`](../crates/velark-kit/README.md), see
+[Building it](#building-it). This is the plan for that crate on top of
 `velark-native`. It fixes the names, promises and boundaries, so that several people can
 build its parts at the same time and have them fit.
 
@@ -302,7 +302,7 @@ disconnected, and never slows down others.
 | Remembered removals | 4096 |
 
 Relaying one speaker to a full room costs 255 copies, encrypted one by one. So an application
-chooses who hears whom, for example the nearest speakers, with `room.route(stream, members)`.
+chooses who hears whom, for example the nearest speakers, with `room.route(member, Route::Only(listeners))`.
 
 ## Trust
 
