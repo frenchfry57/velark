@@ -1,0 +1,37 @@
+name: Measure
+on:
+  push:
+    branches: [bench/security-vectors]
+permissions:
+  contents: read
+jobs:
+  vectors:
+    name: all vectors
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          rustup toolchain install stable --profile minimal
+          git checkout -qf --detach 154d5eddd1cf297d57ffa2caa1414862dfd0ce3f
+          mkdir ../vec; cd ../vec
+          W=https://raw.githubusercontent.com/C2SP/wycheproof/d5f724a21e449bbf8f142e032a6bf86884f2851c/testvectors_v1
+          for f in x25519 chacha20_poly1305 aes_gcm hmac_sha256; do curl -sSfLO $W/${f}_test.json; done
+          curl -sSfLO https://raw.githubusercontent.com/BLAKE2/BLAKE2/5cbb39c9ef8007f0b63723e3aea06cd0887e36ad/testvectors/blake2-kat.json
+          N=$GITHUB_WORKSPACE/crates/velark-native/src/noise/vectors; Y=$GITHUB_WORKSPACE/crates/velark-sys/src/vectors
+          J='def d: if .=="" then "-" else . end; .testGroups[]|select((.ivSize//96)==96 and (.keySize//256)==256)|.tests[]|[.key,.iv,(.aad|d),(.msg|d),(.ct|d),.tag,.result]|join(" ")'
+          jq -r '.testGroups[].tests[]|"\(.private) \(.public) \(.shared)"' x25519_test.json > $N/x25519.txt
+          jq -r "$J" chacha20_poly1305_test.json > $N/chacha20poly1305.txt
+          jq -r "$J" aes_gcm_test.json > $Y/aes256gcm.txt
+          jq -r '.testGroups[]|select(.keySize==256 and .tagSize==256)|.tests[]|[.key,(if .msg=="" then "-" else .msg end),.tag,.result]|join(" ")' hmac_sha256_test.json > $Y/hmac_sha256.txt
+          jq -r '.[]|select(.hash=="blake2s" and .key=="")|.out' blake2-kat.json | awk '{print NR-1, $1}' > $N/blake2s.txt
+          cd $GITHUB_WORKSPACE; git status --short; wc -l $N/*.txt $Y/*.txt
+          cargo +stable test --locked -p velark-native --lib -- noise
+          cargo +stable test --locked -p velark-sys --lib
