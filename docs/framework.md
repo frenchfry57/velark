@@ -298,7 +298,7 @@ disconnected, and never slows down others.
 | Rooms joined | 8 |
 | Calls in flight | 64 |
 | Open streams | 8 |
-| Waiting to be sent | 1 MiB |
+| Waiting to be sent | 3.8 MiB, of these 1 MiB of room messages |
 
 | Per room | Default |
 | --- | ---: |
@@ -318,9 +318,11 @@ chooses who hears whom, for example the nearest speakers, with `room.route(membe
   members, and the documentation must say so wherever it talks about voice.
 * Early messages stay off. Anything that has an effect must not travel with a handshake.
 
-The kit sets `Config::session_queue_bytes` to 1 MiB. The limit includes payloads
+The kit sets `Config::session_queue_bytes` to 3.8 MiB. The limit includes payloads
 retained for repair across all channels. If the queue cannot admit a reliable
-message, the session closes. A refused media frame is dropped and an unacknowledged
+message, the session closes. Calls, snapshots and pipes never cause that. Each keeps to a
+window of its own, and the queue holds that window and one of the engine, since after a loss
+the peer can report what arrived before the engine hears of it. A refused media frame is dropped and an unacknowledged
 state change is offered again.
 
 ## What the engine lacks
