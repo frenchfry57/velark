@@ -404,6 +404,8 @@ pub(crate) struct Recovery {
     pub skipped: Option<u64>,
 
     srtt: Option<Duration>,
+    /// What stands in for it before the first sample.
+    first: Duration,
     rttvar: Duration,
     latest: Duration,
     min_rtt: (Duration, Instant),
@@ -506,6 +508,7 @@ impl Recovery {
             larger: Doubt::default(),
             skipped: None,
             srtt: None,
+            first: INITIAL_RTT,
             rttvar: INITIAL_RTT / 2,
             latest: INITIAL_RTT,
             min_rtt: (Duration::MAX, now),
@@ -567,6 +570,13 @@ impl Recovery {
             lost: 0,
         }
     }
+    /// The handshake took this long, so what is lost before the first acknowledgement need not
+    /// wait as on a long path. A longer time proves nothing: the application may have been slow.
+    pub fn expect(&mut self, rtt: Duration) {
+        self.first = rtt.min(INITIAL_RTT);
+        self.rttvar = self.first / 2;
+        self.latest = self.first;
+    }
     pub fn rtt(&self) -> Option<Duration> {
         self.srtt
     }
@@ -606,7 +616,7 @@ impl Recovery {
         Capacity {
             now: self.window.saturating_sub(self.in_flight) as usize,
             per_second: self.window as f64
-                / self.srtt.unwrap_or(INITIAL_RTT).as_secs_f64().max(1e-6),
+                / self.srtt.unwrap_or(self.first).as_secs_f64().max(1e-6),
         }
     }
     /// Path conditions, if they moved enough to plan repairs anew.
@@ -652,7 +662,7 @@ impl Recovery {
         } else {
             1.25
         };
-        let srtt = self.srtt.unwrap_or(INITIAL_RTT).as_secs_f64().max(1e-6);
+        let srtt = self.srtt.unwrap_or(self.first).as_secs_f64().max(1e-6);
         gain * self.window as f64 / srtt
     }
     /// Two timer ticks' worth, since timers rarely fire more than once per
@@ -782,7 +792,7 @@ impl Recovery {
                 // A later packet was acknowledged first, so the path reorders.
                 let took = now.saturating_duration_since(p.at);
                 let extra = took.saturating_sub(self.delivered);
-                let limit = self.srtt.unwrap_or(INITIAL_RTT);
+                let limit = self.srtt.unwrap_or(self.first);
                 self.reorder = self.reorder.max(extra * 9 / 8).min(limit);
                 self.reordered_at = now;
             }
@@ -1118,7 +1128,7 @@ impl Recovery {
     /// Grow towards where the curve is a round trip later.
     fn follow(&mut self, cubic: Cubic, now: Instant, bytes: u64) {
         // Spread over the round trip in which the acknowledgements come.
-        let target = cubic.target(now + self.srtt.unwrap_or(INITIAL_RTT));
+        let target = cubic.target(now + self.srtt.unwrap_or(self.first));
         let missing = target.min(self.window * 3 / 2).saturating_sub(self.window);
         self.window = (self.window + missing * bytes / self.window).min(MAX_WINDOW);
     }
@@ -1394,7 +1404,7 @@ impl Recovery {
     /// Drop settled packets in sending order and learn from them. A lost one is kept for a
     /// while, since it may only be late, and for `unheard` if no later one is acknowledged.
     fn forget(&mut self, now: Instant, unheard: Duration) {
-        let patience = self.srtt.unwrap_or(INITIAL_RTT) + self.reorder + self.delivered;
+        let patience = self.srtt.unwrap_or(self.first) + self.reorder + self.delivered;
         while let Some(p) = self.sent.front() {
             let lost = match p.status {
                 Status::Flying => break,
@@ -1439,13 +1449,13 @@ impl Recovery {
 
     fn base_timeout(&self, lazy: bool) -> Duration {
         let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
-        self.srtt.unwrap_or(INITIAL_RTT) + (self.rttvar * 4).max(GRANULARITY) + delay
+        self.srtt.unwrap_or(self.first) + (self.rttvar * 4).max(GRANULARITY) + delay
     }
     /// The wait before silence counts against a packet. On a path that jitters less than a
     /// peer's timer, that is more than the wait before asking again. Elsewhere they are one.
     fn patience(&self, lazy: bool) -> Duration {
         let delay = if lazy { LAZY_ACK_DELAY } else { MAX_ACK_DELAY };
-        let late = self.srtt.unwrap_or(INITIAL_RTT) + delay + PEER_TIMER;
+        let late = self.srtt.unwrap_or(self.first) + delay + PEER_TIMER;
         self.base_timeout(lazy).max(late)
     }
     fn timeout(&self, lazy: bool) -> Duration {
