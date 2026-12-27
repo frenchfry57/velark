@@ -189,6 +189,45 @@ impl PipeWriter {
             self.shared.changed.notified().await;
         }
     }
+    /// As much of the beginning of `bytes` as there is room for right now, and how much that
+    /// was. Never waits, for programs with a loop of their own. After less than all of it, wait
+    /// for `writable`.
+    pub fn try_write(&mut self, bytes: &[u8]) -> Result<usize, PipeError> {
+        let mut s = self.shared.lock();
+        if let Some(outcome) = s.outcome {
+            return Err(outcome.err().unwrap_or(PipeError::Lost));
+        }
+        let taken = bytes.len().min(STAGED - s.staged.len());
+        s.staged.extend(&bytes[..taken]);
+        drop(s);
+        nudge(&self.handle, self.peer);
+        Ok(taken)
+    }
+    /// Waits until there is room for 64 KiB. Cancelling it loses nothing.
+    pub async fn writable(&mut self) -> Result<(), PipeError> {
+        loop {
+            {
+                let s = self.shared.lock();
+                if let Some(outcome) = s.outcome {
+                    return Err(outcome.err().unwrap_or(PipeError::Lost));
+                }
+                if s.staged.len() <= STAGED / 2 {
+                    return Ok(());
+                }
+            }
+            self.shared.changed.notified().await;
+        }
+    }
+    /// Waits until the pipe takes no more, and says why. So a program that has nothing to write
+    /// at the moment also hears of it. Cancelling it loses nothing.
+    pub async fn stopped(&mut self) -> PipeError {
+        loop {
+            if let Some(outcome) = self.shared.lock().outcome {
+                return outcome.err().unwrap_or(PipeError::Lost);
+            }
+            self.shared.changed.notified().await;
+        }
+    }
     /// No more will come. Returns once the application at the other end has read all of it,
     /// so `Ok` means that nothing is missing there. Cancelling this does not stop the pipe.
     pub async fn finish(self) -> Result<(), PipeError> {

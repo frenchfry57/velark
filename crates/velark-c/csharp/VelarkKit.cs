@@ -1,5 +1,5 @@
-// velark-kit for C#: rooms, shared state, calls and streams. Needs Velark.cs beside it, and a
-// library built with `cargo build --release -p velark-c --features kit`.
+// velark-kit for C#: rooms, shared state, calls, streams and pipes. Needs Velark.cs beside it, and
+// a library built with `cargo build --release -p velark-c --features kit`.
 // ../include/velark_kit.h explains every event, setting and function.
 //
 // A node has a thread of its own for the network, and you take its events when you like. In Unity
@@ -61,7 +61,15 @@ namespace Velark.Kit
         /// <summary>Our Stream. Push a key frame.</summary>
         KeyWanted = 23,
         /// <summary>Peer. Code is 0 good, 1 fair, 2 poor. Value is the round trip in microseconds.</summary>
-        Quality = 24
+        Quality = 24,
+        /// <summary>Request, Peer, and Data is the label. AcceptPipe or StopPipe.</summary>
+        PipeOffered = 25,
+        /// <summary>Request, Peer, Data: the next bytes of a pipe.</summary>
+        PipeData = 26,
+        /// <summary>Request, Peer. There is room again: WritePipe.</summary>
+        PipeWritable = 27,
+        /// <summary>Request, Peer. Without an Error nothing is missing. Else Error, and Code.</summary>
+        PipeEnded = 28
     }
     public enum StreamKind : uint { Voice = 0, Video = 1, Data = 2 }
     /// <summary>Who gets what members send: only members, the server too, or it alone.</summary>
@@ -356,6 +364,33 @@ namespace Velark.Kit
             return true;
         }
         public void CloseStream(uint stream) { Check(NativeKit.velark_stream_close(Open(), stream)); }
+
+        // ---- pipes: files and all else that is large ----
+
+        /// <summary>Start to send something. For a client, 0 is the server. The other side gets
+        /// PipeOffered with the label. Returns the Request of every event of this pipe.</summary>
+        public uint OpenPipe(byte[] label, ulong peer = 0)
+        {
+            uint pipe;
+            Check(NativeKit.velark_node_open_pipe(Open(), peer, label, Size(label), out pipe));
+            return pipe;
+        }
+        /// <summary>Take what PipeOffered offers. PipeData follows until PipeEnded.</summary>
+        public void AcceptPipe(uint pipe) { Check(NativeKit.velark_pipe_accept(Open(), pipe)); }
+        /// <summary>Send data from start on, as much as there is room for. Never waits. Returns where
+        /// to go on. If that is not the end, do so at the next PipeWritable.</summary>
+        public int WritePipe(uint pipe, byte[] data, int start = 0)
+        {
+            if (start < 0 || start > data.Length) throw new ArgumentOutOfRangeException("start");
+            UIntPtr length = new UIntPtr((uint)(data.Length - start)), taken;
+            if (start == data.Length) data = new byte[1];
+            Check(NativeKit.velark_pipe_write(Open(), pipe, ref data[start % data.Length], length, out taken));
+            return start + (int)taken.ToUInt32();
+        }
+        /// <summary>That was all. PipeEnded follows once the other side has all of it.</summary>
+        public void FinishPipe(uint pipe) { Check(NativeKit.velark_pipe_finish(Open(), pipe)); }
+        /// <summary>Refuse an offer, or stop reading or writing.</summary>
+        public void StopPipe(uint pipe, ushort code = 0) { Check(NativeKit.velark_pipe_stop(Open(), pipe, code)); }
     }
 
     static class NativeKit
@@ -409,5 +444,10 @@ namespace Velark.Kit
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_hear(IntPtr node, ulong room, uint kind, uint hear);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_stream_push(IntPtr node, uint stream, ulong capturedUs, uint frame, byte[] data, UIntPtr length);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_stream_close(IntPtr node, uint stream);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_open_pipe(IntPtr node, ulong peer, byte[] label, UIntPtr length, out uint pipe);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_pipe_accept(IntPtr node, uint pipe);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_pipe_write(IntPtr node, uint pipe, ref byte data, UIntPtr length, out UIntPtr taken);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_pipe_finish(IntPtr node, uint pipe);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_pipe_stop(IntPtr node, uint pipe, uint code);
     }
 }

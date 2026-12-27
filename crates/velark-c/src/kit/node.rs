@@ -2,7 +2,7 @@
 use super::{RawKitEvent, constants::*};
 use crate::{Failure, Outcome, constants::*};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     net::SocketAddr,
     pin::{Pin, pin},
@@ -18,8 +18,8 @@ use tokio::{
 };
 use velark_kit::{
     Call, CallError, Error, Event, FrameKind, Grade, Hear, Identity, JoinError, JoinRequest,
-    Limits, MemberId, PeerId, PublicKey, Reason, Room, RoomError, StateError, Stream, StreamError,
-    StreamKind,
+    Limits, MemberId, PeerId, PipeError, PipeOffer, PipeReader, PipeWriter, PublicKey, Reason,
+    Room, RoomError, StateError, Stream, StreamError, StreamKind,
 };
 
 /// How long a function that asks the thread of the node waits for it, and how long the peers
@@ -45,6 +45,45 @@ enum Done {
     Failed(u64, Failure),
 }
 
+/// What the caller knows as a pipe.
+enum Pipe {
+    Offered(PipeOffer),
+    Reading(PipeReader),
+    /// `short` if the caller had more than there was room for.
+    Writing {
+        writer: PipeWriter,
+        short: bool,
+    },
+    Finishing(Pin<Box<dyn Future<Output = Result<(), PipeError>> + Send>>),
+}
+enum News {
+    Data(Vec<u8>),
+    Writable,
+    Ended(Result<(), PipeError>),
+}
+impl Pipe {
+    /// Losing this future loses nothing.
+    async fn news(&mut self) -> News {
+        match self {
+            Self::Offered(_) => std::future::pending().await,
+            Self::Reading(reader) => match reader.read().await {
+                Ok(Some(data)) => News::Data(data),
+                Ok(None) => News::Ended(Ok(())),
+                Err(e) => News::Ended(Err(e)),
+            },
+            Self::Writing {
+                writer,
+                short: true,
+            } => match writer.writable().await {
+                Ok(()) => News::Writable,
+                Err(e) => News::Ended(Err(e)),
+            },
+            Self::Writing { writer, .. } => News::Ended(Err(writer.stopped().await)),
+            Self::Finishing(end) => News::Ended(end.await),
+        }
+    }
+}
+
 enum State {
     Dialing(JoinHandle<Result<velark_kit::Node, Error>>),
     Up(Box<velark_kit::Node>),
@@ -60,6 +99,12 @@ pub struct Node {
     asks: HashMap<u32, JoinRequest>,
     calls: HashMap<u32, Call>,
     streams: HashMap<u32, (u64, Stream)>,
+    /// With the peer at the other end.
+    pipes: BTreeMap<u32, (u64, Pipe)>,
+    /// The pipe that had news last. The one after it is looked at first.
+    turn: u32,
+    /// Why the node ended. Said after the end of every pipe, which may still hold data.
+    ended: Option<Arc<Error>>,
     /// The rooms of a client, by the id that `Rejoined` names them with.
     rooms: HashMap<u16, u64>,
     /// Those of a session that was lost.
@@ -116,6 +161,9 @@ impl Node {
             asks: HashMap::new(),
             calls: HashMap::new(),
             streams: HashMap::new(),
+            pipes: BTreeMap::new(),
+            turn: 0,
+            ended: None,
             rooms: HashMap::new(),
             parked: HashMap::new(),
             joins: 0,
@@ -144,8 +192,9 @@ impl Node {
     }
     /// End all sessions and tell the peers.
     pub(super) fn close(mut self) {
-        // Streams first: they need the node for their goodbye.
+        // These first: they need the node for their goodbye.
         self.streams.clear();
+        self.pipes.clear();
         let State::Up(node) = std::mem::replace(&mut self.state, State::Over) else {
             return self.runtime.shutdown_background();
         };
@@ -239,16 +288,31 @@ impl Node {
                     None => continue,
                 }
             }
+            if let Some(e) = self.ended.take_if(|_| self.pipes.is_empty()) {
+                return Some(over(&e));
+            }
             let held = self.held.is_some();
             // Timers and sockets are the business of the other thread, so without waiting a
             // single look is enough.
             let next = match wait.is_zero() {
                 true => {
                     let _inside = self.runtime.enter();
-                    now(wake(&mut self.state, &mut self.finished, held))
+                    now(wake(
+                        &mut self.state,
+                        &mut self.finished,
+                        &mut self.pipes,
+                        self.turn,
+                        held,
+                    ))
                 }
                 false => {
-                    let next = wake(&mut self.state, &mut self.finished, held);
+                    let next = wake(
+                        &mut self.state,
+                        &mut self.finished,
+                        &mut self.pipes,
+                        self.turn,
+                        held,
+                    );
                     let within = async { timeout(wait, next).await.ok() };
                     self.runtime.block_on(within)
                 }
@@ -267,8 +331,12 @@ impl Node {
                 Next::Over(e) => {
                     self.state = State::Over;
                     self.streams.clear();
-                    Some(over(&e))
+                    self.pipes
+                        .retain(|_, (_, p)| !matches!(p, Pipe::Offered(_)));
+                    self.ended = Some(e);
+                    None
                 }
+                Next::Pipe(number, news) => Some(self.pipe_news(number, news)),
             };
             if shown.is_some() {
                 return shown;
@@ -325,6 +393,33 @@ impl Node {
             },
         }
     }
+    fn pipe_news(&mut self, number: u32, news: News) -> RawKitEvent {
+        self.turn = number;
+        let peer = self.pipes.get(&number).map_or(0, |(peer, _)| *peer);
+        let event = match news {
+            News::Data(data) => self.lend(VELARK_KIT_PIPE_DATA, data),
+            News::Writable => {
+                if let Some((_, Pipe::Writing { short, .. })) = self.pipes.get_mut(&number) {
+                    *short = false;
+                }
+                RawKitEvent::new(VELARK_KIT_PIPE_WRITABLE)
+            }
+            News::Ended(how) => {
+                self.pipes.remove(&number);
+                let (error, code) = how.map_or_else(pipe_error, |()| (0, 0));
+                RawKitEvent {
+                    error,
+                    code,
+                    ..RawKitEvent::new(VELARK_KIT_PIPE_ENDED)
+                }
+            }
+        };
+        RawKitEvent {
+            request: number,
+            peer,
+            ..event
+        }
+    }
     /// An event with data that stays until the next one.
     fn lend(&mut self, kind: u32, data: Vec<u8>) -> RawKitEvent {
         self.lent.data = data;
@@ -349,6 +444,8 @@ impl Node {
             } => {
                 self.asks.retain(|_, a| a.peer() != peer);
                 self.calls.retain(|_, c| c.peer() != peer);
+                let gone = |p: &Pipe| matches!(p, Pipe::Offered(o) if o.peer() == peer);
+                self.pipes.retain(|_, (_, p)| !gone(p));
                 self.parked.extend(self.rooms.drain());
                 self.streams.clear();
                 let (reason, code) = reason_code(reason);
@@ -502,7 +599,17 @@ impl Node {
                 value: micros(quality.round_trip),
                 ..new(VELARK_KIT_QUALITY)
             },
-            // Dropping an offer of a pipe refuses it. Neither exists here yet.
+            Event::Pipe(offer) => {
+                let (request, peer) = (self.number(), offer.peer().get());
+                let label = offer.label().to_vec();
+                self.pipes.insert(request, (peer, Pipe::Offered(offer)));
+                RawKitEvent {
+                    request,
+                    peer,
+                    ..self.lend(VELARK_KIT_PIPE_OFFERED, label)
+                }
+            }
+            // Direct connections do not exist here yet.
             _ => return None,
         })
     }
@@ -716,6 +823,73 @@ impl Node {
         let closed = self.streams.remove(&stream);
         closed.map(drop).ok_or(VELARK_ERROR_GONE)
     }
+
+    pub(super) fn open_pipe(&mut self, peer: u64, label: &[u8]) -> Outcome<u32> {
+        let node = self.up()?;
+        let error = |e| pipe_error(e).0;
+        let writer = match peer {
+            0 => {
+                let opening = node.open_pipe(label);
+                self.ask(async move { opening.await.map_err(error) })
+            }
+            _ => {
+                let opening = node.open_pipe_to(peer.into(), label);
+                self.ask(async move { opening.await.map_err(error) })
+            }
+        }?;
+        let number = self.number();
+        let short = false;
+        let pipe = Pipe::Writing { writer, short };
+        self.pipes.insert(number, (peer, pipe));
+        Ok(number)
+    }
+    pub(super) fn accept_pipe(&mut self, number: u32) -> Outcome {
+        let Some((_, pipe @ Pipe::Offered(_))) = self.pipes.get_mut(&number) else {
+            return Err(VELARK_ERROR_GONE);
+        };
+        let Pipe::Offered(offer) = &*pipe else {
+            return Err(VELARK_ERROR_GONE);
+        };
+        *pipe = Pipe::Reading(offer.clone().accept().ok_or(VELARK_ERROR_GONE)?);
+        Ok(())
+    }
+    /// How much of it was taken.
+    pub(super) fn write_pipe(&mut self, number: u32, data: &[u8]) -> Outcome<usize> {
+        let Some((_, Pipe::Writing { writer, short })) = self.pipes.get_mut(&number) else {
+            return Err(VELARK_ERROR_GONE);
+        };
+        let taken = writer.try_write(data).map_err(|e| pipe_error(e).0)?;
+        *short = taken < data.len();
+        Ok(taken)
+    }
+    pub(super) fn finish_pipe(&mut self, number: u32) -> Outcome {
+        match self.pipes.remove(&number) {
+            Some((peer, Pipe::Writing { writer, .. })) => {
+                let mut end: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(writer.finish());
+                // It says so when it is first looked at, which must not wait for `next`.
+                let _inside = self.runtime.enter();
+                if let Some(ended) = now(end.as_mut()) {
+                    end = Box::pin(std::future::ready(ended));
+                }
+                self.pipes.insert(number, (peer, Pipe::Finishing(end)));
+                Ok(())
+            }
+            Some(other) => {
+                self.pipes.insert(number, other);
+                Err(VELARK_ERROR_ARGUMENT)
+            }
+            None => Err(VELARK_ERROR_GONE),
+        }
+    }
+    pub(super) fn stop_pipe(&mut self, number: u32, code: u16) -> Outcome {
+        match self.pipes.remove(&number).ok_or(VELARK_ERROR_GONE)?.1 {
+            Pipe::Offered(offer) => offer.refuse(code),
+            Pipe::Reading(reader) => reader.stop(code),
+            // Dropping it says that the rest will not come.
+            Pipe::Writing { .. } | Pipe::Finishing(_) => {}
+        }
+        Ok(())
+    }
 }
 
 enum Next {
@@ -723,6 +897,7 @@ enum Next {
     Up(Box<velark_kit::Node>),
     Event(Event),
     Over(Arc<Error>),
+    Pipe(u32, News),
 }
 /// Whether an event has to wait for the answer to a join: the caller does not know its room yet,
 /// or would hear of a lost session before it hears that it is in a room.
@@ -743,7 +918,13 @@ fn waits(event: &Event, joins: usize, rooms: &HashMap<u16, u64>) -> bool {
     rooms.get(&room.id().get()) != Some(&room.number())
 }
 /// What comes next. Losing this future loses nothing.
-async fn wake(state: &mut State, finished: &mut mpsc::UnboundedReceiver<Done>, held: bool) -> Next {
+async fn wake(
+    state: &mut State,
+    finished: &mut mpsc::UnboundedReceiver<Done>,
+    pipes: &mut BTreeMap<u32, (u64, Pipe)>,
+    turn: u32,
+    held: bool,
+) -> Next {
     let network = async {
         match state {
             _ if held => std::future::pending().await,
@@ -759,10 +940,28 @@ async fn wake(state: &mut State, finished: &mut mpsc::UnboundedReceiver<Done>, h
             State::Over => std::future::pending().await,
         }
     };
+    // Last, so that a large file never holds up anything else.
+    let piped = async {
+        let mut all: Vec<_> = (pipes.iter_mut())
+            .map(|(&number, (_, pipe))| (number, Box::pin(pipe.news())))
+            .collect();
+        let first = all.partition_point(|(number, _)| *number <= turn);
+        all.rotate_left(first);
+        std::future::poll_fn(|context| {
+            for (number, news) in &mut all {
+                if let Poll::Ready(news) = news.as_mut().poll(context) {
+                    return Poll::Ready(Next::Pipe(*number, news));
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    };
     tokio::select! {
         biased;
         Some(done) = finished.recv() => Next::Done(done),
         next = network => next,
+        next = piped => next,
     }
 }
 
@@ -833,6 +1032,18 @@ fn join_error(e: JoinError) -> (Failure, u32) {
         JoinError::LimitsTooSmall => VELARK_ERROR_CONFIG,
         JoinError::WrongRole => VELARK_ERROR_WRONG_ROLE,
         _ => VELARK_ERROR_NOT_CONNECTED,
+    };
+    (error, 0)
+}
+fn pipe_error(e: PipeError) -> (Failure, u32) {
+    let error = match e {
+        PipeError::Stopped(code) => return (VELARK_ERROR_REFUSED, code.into()),
+        PipeError::NotConnected | PipeError::Lost => VELARK_ERROR_NOT_CONNECTED,
+        PipeError::Unsupported => VELARK_ERROR_UNSUPPORTED,
+        PipeError::TooMany => VELARK_ERROR_FULL,
+        PipeError::TooLong => VELARK_ERROR_TOO_LARGE,
+        // `Cut`
+        _ => VELARK_ERROR_GONE,
     };
     (error, 0)
 }

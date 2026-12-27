@@ -205,6 +205,7 @@ if let Event::Pipe(offer) = server.next().await? {
 * **A slow reader holds up only its own pipe**, and the peer makes us hold at most 640 KiB for each, or 1920 KiB on a client that receives from its server. Four run at once between two peers in each direction, and up to 60 more wait for their turn.
 * **To another client** it goes through the server, which opens a second pipe with `open_pipe_to` and writes what it reads. It then goes as fast as the slower of the two.
 * A pipe ends with its session. To go on after a lost connection, open a new one and say in the label where to start.
+* A loop that must not wait uses `try_write`, which takes what there is room for, and waits for more room with `writable` when it likes.
 * `open_pipe` fails with `Unsupported` if the peer is older than pipes.
 
 Simulated, one pipe on a line without loss: 9.2 of 10 Mbit/s at a round trip of 40 ms, 47 of 50 at 20 ms, 38 of 50 at 100 ms.

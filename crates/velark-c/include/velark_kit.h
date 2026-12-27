@@ -1,4 +1,4 @@
-/* velark-kit for C and every language that can call it: rooms, shared state, calls and streams.
+/* velark-kit for C and every language that can call it: rooms, shared state, calls, streams and pipes.
  * Only in a library that was built with the feature "kit". See README.md.
  *
  * A node is a server with rooms, or a client of one. It has a thread of its own for the network,
@@ -79,6 +79,12 @@ extern "C" {
 #define VELARK_KIT_BITRATE 22       /* our `stream`, `value` in bits per second */
 #define VELARK_KIT_KEY_WANTED 23    /* our `stream`. Send a VELARK_FRAME_KEY */
 #define VELARK_KIT_QUALITY 24       /* peer, code is 0 good, 1 fair, 2 poor, `value` round trip in us */
+
+/* Pipes. `request` is the pipe. These come after everything else that is there already. */
+#define VELARK_KIT_PIPE_OFFERED 25  /* request, peer, data is the label. Accept or stop it */
+#define VELARK_KIT_PIPE_DATA 26     /* request, peer, data: the next bytes of it */
+#define VELARK_KIT_PIPE_WRITABLE 27 /* request, peer. There is room again */
+#define VELARK_KIT_PIPE_ENDED 28    /* request, peer, error, code. See velark_pipe_finish */
 
 /* ---- why a session ended ---- */
 #define VELARK_REASON_LOCAL 1     /* by us */
@@ -219,6 +225,33 @@ int32_t velark_room_hear(velark_node *node, uint64_t room, uint32_t kind, uint32
 int32_t velark_stream_push(velark_node *node, uint32_t stream, uint64_t captured_us, uint32_t frame,
                            const void *data, size_t len);
 int32_t velark_stream_close(velark_node *node, uint32_t stream);
+
+/* ---- pipes: bytes of any number, in order, all of them or an error ---- */
+
+/* Asks: start to send a file or anything else that is large. For a client `peer` is 0, the
+ * server. The label of up to 1024 bytes says what it is, and only you give it a meaning. The
+ * other side gets VELARK_KIT_PIPE_OFFERED. Everything else goes before pipes on the way. Four to
+ * one peer run at once, and up to 60 more wait for their turn. */
+int32_t velark_node_open_pipe(velark_node *node, uint64_t peer, const void *label, size_t len,
+                              uint32_t *pipe);
+/* Take what a VELARK_KIT_PIPE_OFFERED offers. VELARK_KIT_PIPE_DATA follows. The writer is held up
+ * while you do not call velark_node_next, so nothing piles up. */
+int32_t velark_pipe_accept(velark_node *node, uint32_t pipe);
+/* Send the next bytes, as many as there is room for, which `taken` says. Never waits. If it is
+ * less than `len`, go on with the rest at the next VELARK_KIT_PIPE_WRITABLE. */
+int32_t velark_pipe_write(velark_node *node, uint32_t pipe, const void *data, size_t len,
+                          size_t *taken);
+/* That was all. VELARK_KIT_PIPE_ENDED follows once the other side took the last byte out of its
+ * node, so wait for it before velark_node_free. Its `error` is
+ * - 0 if nothing is missing. The reader gets the same,
+ * - VELARK_ERROR_REFUSED if the reader stopped it, with its `code`,
+ * - VELARK_ERROR_GONE if the writer stopped it,
+ * - VELARK_ERROR_NOT_CONNECTED if the session ended. What came is not all of it.
+ * Without velark_pipe_finish it comes only with an error. */
+int32_t velark_pipe_finish(velark_node *node, uint32_t pipe);
+/* Refuse an offer, or stop reading or writing. The other side gets VELARK_KIT_PIPE_ENDED, a writer
+ * with `code`, 0 to 65535. We get nothing more of this pipe. */
+int32_t velark_pipe_stop(velark_node *node, uint32_t pipe, uint32_t code);
 
 #ifdef __cplusplus
 }

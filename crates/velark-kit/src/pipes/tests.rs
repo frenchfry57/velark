@@ -279,6 +279,67 @@ fn each_side_hears_how_the_other_let_go() {
     }
 }
 
+/// For a program with a loop of its own.
+#[test]
+fn writing_without_waiting_loses_nothing_and_hears_of_the_end() {
+    let mut rig = Rig::new(3, Link::bad(10));
+    let (all, opening) = (bytes(4, 1_000_000), rig.open(0, b""));
+    let much = all.clone();
+    let sent = rig.start(async move {
+        let mut pipe = opening.await?;
+        assert_eq!(pipe.try_write(&[]), Ok(0));
+        let (mut at, mut short) = (0, 0);
+        while at < much.len() {
+            let taken = pipe.try_write(&much[at..])?;
+            at += taken;
+            if at < much.len() {
+                assert_eq!(pipe.try_write(&much[at..]), Ok(0), "it took all it could");
+                pipe.writable().await?;
+                assert!(pipe.shared.lock().staged.len() <= STAGED / 2);
+                short += 1;
+            }
+        }
+        assert!(short > 5, "{short}");
+        pipe.finish().await
+    });
+    let read = rig.offer(1).accept().unwrap().read_to_end(1 << 20);
+    let read = rig.start(read);
+    assert!(rig.run(LONG, |_| got(&sent).is_some()));
+    assert_eq!(got(&sent), Some(Ok(())));
+    assert!(got(&read) == Some(Ok(all)));
+
+    // Refused while there is nothing to write, and while there is no room.
+    for full in [false, true] {
+        let opening = rig.open(0, b"");
+        let told = rig.start(async move {
+            let mut pipe = opening.await.unwrap();
+            let why = match full {
+                true => {
+                    while pipe.try_write(&[0; 5000]).unwrap() > 0 {}
+                    // Data that nobody accepts stops at the window.
+                    loop {
+                        match pipe.writable().await {
+                            Ok(()) => while pipe.try_write(&[0; 5000]) == Ok(5000) {},
+                            Err(e) => break e,
+                        }
+                    }
+                }
+                false => pipe.stopped().await,
+            };
+            assert_eq!(pipe.try_write(b"x"), Err(why));
+            assert_eq!(pipe.writable().await, Err(why));
+            assert_eq!(pipe.stopped().await, why);
+            why
+        });
+        let offer = rig.offer(1);
+        rig.run(Duration::from_secs(3), |_| false);
+        assert_eq!(got(&told), None);
+        offer.refuse(8);
+        assert!(rig.run(LONG, |_| got(&told).is_some()));
+        assert_eq!(got(&told), Some(PipeError::Stopped(8)));
+    }
+}
+
 #[test]
 fn finished_means_read_and_not_only_arrived() {
     let mut rig = Rig::new(6, Link::good());

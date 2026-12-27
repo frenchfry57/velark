@@ -23,6 +23,8 @@ echo "== C"
 ./echo.exe
 "${CC:-cc}" -std=c99 "${strict[@]}" "$crate/examples/room.c" "$library" -o room.exe
 ./room.exe
+"${CC:-cc}" -std=c99 "${strict[@]}" "$crate/examples/file.c" "$library" -o file.exe
+./file.exe
 
 echo "== C++"
 cat > header.cpp <<'CPP'

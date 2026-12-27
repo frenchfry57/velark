@@ -1,5 +1,5 @@
-"""Rooms, shared state, calls and streams for Python. Needs velark.py beside it, and a library
-built with `cargo build --release -p velark-c --features kit`.
+"""Rooms, shared state, calls, streams and pipes for Python. Needs velark.py beside it, and a
+library built with `cargo build --release -p velark-c --features kit`.
 
     import velark, velark_kit as kit
 
@@ -27,6 +27,7 @@ MESSAGE, MEMBER_JOINED, MEMBER_LEFT, REMOVED, REJOINED, REJOIN_FAILED = 8, 9, 10
 STATE, RESYNCED = 14, 15
 CALL, ANSWER, CALL_FAILED = 16, 17, 18
 STREAM_OPENED, STREAM, STREAM_CLOSED, BITRATE, KEY_WANTED, QUALITY = 19, 20, 21, 22, 23, 24
+PIPE_OFFERED, PIPE_DATA, PIPE_WRITABLE, PIPE_ENDED = 25, 26, 27, 28
 VOICE, VIDEO, DATA = 0, 1, 2
 HEAR_OFF, HEAR_TOO, HEAR_ALONE = 0, 1, 2
 KEY, DELTA, DISPOSABLE = 0, 1, 2
@@ -75,6 +76,9 @@ def _declare():
         ("room_open_stream", any_, u64, u32, out32), ("room_hear", any_, u64, u32, u32),
         ("room_open_stream_to", any_, u64, u32, u32, out32),
         ("stream_push", any_, u32, u64, u32, text, size), ("stream_close", any_, u32),
+        ("node_open_pipe", any_, u64, text, size, out32), ("pipe_accept", any_, u32),
+        ("pipe_write", any_, u32, any_, size, c.POINTER(size)), ("pipe_finish", any_, u32),
+        ("pipe_stop", any_, u32, u32),
     ]:
         f = getattr(_lib, "velark_" + function)
         f.argtypes, f.restype = arguments, i32
@@ -285,3 +289,34 @@ class Node:
 
     def close_stream(self, stream):
         self._do(_lib.velark_stream_close, stream)
+
+    # ---- pipes: files and all else that is large ----
+
+    def open_pipe(self, label=b"", peer=0):
+        """Returns the `request` that every event of this pipe will have. The other side gets
+        PIPE_OFFERED with the label."""
+        label, pipe = bytes(label), c.c_uint32()
+        self._do(_lib.velark_node_open_pipe, peer, label, len(label), pipe)
+        return pipe.value
+
+    def accept_pipe(self, pipe):
+        """Take what PIPE_OFFERED offers. PIPE_DATA follows until PIPE_ENDED."""
+        self._do(_lib.velark_pipe_accept, pipe)
+
+    def write_pipe(self, pipe, data, start=0):
+        """Send `data` from `start` on, as much as there is room for. Returns where to go on. If
+        that is not the end, do so at the next PIPE_WRITABLE."""
+        data, taken = bytes(data), c.c_size_t()
+        if not 0 <= start <= len(data):
+            raise ValueError("start is outside the data")
+        at = c.cast(c.c_char_p(data), c.c_void_p).value + start
+        self._do(_lib.velark_pipe_write, pipe, at, len(data) - start, taken)
+        return start + taken.value
+
+    def finish_pipe(self, pipe):
+        """That was all. PIPE_ENDED follows, without an error once the other side has all of it."""
+        self._do(_lib.velark_pipe_finish, pipe)
+
+    def stop_pipe(self, pipe, code=0):
+        """Refuse an offer, or stop reading or writing."""
+        self._do(_lib.velark_pipe_stop, pipe, code)

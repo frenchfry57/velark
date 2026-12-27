@@ -1,4 +1,4 @@
-// A server and two clients with a room, its state, a stream and calls. Test.cs starts it.
+// A server and two clients with a room, its state, a stream, calls and a file. Test.cs starts it.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -75,6 +75,7 @@ static class TestKit
         {
             Rooms(server, a, b);
             Calls(server, a);
+            Pipes(server, a);
 
             Test.Must(Test.Fails(delegate { a.Refuse(99); }) == Error.Gone, "no such call");
             a.Send(5, Bytes("no such room"));
@@ -83,7 +84,7 @@ static class TestKit
             b.Dispose();
             try { b.Join("closed"); Test.Must(false, "closed"); } catch (ObjectDisposedException) { }
         }
-        Console.WriteLine("C#: rooms, state, calls and streams work");
+        Console.WriteLine("C#: rooms, state, calls, streams and pipes work");
     }
 
     static void Rooms(Node server, Node a, Node b)
@@ -169,6 +170,55 @@ static class TestKit
         client.Refuse(Wait(client, NodeEventKind.Call).Request, 500);
         NodeEvent failed = Wait(server, NodeEventKind.CallFailed);
         Test.Must(failed.Request == request && failed.Code == 500 && failed.Error == Error.Refused, "refused");
+    }
+
+    static void Pipes(Node server, Node client)
+    {
+        byte[] file = new byte[600000];
+        for (int i = 0; i < file.Length; i++) file[i] = (byte)((long)i * i >> 7);
+        uint ours = client.OpenPipe(Bytes("a file"));
+        NodeEvent offer = Wait(server, NodeEventKind.PipeOffered);
+        Test.Must(Text(offer) == "a file", "the label");
+        server.AcceptPipe(offer.Request);
+        MemoryStream got = new MemoryStream();
+        byte[] large = new byte[16384];
+        bool sent = false, complete = false;
+        int at = 0;
+        Stopwatch clock = Stopwatch.StartNew();
+        while (!sent || !complete)
+        {
+            Test.Must(clock.Elapsed.TotalSeconds < 20, "a file in time");
+            if (at < file.Length)
+            {
+                at = client.WritePipe(ours, file, at);
+                if (at == file.Length)
+                {
+                    Test.Must(client.WritePipe(ours, file, at) == at, "nothing more");
+                    client.FinishPipe(ours);
+                }
+            }
+            NodeEvent e;
+            while (client.Next(out e))
+            {
+                if (e.Kind != NodeEventKind.PipeEnded) continue;
+                Test.Must(e.Request == ours && e.Error == Error.None, "sent");
+                sent = true;
+            }
+            while (server.Next(large, out e, 1))
+            {
+                if (e.Kind == NodeEventKind.PipeData) got.Write(e.Data, 0, e.Length);
+                if (e.Kind != NodeEventKind.PipeEnded) continue;
+                Test.Must(e.Request == offer.Request && e.Error == Error.None, "complete");
+                complete = true;
+            }
+        }
+        Test.Must(got.ToArray().SequenceEqual(file), "the file");
+
+        ours = server.OpenPipe(new byte[0], offer.Peer);
+        client.StopPipe(Wait(client, NodeEventKind.PipeOffered).Request, 404);
+        NodeEvent ended = Wait(server, NodeEventKind.PipeEnded);
+        Test.Must(ended.Request == ours && ended.Error == Error.Refused && ended.Code == 404, "refused");
+        Test.Must(Test.Fails(delegate { server.WritePipe(ours, file); }) == Error.Gone, "no such pipe");
     }
 
     /// Every number here is that of the header, and none is missing.

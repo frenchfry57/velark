@@ -542,3 +542,261 @@ fn an_event_has_the_layout_of_the_header() {
     assert_eq!(offset_of!(RawKitEvent, data), 72);
     assert_eq!(offset_of!(RawKitEvent, key), 104);
 }
+
+// ---- pipes ----
+
+impl Owned {
+    fn open(&self, peer: u64, label: &str) -> u32 {
+        let ((label, len), mut pipe) = (text(label), 0);
+        // SAFETY: the node lives, and the length is right.
+        let opened = unsafe { velark_node_open_pipe(self.node, peer, label, len, &mut pipe) };
+        assert_eq!(opened, 0);
+        pipe
+    }
+    /// How much of it was taken.
+    fn write(&self, pipe: u32, data: &[u8]) -> Result<usize, i32> {
+        let mut taken = 0;
+        let (at, len) = (data.as_ptr().cast(), data.len());
+        // SAFETY: the node lives, and the length is right.
+        match unsafe { velark_pipe_write(self.node, pipe, at, len, &mut taken) } {
+            0 => Ok(taken),
+            error => Err(error),
+        }
+    }
+    fn accept(&self, pipe: u32) -> i32 {
+        // SAFETY: the node lives.
+        unsafe { velark_pipe_accept(self.node, pipe) }
+    }
+    fn finish(&self, pipe: u32) -> i32 {
+        // SAFETY: the node lives.
+        unsafe { velark_pipe_finish(self.node, pipe) }
+    }
+    fn stop(&self, pipe: u32, code: u32) -> i32 {
+        // SAFETY: the node lives.
+        unsafe { velark_pipe_stop(self.node, pipe, code) }
+    }
+    /// How the next pipe ends: which, `error` and `code`.
+    fn ended(&mut self) -> (u32, i32, u32) {
+        let e = self.wait(VELARK_KIT_PIPE_ENDED).raw;
+        (e.request, e.error, e.code)
+    }
+}
+/// Bytes that show it if a part is missing, doubled or at another place.
+fn file(length: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed;
+    let mut next = || {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 24) as u8
+    };
+    (0..length).map(|_| next()).collect()
+}
+
+#[test]
+fn files_go_both_ways_at_once_and_messages_overtake_them() {
+    let (mut server, mut clients) = nodes(1);
+    let mut client = clients.remove(0);
+    client.join("hall", "");
+    let (_, _) = server.admit();
+    let room = client.wait(VELARK_KIT_JOINED).raw.room;
+    let up = file(5_000_000, 1);
+    let first = client.open(0, "up");
+    let offer = server.wait(VELARK_KIT_PIPE_OFFERED);
+    assert_eq!(offer.data, b"up");
+    assert_eq!(server.accept(offer.raw.request), 0);
+    assert_eq!(server.accept(offer.raw.request), VELARK_ERROR_GONE, "twice");
+    let down = file(3_000_000, 2);
+    let second = server.open(offer.raw.peer, "down");
+    let other = client.wait(VELARK_KIT_PIPE_OFFERED).raw.request;
+    assert_eq!(client.accept(other), 0);
+
+    let (mut at_server, mut at_client) = (vec![], vec![]);
+    let (mut sent_up, mut sent_down) = (0, 0);
+    let (mut ends, mut said, mut heard) = (vec![], 0, 0);
+    let end = Instant::now() + Duration::from_secs(60);
+    while ends.len() < 4 || heard < 20 {
+        assert!(Instant::now() < end, "{ends:?} {heard}");
+        for (node, pipe, data, sent) in [
+            (&client, first, &up, &mut sent_up),
+            (&server, second, &down, &mut sent_down),
+        ] {
+            if *sent < data.len() {
+                *sent += node.write(pipe, &data[*sent..]).unwrap();
+                if *sent == data.len() {
+                    assert_eq!(node.finish(pipe), 0);
+                    assert_eq!(node.write(pipe, b"more"), Err(VELARK_ERROR_GONE));
+                }
+            }
+        }
+        if said < 20 {
+            client.send(room, "now");
+            said += 1;
+        }
+        for (node, into) in [(&mut server, &mut at_server), (&mut client, &mut at_client)] {
+            while let Some(e) = node.next(1) {
+                match e.raw.kind {
+                    VELARK_KIT_PIPE_DATA => into.extend(e.data),
+                    VELARK_KIT_PIPE_ENDED => ends.push((e.raw.request, e.raw.error)),
+                    VELARK_KIT_MESSAGE => {
+                        heard += 1;
+                        assert!(ends.is_empty(), "a message waited for a file");
+                    }
+                    VELARK_KIT_PIPE_WRITABLE => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(at_server == up && at_client == down, "changed on the way");
+    ends.sort_unstable();
+    let mut all = [first, second, offer.raw.request, other].map(|p| (p, 0));
+    all.sort_unstable();
+    assert_eq!(ends, all);
+}
+
+#[test]
+fn a_pipe_ends_once_and_says_why() {
+    let (mut server, clients) = nodes(1);
+    let client = &mut { clients }[0];
+    let offered = |server: &mut Owned| server.wait(VELARK_KIT_PIPE_OFFERED).raw.request;
+
+    // Refused.
+    let ours = client.open(0, "");
+    let theirs = offered(&mut server);
+    assert_eq!(server.stop(theirs, 70_000), VELARK_ERROR_ARGUMENT);
+    assert_eq!(server.stop(theirs, 404), 0);
+    assert_eq!(server.stop(theirs, 404), VELARK_ERROR_GONE);
+    // Although the client writes nothing at that time.
+    assert_eq!(client.ended(), (ours, VELARK_ERROR_REFUSED, 404));
+    assert_eq!(client.write(ours, b"x"), Err(VELARK_ERROR_GONE));
+
+    // Stopped by the reader in the middle, while the writer waits for room.
+    let ours = client.open(0, "large");
+    let theirs = offered(&mut server);
+    let much = file(2_000_000, 3);
+    assert!(client.write(ours, &much).unwrap() < much.len());
+    assert_eq!(server.accept(theirs), 0);
+    server.wait(VELARK_KIT_PIPE_DATA);
+    assert_eq!(server.stop(theirs, 7), 0);
+    assert_eq!(client.ended(), (ours, VELARK_ERROR_REFUSED, 7));
+
+    // Given up by the writer.
+    let ours = client.open(0, "half");
+    let theirs = offered(&mut server);
+    assert_eq!(server.accept(theirs), 0);
+    assert_eq!(client.write(ours, b"half of it"), Ok(10));
+    assert_eq!(client.stop(ours, 0), 0);
+    assert_eq!(server.ended(), (theirs, VELARK_ERROR_GONE, 0));
+
+    // Empty.
+    let ours = client.open(0, "nothing");
+    let theirs = offered(&mut server);
+    assert_eq!(client.finish(ours), 0);
+    assert_eq!(client.finish(ours), VELARK_ERROR_ARGUMENT);
+    assert_eq!(server.accept(theirs), 0);
+    assert_eq!(server.ended(), (theirs, 0, 0));
+    assert_eq!(client.ended(), (ours, 0, 0));
+
+    let left = |node: &mut Owned| {
+        let ended = |e: &Seen| e.raw.kind == VELARK_KIT_PIPE_ENDED;
+        node.passed.iter().any(ended) || node.next(200).is_some_and(|e| ended(&e))
+    };
+    assert!(!left(client) && !left(&mut server), "one ended twice");
+}
+
+#[test]
+fn a_writer_is_only_done_once_the_last_byte_was_taken() {
+    let (mut server, clients) = nodes(1);
+    let client = &mut { clients }[0];
+    let ours = client.open(0, "small");
+    let theirs = server.wait(VELARK_KIT_PIPE_OFFERED).raw.request;
+    assert_eq!(server.accept(theirs), 0);
+    assert_eq!(client.write(ours, b"all of it"), Ok(9));
+    assert_eq!(client.finish(ours), 0);
+    // It has long arrived, but nobody looked.
+    std::thread::sleep(Duration::from_millis(300));
+    while let Some(e) = client.next(0) {
+        assert_ne!(e.raw.kind, VELARK_KIT_PIPE_ENDED);
+    }
+    assert_eq!(server.wait(VELARK_KIT_PIPE_DATA).data, b"all of it");
+    assert_eq!(client.ended(), (ours, 0, 0));
+}
+
+#[test]
+fn pipes_end_before_their_node_does() {
+    let (mut server, clients) = nodes(1);
+    let client = &mut { clients }[0];
+    let ours = client.open(0, "up");
+    let peer = server.wait(VELARK_KIT_PIPE_OFFERED).raw.peer;
+    let sent = server.open(peer, "down");
+    let theirs = client.wait(VELARK_KIT_PIPE_OFFERED).raw.request;
+    assert_eq!(client.accept(theirs), 0);
+    assert_eq!(server.write(sent, b"the first half"), Ok(14));
+    // One that nobody answers must not hold up the end.
+    server.open(peer, "unanswered");
+    client.wait(VELARK_KIT_PIPE_OFFERED);
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: the node lives. The server says goodbye for good.
+    assert_eq!(unsafe { velark_node_disconnect(server.node, peer, 5) }, 0);
+    let mut seen = vec![];
+    while seen.last() != Some(&(VELARK_KIT_ENDED, 0)) {
+        // `wait` may have put some aside.
+        let e = client.passed.pop_front().or_else(|| client.next(5000));
+        let e = e.expect("the end");
+        match e.raw.kind {
+            VELARK_KIT_PIPE_DATA => assert_eq!(e.data, b"the first half"),
+            VELARK_KIT_PIPE_ENDED => assert_eq!(e.raw.error, VELARK_ERROR_NOT_CONNECTED),
+            _ => {}
+        }
+        seen.push((e.raw.kind, e.raw.request));
+    }
+    for one in [
+        (VELARK_KIT_PIPE_DATA, theirs),
+        (VELARK_KIT_PIPE_ENDED, theirs),
+        (VELARK_KIT_PIPE_ENDED, ours),
+    ] {
+        assert_eq!(seen.iter().filter(|s| **s == one).count(), 1, "{seen:?}");
+    }
+    assert!(client.next(100).is_none());
+    let mut pipe = 0;
+    // SAFETY: the node lives.
+    let opened = unsafe { velark_node_open_pipe(client.node, 0, null(), 0, &mut pipe) };
+    assert_eq!(opened, VELARK_ERROR_GONE);
+}
+
+#[test]
+fn mistakes_with_pipes_are_refused() {
+    let (server, clients) = nodes(1);
+    let client = &clients[0];
+    let (long, mut pipe, mut taken) = ([0u8; 1025], 0, 0);
+    // SAFETY: the nodes live, and lengths are right.
+    unsafe {
+        let label = long.as_ptr().cast();
+        let open = |node, peer, len, pipe| velark_node_open_pipe(node, peer, label, len, pipe);
+        assert_eq!(
+            open(client.node, 0, 1025, &mut pipe),
+            VELARK_ERROR_TOO_LARGE
+        );
+        assert_eq!(open(client.node, 0, 1, null_mut()), VELARK_ERROR_ARGUMENT);
+        assert_eq!(
+            open(server.node, 99, 1, &mut pipe),
+            VELARK_ERROR_NOT_CONNECTED
+        );
+        assert_eq!(
+            open(server.node, 0, 1, &mut pipe),
+            VELARK_ERROR_NOT_CONNECTED
+        );
+        assert_eq!(open(null_mut(), 0, 1, &mut pipe), VELARK_ERROR_ARGUMENT);
+        assert_eq!(pipe, 0);
+        for _ in 0..64 {
+            assert_eq!(open(client.node, 0, 1, &mut pipe), 0);
+        }
+        assert_eq!(open(client.node, 0, 1, &mut pipe), VELARK_ERROR_FULL);
+        let write = |pipe, data, len, taken| velark_pipe_write(client.node, pipe, data, len, taken);
+        assert_eq!(write(pipe, null(), 0, &mut taken), 0);
+        assert_eq!(write(pipe, null(), 1, &mut taken), VELARK_ERROR_ARGUMENT);
+        assert_eq!(write(pipe, label, 1, null_mut()), VELARK_ERROR_ARGUMENT);
+        assert_eq!(write(9999, label, 1, &mut taken), VELARK_ERROR_GONE);
+    }
+    // We write this one.
+    assert_eq!(client.accept(pipe), VELARK_ERROR_GONE);
+}

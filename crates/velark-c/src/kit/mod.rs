@@ -535,3 +535,62 @@ pub unsafe extern "C" fn velark_stream_close(node: *mut Node, stream: u32) -> i3
     // SAFETY: the caller gives a node that no other call uses.
     done(|| unsafe { change(node) }?.close_stream(stream))
 }
+
+// ---- pipes ----
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_node_open_pipe(
+    node: *mut Node,
+    peer: u64,
+    label: *const c_void,
+    len: usize,
+    pipe: *mut u32,
+) -> i32 {
+    done(|| {
+        if pipe.is_null() {
+            return Err(VELARK_ERROR_ARGUMENT);
+        }
+        // SAFETY: the caller gives a node that no other call uses, `len` bytes, and room for a
+        // number.
+        unsafe { write(pipe, change(node)?.open_pipe(peer, bytes(label, len)?)?) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_pipe_accept(node: *mut Node, pipe: u32) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.accept_pipe(pipe))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_pipe_write(
+    node: *mut Node,
+    pipe: u32,
+    data: *const c_void,
+    len: usize,
+    taken: *mut usize,
+) -> i32 {
+    done(|| {
+        if taken.is_null() {
+            return Err(VELARK_ERROR_ARGUMENT);
+        }
+        // SAFETY: the caller gives a node that no other call uses, `len` bytes, and room for a
+        // number.
+        unsafe { write(taken, change(node)?.write_pipe(pipe, bytes(data, len)?)?) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_pipe_finish(node: *mut Node, pipe: u32) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses.
+    done(|| unsafe { change(node) }?.finish_pipe(pipe))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_pipe_stop(node: *mut Node, pipe: u32, code: u32) -> i32 {
+    done(|| {
+        let code = u16::try_from(code).map_err(|_| VELARK_ERROR_ARGUMENT)?;
+        // SAFETY: the caller gives a node that no other call uses.
+        unsafe { change(node) }?.stop_pipe(pipe, code)
+    })
+}
