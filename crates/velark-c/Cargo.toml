@@ -1,8 +1,10 @@
 [package]
 name = "velark-c"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 publish = false
 description = "velark-native for C and every language that can call it"
 
@@ -14,6 +16,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 kit = ["dep:velark-kit", "dep:tokio"]
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
-velark-kit = { path = "../velark-kit", optional = true }
+tokio = { version = "1.30", features = ["rt-multi-thread", "sync", "time"], optional = true }
+velark-kit = { workspace = true, optional = true }
 velark-native = { path = "../velark-native", default-features = false }

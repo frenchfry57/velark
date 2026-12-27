@@ -1,8 +1,8 @@
 [package]
 name = "velark"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 publish = false
 # Handshakes are many times slower unoptimised, too slow for tests with thousands.
 [profile.dev.package.curve25519-dalek]
@@ -31,3 +31,20 @@ test = true
 
 [workspace]
 members = ["crates/velark-c", "crates/velark-portmap", "crates/velark-compare", "crates/velark-demo", "crates/velark-direct", "crates/velark-interop", "crates/velark-kit", "crates/velark-native", "crates/velark-probe"]
+
+# Everything here has one version. The crates without `publish = false` go to crates.io, see
+# docs/releasing.md. The versions under workspace.dependencies have to follow this one.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/YVL113/velark"
+# For the crates that say so. CI builds them with it.
+rust-version = "1.89"
+
+[workspace.dependencies]
+# An `=` where the crate is a part of the others and may change with every version.
+velark-direct = { path = "crates/velark-direct", version = "=0.1.0" }
+velark-kit = { path = "crates/velark-kit", version = "0.1.0" }
+velark-native = { path = "crates/velark-native", version = "0.1.0" }
+velark-sys = { path = "crates/velark-sys", version = "=0.1.0" }

@@ -1,12 +1,13 @@
 [package]
 name = "velark-demo"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 description = "A small arena in the terminal that shows what velark-kit is for"
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-velark-kit = { path = "../velark-kit" }
-velark-sys = { path = "../velark-sys" }
+velark-kit.workspace = true
+velark-sys.workspace = true

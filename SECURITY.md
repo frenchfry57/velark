@@ -1,6 +1,6 @@
 # Security status
 
-Velark is an experimental transport. No independent audit has been completed. Keep it off sensitive production paths.
+Velark is an experimental transport. No independent audit has been completed. Keep it off sensitive production paths. A [review by our own AI tools](docs/security-review.md) exists, which does not replace one.
 
 ## Trust model
 

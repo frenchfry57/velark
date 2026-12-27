@@ -183,12 +183,15 @@ impl std::fmt::Debug for Call {
     }
 }
 impl Call {
+    /// Who asks.
     pub fn peer(&self) -> PeerId {
         self.request.peer
     }
+    /// The number that the caller gave. What it means is up to the application.
     pub fn method(&self) -> u16 {
         self.request.method
     }
+    /// What the caller sent along, at most [`MAX_CALL_BODY`] bytes.
     pub fn body(&self) -> &[u8] {
         &self.request.body
     }
@@ -197,6 +200,7 @@ impl Call {
         let now = Instant::now();
         self.request.deadline.saturating_duration_since(now)
     }
+    /// Send the answer, at most [`MAX_CALL_BODY`] bytes.
     pub async fn answer(self, body: &[u8]) -> Result<(), AnswerError> {
         if body.len() > MAX_CALL_BODY {
             return Err(AnswerError::TooLarge);
@@ -204,6 +208,7 @@ impl Call {
         let message = response(self.request.id, ANSWERED, body);
         self.finish(message).await
     }
+    /// Say no. The caller gets [`CallError::Refused`] with this code.
     pub async fn refuse(self, code: u16) -> Result<(), AnswerError> {
         let message = response(self.request.id, REFUSED, &code.to_be_bytes());
         self.finish(message).await

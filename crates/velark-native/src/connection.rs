@@ -32,6 +32,7 @@ pub(crate) const MAX_CHANNELS: usize = 255;
 
 /// Why a session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CloseReason {
     /// Closed by the local application.
     Local,
@@ -62,11 +63,15 @@ pub enum Sent {
     Queued,
 }
 
+/// Why a message was not accepted for sending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SendError {
     /// No such session, or its handshake is unfinished.
     NotConnected,
+    /// No channel of this number is configured.
     UnknownChannel,
+    /// The message is longer than [`crate::ChannelConfig::max_message`].
     TooLarge,
     /// The channel or session queue is full. Retry after space becomes available.
     Full,
@@ -87,12 +92,18 @@ impl std::error::Error for SendError {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
+    /// Datagrams sent.
     pub packets_sent: u64,
+    /// Datagrams that were authentic and not replayed.
     pub packets_received: u64,
     /// Packets that failed authentication.
     pub forged: u64,
     /// Duplicates and packets older than the replay window.
     pub replayed: u64,
+    /// Packets sent that the peer has to acknowledge, unlike those that only acknowledge.
+    /// Of the others nobody learns whether they arrived, so losses are among these.
+    pub packets_tracked: u64,
+    /// Datagrams that the peer did not acknowledge in time.
     pub packets_lost: u64,
     /// Bytes of parity and sums sent to survive loss. Never more than the
     /// other bytes sent plus 256 per data packet.
@@ -103,6 +114,7 @@ pub struct Stats {
     pub packets_rebuilt: u64,
     /// Unreliable messages dropped locally by replacement, age or queue limits.
     pub messages_dropped: u64,
+    /// Average round trip of late. `None` until the first one is measured.
     pub smoothed_rtt: Option<std::time::Duration>,
     /// Round trip of the path itself, without waiting in queues. How far `smoothed_rtt` is
     /// above it tells how full they are.
@@ -116,7 +128,9 @@ pub struct Stats {
     /// and repairs as well. An encoder should stay below. It is a guess at first, and only
     /// grows while the session sends about that much.
     pub send_rate: u64,
+    /// Bytes that congestion control lets be on the way at once.
     pub congestion_window: u64,
+    /// Bytes on the way that are neither acknowledged nor given up.
     pub bytes_in_flight: u64,
     /// Payload bytes still held for transmission or repair across all channels.
     pub queued_bytes: usize,
@@ -784,6 +798,7 @@ impl Connection {
     fn track(&mut self, now: Instant, pn: u64, len: usize, lazy: bool, segments: Segments) {
         let first = self.recovery.in_flight() == 0 || !lazy;
         self.recovery.on_sent(now, pn, len, lazy, segments);
+        self.stats.packets_tracked += 1;
         self.awaiting.get_or_insert(now);
         // With packets in flight already, an earlier deadline is known.
         if first && let Some(at) = self.recovery.deadline() {

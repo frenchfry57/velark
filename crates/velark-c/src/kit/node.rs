@@ -752,6 +752,8 @@ fn kind_number(kind: StreamKind) -> u32 {
         StreamKind::Voice => VELARK_STREAM_VOICE,
         StreamKind::Video => VELARK_STREAM_VIDEO,
         StreamKind::Data => VELARK_STREAM_DATA,
+        // One that the header has no number for yet.
+        _ => u32::MAX,
     }
 }
 fn reason_code(reason: Reason) -> (u32, u32) {

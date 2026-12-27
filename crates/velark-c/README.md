@@ -29,6 +29,9 @@ cc -Icrates/velark-c/include crates/velark-c/examples/echo.c -Ltarget/release -l
 LD_LIBRARY_PATH=target/release ./echo
 ```
 
+[package.sh](package.sh) builds what a release has for one system: both libraries, with and without
+the kit, the headers, and the files for C# and Python. See [docs/releasing.md](../../docs/releasing.md).
+
 ## How it works
 
 Make a config with your secret key and the channels, open a socket with it, and then poll:

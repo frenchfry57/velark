@@ -1,78 +1,112 @@
 # Velark
 
-Velark is a real-time networking library for Rust, growing into a universal framework: one encrypted connection for games, voice, video, remote desktop and anything else live.
+Velark is an encrypted real-time network library for Rust, C, C++, C# and Python: one connection over UDP for games, voice, video, remote desktop and anything else live.
 
 Each kind of data gets the delivery it needs. A player position only matters while it is the newest. Voice is useful in time or not at all. A button press must arrive, in order. None of them waits for another.
 
-**Experimental.** It has had no independent security audit and no test on a real network. The API and both protocols can still change. Do not use it for anything sensitive yet.
+> **Experimental.** Nobody independent has audited it, and all cryptography in it is our own code. It has never been tested on a real network, only on loopback, in simulation and between Linux network namespaces. Do not use it for anything sensitive yet. [What stays the same](docs/compatibility.md) between versions, and where it runs.
 
-## What is here
+## Which part you need
 
-| | Built on | What it does |
-| --- | --- | --- |
-| `velark` | QUIC, through Quinn, with mutual TLS | The original library: channels, control streams, media, reconnecting |
-| [`velark-native`](crates/velark-native/README.md) | Its own protocol directly on UDP | The newer engine: lower latency, repair of lost data, moving between networks |
-| [`velark-kit`](crates/velark-kit/README.md) | `velark-native` | The start of the framework. Nodes connect, join rooms and talk in them, ask each other for things, share the state of a room, and send voice and video |
-| [`velark-c`](crates/velark-c/README.md) | `velark-native` | The newer engine for C, C++, C#, Python and whatever else can call a C library |
-| [`velark-direct`](crates/velark-direct/README.md) | – | Finds a direct path between two devices behind home routers, for `velark-kit`. Tried behind Linux routers in CI, not yet in real homes |
-| [`velark-compare`](crates/velark-compare/README.md) | – | Sends the same traffic over `velark-native`, Quinn, ENet, KCP and plain UDP |
-| [`velark-probe`](crates/velark-probe/README.md) | `velark-native` | Measures the connection between two real devices, next to plain UDP |
-| [`velark-demo`](crates/velark-demo/README.md) | `velark-kit` | A small arena in the terminal that shows it all in a minute, and a program to start from |
-| `velark-portmap` | – | Asks the home router to forward a UDP port. Not yet tried on a real router |
-| `velark-sys` | – | The system calls and the encryption of `velark-native`, and all unsafe code of the workspace except the pointers of `velark-c`. Depends on nothing |
+| | What it does |
+| --- | --- |
+| [`velark-kit`](crates/velark-kit/README.md) | **Start here.** Rooms, shared state, calls with an answer, voice and video streams, files. Clients dial again by themselves |
+| [`velark-native`](crates/velark-native/README.md) | The transport below, if you want only that: sessions with channels that deliver in their own way each |
+| [`velark-c`](crates/velark-c/README.md) | Both for C, C++, C#, Python and whatever else can call a C library |
 
-The two libraries have separate APIs and cannot talk to each other. The plan is a framework on top with **rooms, shared state, remote calls, and direct connections through home routers**. Of it, `velark-kit` has the skeleton, rooms, calls, shared state and streams so far. The [framework design](docs/framework.md) describes the rest.
+## A first program
 
-Browsers are out of reach, because they do not offer raw UDP.
-
-## Try `velark`
-
-Use a current stable Rust toolchain. The examples generate temporary localhost identities in memory and need no external server. For the native engine, see [its own README](crates/velark-native/README.md).
-
-```sh
-cargo test --locked
-cargo run --locked --release --example realtime
-cargo run --locked --release --example latency
-cargo run --locked --release --example reconnect
-cargo run --locked --release --example replay
-cargo run --locked --release --example mixed
-cargo run --locked --release --example adaptive
+```toml
+[dependencies]
+velark-kit = { git = "https://github.com/YVL113/velark" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-The [real-time example](examples/realtime.rs) sends position snapshots, synthetic mono audio, two-way video payloads and desktop controls. Its final exercise queues audio, video and a cursor update together. The cursor goes first. The example never captures media or injects OS input.
+A server with a room, and a client that enters it and talks. Both are in one program here, and CI runs it as it stands:
 
-## Choose delivery per channel
+```rust
+use velark_kit::{Event, Identity, Limits, Node};
 
-| Workload | Delivery | Behavior under pressure |
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Everybody has a key pair. The server lists the public keys that may connect.
+    let (server, client) = (Identity::generate()?, Identity::generate()?);
+    let server_key = server.public();
+    let allowed = vec![client.public()];
+    let mut host = Node::listen("127.0.0.1:0".parse()?, server, allowed, Limits::default()).await?;
+    let address = host.local_addr();
+
+    tokio::spawn(async move {
+        while let Ok(event) = host.next().await {
+            match event {
+                // What a ticket is and who may enter is up to you.
+                Event::JoinRequest(ask) if ask.ticket() == b"let me in" => {
+                    if let Ok(room) = ask.accept().await {
+                        // Everybody in the room gets this value, also those who come later.
+                        let _ = room.set(1, b"red leads").await;
+                    }
+                }
+                Event::JoinRequest(ask) => drop(ask.refuse(1).await),
+                Event::Message { room, body, .. } => drop(room.send(&body).await),
+                _ => {}
+            }
+        }
+    });
+
+    let mut guest = Node::connect(address, server_key, client, Limits::default()).await?;
+    let room = guest.join("lobby", b"let me in").await?;
+    room.send(b"hello").await?;
+    loop {
+        match guest.next().await? {
+            Event::State { key, value, .. } => println!("value {key} is now {value:?}"),
+            Event::Message { body, .. } => {
+                println!("the server says {}", String::from_utf8_lossy(&body));
+                break;
+            }
+            _ => {}
+        }
+    }
+    guest.close().await;
+    Ok(())
+}
+```
+
+The [README of the kit](crates/velark-kit/README.md) goes on with streams, files, lost connections and who may connect. `cargo run --release -p velark-native --example echo` compares the latency of `velark-native` with raw UDP and Quinn on your machine.
+
+## From C, C++, C# and Python
+
+Build the library, or take it from a [release](https://github.com/YVL113/velark/releases) once there is one:
+
+```sh
+cargo build --release -p velark-c --features kit
+```
+
+| Language | Add to your program | Example |
 | --- | --- | --- |
-| Game state and absolute pointers | Latest | Replace unsent state and ignore old sequence numbers |
-| Voice and independent video frames | Unordered | Apply deadlines and share a reassembly budget across channels |
-| Lobby messages and button transitions | Ordered streams | Use separate streams and enforce read and write deadlines |
+| C, C++ | [`velark.h`](crates/velark-c/include/velark.h), and [`velark_kit.h`](crates/velark-c/include/velark_kit.h) for rooms | [`echo.c`](crates/velark-c/examples/echo.c), [`room.c`](crates/velark-c/examples/room.c) |
+| C# | [`Velark.cs`](crates/velark-c/csharp/Velark.cs), and [`VelarkKit.cs`](crates/velark-c/csharp/VelarkKit.cs) for rooms | [`Test.cs`](crates/velark-c/csharp/Test.cs), [`TestKit.cs`](crates/velark-c/csharp/TestKit.cs) |
+| Python 3 | [`velark.py`](crates/velark-c/python/velark.py), and [`velark_kit.py`](crates/velark-c/python/velark_kit.py) for rooms | At the top of both files |
 
-Each direction supports 256 datagram channels. The six-byte Velark header leaves up to 1100 application bytes subject to path capacity. Applications can choose priorities, lifetimes, queue sizes, pacing and channel permissions. QUIC handles congestion control and transport encryption.
+Put the library where your program finds it, for Python beside `velark.py`. There are no callbacks: you ask for events, for example once per frame. Unity, Unreal and Godot have not been tried. [More](crates/velark-c/README.md).
 
-## Integrate
+## What to expect
 
-1. Configure a client and listener with distinct identities and explicit trust roots. Check the peer certificate against application policy.
-2. Call `session::split` once per connection. Define a `profile::Map` and use `recv_checked` to restrict incoming datagram channels and modes. Use `ControlPolicy::accept_until` to authorize reliable streams and limit message sizes and counts. Validate application payloads separately.
-3. Use `Sender::send` for immediate datagrams, `send_until` for bounded local admission, or a `Queue` and `Pacer` for mixed workloads. A successful send cannot guarantee remote delivery.
-4. Measure useful delivery with receiver counters and latency samples. Track missing and expired work alongside p95 and p99.
-5. Use `recovery` to replace lost connections. See the [reconnect guide](docs/recovery.md).
+* **Sooner over bad connections, for more bandwidth.** On simulated paths with loss, lost messages arrive sooner than with Quinn, ENet and KCP, for 1.1 to 3.7 times their bandwidth. [The comparison](crates/velark-compare/README.md) has all numbers and how to repeat them.
+* **Little delay of its own.** An encrypted echo over loopback on one Android phone takes about 0.03 ms, against 0.10 ms with Quinn and 0.02 ms with raw UDP. [The benchmarks](crates/velark-native/docs/benchmark.md).
+* **One thread per server.** 384 clients in rooms of 8, all talking, were fine on one desktop PC over loopback, and 512 were too many. [How that was measured](crates/velark-kit/README.md#what-to-expect).
+* **The server sees everything.** Traffic is encrypted between a client and the server, not from member to member. Read the [threat model and known gaps](crates/velark-native/docs/protocol.md#threat-model).
 
-Read the [channel guide](docs/profiles.md), [wire specification](docs/wire.md), [measurement notes](docs/metrics.md) and [security model](SECURITY.md). Build the API reference with `cargo doc --locked --no-deps`.
+Not in it: codecs, capturing sound or pictures, accounts, and finding servers. Browsers are out of reach, because they do not offer raw UDP.
 
-Use `rate` to fit video to a path that slows down and recovers. See [adapting the send rate](docs/adaptive.md).
+## Also in this repository
 
-The [mixed workload](docs/mixed.md) shows what happens to voice and controls when video asks for more than the budget. The [impairment replay](docs/metrics.md#repeatable-impairment-replay) reproduces fixed losses and delays.
+| | |
+| --- | --- |
+| [`velark-demo`](crates/velark-demo/README.md) | A small arena in the terminal that shows the kit in a minute, and a program to start from: `cargo run --release -p velark-demo -- try` |
+| [`velark-direct`](crates/velark-direct/README.md) | Finds a direct path between two clients behind home routers, for `velark-kit`. Tried behind Linux routers in CI, not yet in real homes |
+| [`velark-portmap`](crates/velark-portmap/README.md) | Asks the home router to forward a port. Not used by the kit, and not yet tried on a real router |
+| [`velark-compare`](crates/velark-compare/README.md), [`velark-probe`](crates/velark-probe/README.md) | Measure Velark against other transports, and the connection between two real devices |
+| `velark-sys` | System calls and cryptography, with all unsafe code except the pointers of `velark-c`. Depends on nothing |
+| [`velark`](docs/quic.md) | The first library, on QUIC through Quinn, with certificates. It has its own API and cannot talk to the others |
 
-## Performance and remaining work
-
-On one Android phone over loopback, a small echo takes about 0.03 ms with `velark-native`, 0.10 ms with Quinn and 0.02 ms with raw UDP. `velark` adds a few microseconds to Quinn. See the [native benchmarks](crates/velark-native/docs/benchmark.md) and the [loopback experiment](docs/loopback.md).
-
-The [transport comparison](crates/velark-compare/README.md) sends game traffic over simulated bad connections. `velark-native` gets lost messages through sooner than Quinn, ENet and KCP there, and uses 1.1 to 3.7 times their bandwidth.
-
-Before a release, follow [security validation](https://github.com/YVL113/velark/issues/9) and [realistic network comparisons](https://github.com/YVL113/velark/issues/10). Applications still need their own codecs, audio loss concealment, authorization, connection discovery and network traversal.
-
-## License
-
-[MIT](LICENSE)
+[Framework design](docs/framework.md) · [Protocol](crates/velark-native/docs/protocol.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md) · [MIT license](LICENSE)

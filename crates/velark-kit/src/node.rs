@@ -106,6 +106,7 @@ impl Load {
 const LOOKING: Duration = Duration::from_secs(5);
 const OPENING: Duration = Duration::from_secs(5);
 
+/// Why a node could not start or has nothing more to report.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {

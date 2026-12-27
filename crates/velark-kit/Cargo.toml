@@ -1,17 +1,18 @@
 [package]
 name = "velark-kit"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Experimental framework for rooms, shared state, calls and streams over velark-native"
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
-velark-direct = { path = "../velark-direct" }
-velark-native = { path = "../velark-native" }
+tokio = { version = "1.30", features = ["macros", "net", "rt", "sync", "time"] }
+velark-direct.workspace = true
+velark-native.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1.30", features = ["rt-multi-thread"] }
 # For the allocator that tests count memory with.
 velark-sys = { path = "../velark-sys" }

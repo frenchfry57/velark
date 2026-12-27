@@ -350,10 +350,14 @@ fn advice_keeps_the_picture_going_when_the_way_of_the_sender_slows() {
         assert!(advised_one.0 >= 75, "{:?}", advised.result());
         assert!(fixed_one.0 <= 65, "{:?}", fixed.result());
     }
-    // Down while it is slow, and up again once it is not.
-    let (low, after) = (advised.rate_between(20, 30), advised.rate_between(42, 50));
+    // Down while it is slow, and up again once it is not. How fast differs from run to run, so
+    // this takes the mean of three calls: at least 1.40 Mbit/s in 500 runs, and at most 1.26 if
+    // the way stays slow.
+    let low = advised.rate_between(20, 30);
     assert!(low < 1_200_000, "{low}");
-    assert!(after > 1_200_000, "{after}");
+    let others = [3, 4].map(|seed| scenario(Trouble::SenderSlows, Policy::Advised, seed));
+    let after = [&advised, &others[0], &others[1]].map(|call| call.rate_between(46, 50));
+    assert!(after.iter().sum::<u64>() > 3 * 1_300_000, "{after:?}");
 }
 
 #[test]

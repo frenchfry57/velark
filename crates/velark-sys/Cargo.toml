@@ -1,9 +1,10 @@
 [package]
 name = "velark-sys"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "System calls and cryptography of Velark, and all of its unsafe code"
 
 [dev-dependencies]

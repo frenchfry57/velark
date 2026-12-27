@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 /// What a video frame needs from the ones before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FrameKind {
     /// Stands alone. Everything can start here.
     Key,
@@ -273,7 +274,7 @@ mod tests {
 
     #[test]
     fn whatever_is_lost_or_overtakes_nothing_is_shown_without_its_reference() {
-        for seed in 1..500u64 {
+        for seed in crate::sim::seeds(499) {
             let mut state = seed * 0x9e37_79b9;
             let mut random = |below: u64| {
                 state ^= state << 13;

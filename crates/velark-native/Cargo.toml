@@ -1,9 +1,10 @@
 [package]
 name = "velark-native"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Experimental, unaudited low-latency encrypted UDP transport"
 
 [features]
@@ -11,8 +12,8 @@ default = ["tokio"]
 tokio = ["dep:tokio"]
 
 [dependencies]
-tokio = { version = "1", features = ["net", "rt", "time", "macros"], optional = true }
-velark-sys = { path = "../velark-sys" }
+tokio = { version = "1.30", features = ["net", "rt", "time", "macros"], optional = true }
+velark-sys.workspace = true
 
 [dev-dependencies]
 velark = { path = "../.." }

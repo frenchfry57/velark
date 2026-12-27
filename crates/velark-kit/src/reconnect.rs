@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn delays_double_with_jitter_up_to_a_limit_and_then_it_gives_up() {
-        for seed in 1..200 {
+        for seed in crate::sim::seeds(199) {
             let start = Instant::now();
             let mut redial = Redial::new(LIMIT, seed * 0x9e37_79b9);
             redial.up(start);

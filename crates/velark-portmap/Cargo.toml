@@ -1,8 +1,9 @@
 [package]
 name = "velark-portmap"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 description = "Ask the home router to forward one UDP port: PCP, NAT-PMP and UPnP"
 

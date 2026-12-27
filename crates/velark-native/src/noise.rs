@@ -183,6 +183,12 @@ pub(crate) fn hex(s: &str) -> Vec<u8> {
         .map(|[a, b]| digit(a) << 4 | digit(b))
         .collect()
 }
+/// The parts of a line in a file of test vectors. A lone `-` stands for nothing.
+#[cfg(test)]
+pub(crate) fn fields<const N: usize>(line: &str) -> [&str; N] {
+    let parts = line.split(' ').map(|p| if p == "-" { "" } else { p });
+    parts.collect::<Vec<_>>().try_into().unwrap()
+}
 
 #[cfg(test)]
 mod tests {
@@ -241,5 +247,64 @@ mod tests {
         }
         Client::start(&c, &s.public(), &[], secret(3), b"hello", &mut out).unwrap();
         assert!(Server::read(&s, &[], &out, &mut [0; 4]).is_none());
+    }
+
+    /// A whole handshake of another implementation, and what it then sends with the keys.
+    #[test]
+    fn matches_a_published_handshake() {
+        let mut lines = include_str!("noise/vectors/noise_ik.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'));
+        let mut next = |name| {
+            let [label, value] = fields(lines.next().unwrap());
+            assert_eq!(label, name);
+            hex(value)
+        };
+        let prologue = next("prologue");
+        let mut key = |name| <[u8; 32]>::try_from(next(name)).unwrap();
+        let c = Identity::from_private(key("client_static"));
+        let ours = Zeroizing::new(key("client_ephemeral"));
+        let server = key("server_public");
+        let s = Identity::from_private(key("server_static"));
+        let theirs = Zeroizing::new(key("server_ephemeral"));
+        let transcript = key("transcript");
+        assert_eq!(s.public(), server);
+        let messages: Vec<[Vec<u8>; 2]> = lines
+            .map(|l| {
+                let [_, plain, sealed] = fields(l);
+                [hex(plain), hex(sealed)]
+            })
+            .collect();
+        let mut plain = [0; 100];
+
+        let [text, sealed] = &messages[0];
+        let mut out = vec![0; sealed.len()];
+        let client = Client::start(&c, &server, &prologue, ours, text, &mut out).unwrap();
+        assert_eq!(&out, sealed);
+        let (server, n) = Server::read(&s, &prologue, &out, &mut plain).unwrap();
+        assert_eq!((&plain[..n], server.peer), (&text[..], c.public()));
+
+        let [text, sealed] = &messages[1];
+        let mut out = vec![0; sealed.len()];
+        let theirs = server.answer(theirs, text, &mut out).unwrap();
+        assert_eq!(&out, sealed);
+        let (n, ours) = client.finish(&c, &out, &mut plain).unwrap();
+        assert_eq!(&plain[..n], text);
+        assert_eq!(
+            (ours.transcript, theirs.transcript),
+            (transcript, transcript)
+        );
+
+        // The two take turns, and each counts its own messages.
+        assert_eq!(messages.len(), 6);
+        for (i, [text, sealed]) in messages[2..].iter().enumerate() {
+            let mut nonce = [0; 12];
+            nonce[4..].copy_from_slice(&(i as u64 / 2).to_le_bytes());
+            let mut data = text.clone();
+            let secret = [&theirs.up, &theirs.down][i % 2];
+            let tag = chacha::seal(secret, &nonce, &[], &mut data);
+            data.extend(tag);
+            assert_eq!(&data, sealed);
+        }
     }
 }

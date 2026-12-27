@@ -172,7 +172,7 @@ pub fn shared(private: &[u8; 32], public: &[u8; 32]) -> Option<Zeroizing<[u8; 32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::noise::hex;
+    use crate::noise::{fields, hex};
 
     fn key(s: &str) -> [u8; 32] {
         hex(s).try_into().unwrap()
@@ -251,5 +251,17 @@ mod tests {
         assert_eq!((one[0], one[1..].iter().max()), (1, Some(&0)));
         assert_eq!(x.square().write(), x.mul(x).write());
         assert_eq!(x.sub(x).write(), [0; 32]);
+    }
+
+    /// Among them points of small order, points on the twist and numbers above the prime.
+    /// Where the result is zero, there must be none.
+    #[test]
+    fn matches_wycheproof() {
+        let file = include_str!("vectors/x25519.txt");
+        for line in file.lines().filter(|l| !l.starts_with('#')) {
+            let [private, public, want] = fields(line);
+            let got = shared(&key(private), &key(public)).map(|s| *s);
+            assert_eq!(got, Some(key(want)).filter(|s| *s != [0; 32]), "{line}");
+        }
     }
 }

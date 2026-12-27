@@ -65,6 +65,7 @@ impl Identity {
         let public = noise::public(&private);
         Self { private, public }
     }
+    /// The key to give to peers.
     pub fn public(&self) -> PublicKey {
         self.public
     }
@@ -123,6 +124,7 @@ impl ResumeToken {
     pub fn to_bytes(self) -> [u8; COOKIE] {
         self.0
     }
+    /// What `to_bytes` gave. The server checks it, so wrong bytes do no harm.
     pub fn from_bytes(bytes: [u8; COOKIE]) -> Self {
         Self(bytes)
     }

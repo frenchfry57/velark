@@ -118,6 +118,7 @@ pub struct Room {
     pub(crate) handle: Handle,
 }
 impl Room {
+    /// The id that the server gave this room. Another one may get it later, see `number`.
     pub fn id(&self) -> RoomId {
         self.id
     }

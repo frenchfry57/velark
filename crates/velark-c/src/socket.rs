@@ -166,6 +166,8 @@ impl Socket {
                     CloseReason::HandshakeTimeout => VELARK_CLOSED_HANDSHAKE_TIMEOUT,
                     CloseReason::Protocol => VELARK_CLOSED_PROTOCOL,
                     CloseReason::Superseded => VELARK_CLOSED_SUPERSEDED,
+                    // One that the header has no name for yet. It is over all the same.
+                    _ => VELARK_CLOSED_PROTOCOL,
                 };
             }
         }
@@ -224,6 +226,7 @@ fn failure(e: &io::Error) -> Failure {
             SendError::UnknownChannel => VELARK_ERROR_UNKNOWN_CHANNEL,
             SendError::TooLarge => VELARK_ERROR_TOO_LARGE,
             SendError::Full => VELARK_ERROR_FULL,
+            _ => VELARK_ERROR_INTERNAL,
         };
     }
     match inner.is_some_and(|e| e.is::<velark_native::ConfigError>()) {

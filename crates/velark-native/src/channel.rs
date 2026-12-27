@@ -23,6 +23,7 @@ const RETRY: Duration = Duration::from_millis(20);
 /// How a channel delivers messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum Mode {
     /// Each message arrives at most once, in any order.
     Unordered = 1,
@@ -35,8 +36,11 @@ pub enum Mode {
 
 /// Both peers must configure the same channels. Undeclared channels are refused.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ChannelConfig {
+    /// Its number, 0 to 255, which `send` and [`crate::Event::Message`] use.
     pub id: u8,
+    /// How it delivers.
     pub mode: Mode,
     /// Lower values leave first when several channels are waiting. Equal ones take turns.
     /// Messages that overtake others also make those build less of a queue in the network.
@@ -85,35 +89,44 @@ impl ChannelConfig {
             repair: true,
         }
     }
+    /// A channel with [`Mode::Unordered`] and the default settings.
     pub fn unordered(id: u8) -> Self {
         Self::new(id, Mode::Unordered)
     }
+    /// A channel with [`Mode::Latest`] and the default settings.
     pub fn latest(id: u8) -> Self {
         Self::new(id, Mode::Latest)
     }
+    /// A channel with [`Mode::Reliable`] and the default settings.
     pub fn reliable(id: u8) -> Self {
         Self::new(id, Mode::Reliable)
     }
+    /// Set [`ChannelConfig::priority`](#structfield.priority), 128 by default. Lower leaves first.
     pub fn priority(mut self, priority: u8) -> Self {
         self.priority = priority;
         self
     }
+    /// Set [`ChannelConfig::max_message`](#structfield.max_message), 64 KiB by default.
     pub fn max_message(mut self, bytes: usize) -> Self {
         self.max_message = bytes;
         self
     }
+    /// Set [`ChannelConfig::queue_bytes`](#structfield.queue_bytes), 256 KiB by default.
     pub fn queue_bytes(mut self, bytes: usize) -> Self {
         self.queue_bytes = bytes;
         self
     }
+    /// Set [`ChannelConfig::max_age`](#structfield.max_age). Without it messages do not expire.
     pub fn max_age(mut self, age: std::time::Duration) -> Self {
         self.max_age = Some(age);
         self
     }
+    /// Set [`ChannelConfig::window`](#structfield.window), 128 by default.
     pub fn window(mut self, segments: usize) -> Self {
         self.window = segments;
         self
     }
+    /// Set [`ChannelConfig::accept`](#structfield.accept), by default no more than `window`.
     pub fn accept(mut self, segments: usize) -> Self {
         self.accept = segments;
         self

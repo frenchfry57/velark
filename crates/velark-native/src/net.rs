@@ -303,9 +303,11 @@ impl Socket {
         this.flush(this.core.clock.now());
         Ok((this, id))
     }
+    /// The address that the socket is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
+    /// The protocol behind the socket, for its settings, keys and counters.
     pub fn endpoint(&mut self) -> &mut Endpoint {
         &mut self.core.endpoint
     }
@@ -640,9 +642,11 @@ mod with_tokio {
             outcome.unwrap_or_else(|| Err(ErrorKind::TimedOut.into()))?;
             Ok((this, id))
         }
+        /// The address that the socket is bound to.
         pub fn local_addr(&self) -> io::Result<SocketAddr> {
             self.socket.local_addr()
         }
+        /// The protocol behind the socket, for its settings, keys and counters.
         pub fn endpoint(&mut self) -> &mut Endpoint {
             &mut self.core.endpoint
         }

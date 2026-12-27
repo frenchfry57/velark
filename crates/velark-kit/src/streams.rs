@@ -95,7 +95,9 @@ const REMEMBERED: usize = 256;
 /// Members that one route can name.
 const MAX_LISTENERS: usize = 1024;
 
+/// What a stream carries, which decides how it is delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamKind {
     /// Frames of at most 2027 bytes, played through a jitter buffer.
     Voice,
@@ -156,13 +158,16 @@ impl From<u16> for StreamId {
 
 /// Who hears a member. Nobody hears themselves, whatever the route says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Route {
+    /// All other members of the room.
     #[default]
     Everyone,
     /// Only these members. An empty list means nobody.
     Only(Vec<MemberId>),
 }
 
+/// Why a stream cannot be opened, or a frame not sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StreamError {
@@ -221,9 +226,11 @@ pub struct Stream {
     handle: Handle,
 }
 impl Stream {
+    /// The id under which the others hear of it.
     pub fn id(&self) -> StreamId {
         self.id
     }
+    /// What it was opened for.
     pub fn kind(&self) -> StreamKind {
         self.kind
     }
@@ -1837,7 +1844,7 @@ mod tests {
 
     #[test]
     fn data_is_handed_over_at_once_and_every_piece_once() {
-        for seed in 1..=20 {
+        for seed in crate::sim::seeds(20) {
             let mut call = Call::new(seed, 3, Link::bad(5));
             let stream = call.open(1, StreamKind::Data);
             let mut sent = vec![];
@@ -1941,7 +1948,7 @@ mod tests {
 
     #[test]
     fn voice_plays_in_order_and_in_time_on_a_bad_link() {
-        for seed in 1..=30 {
+        for seed in crate::sim::seeds(30) {
             let loss = if seed % 2 == 0 { 10 } else { 20 };
             // `talk` checks the order and the limit.
             let (percent, ..) = talk(seed, Link::bad(loss), 300);
@@ -2072,7 +2079,7 @@ mod tests {
 
     #[test]
     fn however_streams_come_and_go_all_agree_once_it_is_quiet() {
-        for seed in 1..=10u64 {
+        for seed in crate::sim::seeds(10) {
             let mut state = seed * 0x9e37_79b9;
             let mut random = |below: u64| {
                 state ^= state << 13;
@@ -2486,7 +2493,7 @@ mod tests {
     #[test]
     fn the_end_of_a_sentence_survives_a_close_that_overtakes_it() {
         let (mut sent, mut got) = (0, 0);
-        for seed in 1..6 {
+        for seed in crate::sim::seeds(5) {
             let mut call = Call::new(seed, 2, Link::bad(20));
             for spurt in 0..12 {
                 let stream = call.open(1, StreamKind::Voice);

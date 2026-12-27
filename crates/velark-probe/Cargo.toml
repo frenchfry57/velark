@@ -1,8 +1,9 @@
 [package]
 name = "velark-probe"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 description = "Measures velark-native between two real devices"
 

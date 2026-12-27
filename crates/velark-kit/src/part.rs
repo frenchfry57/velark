@@ -29,6 +29,7 @@ impl From<u64> for PeerId {
 // Nothing trusts one: every use looks it up, and no `Room` can be made from a `RoomId`. `Node::room`
 // takes a number that also tells rooms of one id apart.
 impl RoomId {
+    /// The number behind it, for messages of your own.
     pub fn get(self) -> u16 {
         self.0
     }
@@ -44,6 +45,7 @@ impl From<RoomId> for u16 {
     }
 }
 impl MemberId {
+    /// The number behind it, for messages of your own.
     pub fn get(self) -> u32 {
         self.0
     }

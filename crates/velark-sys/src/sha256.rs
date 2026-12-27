@@ -218,4 +218,52 @@ mod tests {
             assert_eq!(expand::<12>(&key, &info)[..], okm[..12]);
         }
     }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let byte = |i| u8::from_str_radix(&s[i..i + 2], 16).unwrap();
+        (0..s.len()).step_by(2).map(byte).collect()
+    }
+
+    #[test]
+    fn hmac_matches_wycheproof() {
+        let file = include_str!("vectors/hmac_sha256.txt");
+        for line in file.lines().filter(|l| !l.starts_with('#')) {
+            let parts: Vec<_> = line.split(' ').map(|p| p.trim_matches('-')).collect();
+            let [key, text, tag, result] = parts[..] else {
+                panic!("{line}");
+            };
+            let key = Hmac::new(&unhex(key).try_into().unwrap());
+            let good = key.verify(&[&unhex(text)], &unhex(tag));
+            assert_eq!(good, result == "valid", "{line}");
+        }
+    }
+
+    /// RFC 5869, appendix A.1 and A.3, from the extracted key on. Of the output only as much
+    /// as one hash, which does not depend on how much follows.
+    #[test]
+    fn expand_matches_the_examples_of_the_standard() {
+        for (secret, info, want) in [
+            (
+                "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+                "f0f1f2f3f4f5f6f7f8f9",
+                "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf",
+            ),
+            (
+                "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+                "",
+                "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d",
+            ),
+        ] {
+            let secret = unhex(secret).try_into().unwrap();
+            let got = expand::<32>(&secret, &[&unhex(info)]);
+            assert_eq!(hex(&got[..]), want);
+        }
+    }
+
+    /// The third example of FIPS 180-2, as in RFC 6234, section 8.5.
+    #[test]
+    fn a_million_letters_match_the_standard() {
+        let want = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+        assert_eq!(hex(&hash(&vec![b'a'; 1_000_000])), want);
+    }
 }

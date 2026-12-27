@@ -155,3 +155,29 @@ fn nothing_forged_opens() {
         }
     }
 }
+
+/// Among them counters that wrap around and wrong tags.
+#[test]
+fn matches_wycheproof() {
+    let file = include_str!("../vectors/aes256gcm.txt");
+    for line in file.lines().filter(|l| !l.starts_with('#')) {
+        let parts: Vec<_> = line.split(' ').map(|p| p.trim_matches('-')).collect();
+        let [key, nonce, aad, text, sealed, tag, result] = parts[..] else {
+            panic!("{line}");
+        };
+        for key in versions(&array(key)) {
+            let (nonce, aad, mut data) = (array(nonce), hex(aad), hex(sealed));
+            let good = result == "valid";
+            assert_eq!(
+                key.open(&nonce, &aad, &mut data, &array(tag)),
+                good,
+                "{line}"
+            );
+            if good {
+                assert_eq!(data, hex(text), "{line}");
+                assert_eq!(key.seal(&nonce, &aad, &mut data), array(tag), "{line}");
+                assert_eq!(data, hex(sealed), "{line}");
+            }
+        }
+    }
+}
