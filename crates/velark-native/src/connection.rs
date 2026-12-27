@@ -385,6 +385,9 @@ pub(crate) struct Connection {
     window: Window,
     /// Acknowledgement owed for what arrived before a jump of numbers, and since when.
     overtaken: Option<(Ack, Instant)>,
+    /// The oldest and the newest packet that came after later ones, since the last
+    /// acknowledgement.
+    late: Option<(u64, u64)>,
     pub recovery: Recovery,
     pub tuning: Tuning,
 
@@ -459,6 +462,7 @@ impl Connection {
             opener: Opener::new(&keys.recv, &keys.transcript),
             window: Window::default(),
             overtaken: None,
+            late: None,
             recovery: Recovery::new(now),
             tuning,
             channels,
@@ -599,8 +603,8 @@ impl Connection {
         if payload.len() > c.cfg.max_message {
             return Err(SendError::TooLarge);
         }
-        // After a jump of numbers there are two acknowledgements to carry.
-        let taken = if self.overtaken.is_some() { MAX_ACK } else { 0 };
+        // There may be two acknowledgements to carry.
+        let taken = if self.two_acks() { MAX_ACK } else { 0 };
         let direct = !later
             && !self.backlog.any()
             && payload.len() + taken <= MAX_FRAGMENT
@@ -747,6 +751,46 @@ impl Connection {
         wrote
     }
 
+    /// Whether the usual acknowledgement cannot report everything, so that another one goes
+    /// with it.
+    fn two_acks(&self) -> bool {
+        self.overtaken.is_some() || self.beyond().is_some()
+    }
+    /// The packets in `late` that are too old for the usual acknowledgement.
+    fn beyond(&self) -> Option<(u64, u64)> {
+        let reach = 64 * ACK_WORDS as u64;
+        self.late
+            .filter(|(old, _)| old + reach < self.window.next())
+    }
+    /// One acknowledgement for what is in `beyond`. Leaves there what it does not reach.
+    #[cold]
+    fn write_late(&mut self, (mut old, new): (u64, u64), w: &mut Writer<'_>) {
+        // Begin above it, with one that is probably known to the peer. It would take the
+        // round trip of a late packet for that of the path.
+        const AHEAD: u64 = 64 * (ACK_WORDS as u64 - 1);
+        self.late = None;
+        let top = loop {
+            match self.window.highest(old + AHEAD) {
+                Some(top) if top >= old => break top,
+                _ if old + AHEAD >= new => return,
+                // Nothing arrived there. Go on, or the same report would leave for ever.
+                _ => old += AHEAD + 1,
+            }
+        };
+        if top < new {
+            self.late = Some((top + 1, new));
+        }
+        let (words, len) = self.window.ack_below(top + 1, ACK_WORDS);
+        let ack = Ack {
+            largest: top as u32,
+            short: false,
+            delay_us: 0,
+            words,
+            len,
+        };
+        ack.write(64, w);
+    }
+
     #[inline(always)]
     fn write_ack(&mut self, now: Instant, w: &mut Writer<'_>) {
         if self.ack_by == Instant::FAR {
@@ -756,6 +800,8 @@ impl Connection {
             let delay = now.saturating_duration_since(since).as_micros();
             ack.delay_us = u32::try_from(delay).unwrap_or(u32::MAX);
             ack.write(64, w);
+        } else if let Some(late) = self.beyond() {
+            self.write_late(late, w);
         }
         let next = self.window.next();
         let span = self.reported.span(self.sealer.upcoming(now), next);
@@ -778,7 +824,12 @@ impl Connection {
             w.put(&newest.to_be_bytes());
             w.put(&mask.to_be_bytes());
         }
-        self.ack_by = Instant::FAR;
+        // Another packet follows if this one could not report all.
+        self.late = self.beyond();
+        self.ack_by = match self.late {
+            None => Instant::FAR,
+            Some(_) => now,
+        };
         self.unacked = 0;
     }
 
@@ -990,7 +1041,7 @@ impl Connection {
             self.write_ack(now, &mut w);
         }
         if !eliciting && self.shield.due() <= now {
-            let acks = MAX_ACK * (1 + usize::from(self.overtaken.is_some()));
+            let acks = MAX_ACK * (1 + usize::from(self.two_acks()));
             if self.recovery.can_send(now) && self.write_sums(now, &mut w, acks + 6, true) > 0 {
                 self.write_ack(now, &mut w);
                 w.put(&[F_LAZY]);
@@ -1174,6 +1225,9 @@ impl Connection {
         self.stats.packets_received += 1;
         if pn >= next {
             self.newest_at = now;
+        } else {
+            let (old, new) = self.late.unwrap_or((pn, pn));
+            self.late = Some((old.min(pn), new.max(pn)));
         }
         // Report gaps and reordering at once so the sender can repair quickly.
         self.hurry = pn != next;
@@ -1494,6 +1548,41 @@ impl Connection {
 mod change_of_keys {
     use super::*;
     use crate::sim::net::*;
+
+    #[test]
+    fn late_packets_with_a_wide_gap_between_them_are_reported_once() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let now = net.now;
+        let c = net.conn(0);
+        let first = c.window.next();
+        // Of 900 packets these arrived, the first two of them last.
+        for pn in [first + 900, first + 10, first + 500] {
+            c.window.commit(pn);
+        }
+        c.late = Some((first + 10, first + 500));
+        c.ack_by = now;
+        let (mut packets, mut reported) = (0, Vec::new());
+        while c.ack_by != Instant::FAR {
+            packets += 1;
+            assert!(packets < 5, "acknowledgements without end");
+            let mut buf = [0; MAX_DATAGRAM];
+            let mut w = Writer {
+                buf: &mut buf,
+                at: 0,
+                end: MAX_DATAGRAM,
+            };
+            c.write_ack(now, &mut w);
+            let len = w.at;
+            let mut r = Reader(&buf[..len]);
+            while let Some(Frame::Ack(ack)) = read_frame(&mut r) {
+                reported.extend((first..=first + 900).filter(|pn| ack.covers(*pn)));
+            }
+        }
+        for pn in [first + 10, first + 500, first + 900] {
+            assert!(reported.contains(&pn), "{} is missing", pn - first);
+        }
+    }
 
     #[test]
     fn overtaken_reports_count_again_soon_after_a_change_of_keys() {
