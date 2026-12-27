@@ -275,6 +275,8 @@ One server uses one thread. This is what it carried over loopback, with everybod
 
 So 384 clients were fine and 512 are too many. The machine was a desktop PC with 8 cores (16 threads) and Windows 11. The clients ran on it too, and loopback loses and delays nothing, so a real network will give other numbers. `cargo run --release -p velark-kit --example load` measures yours.
 
+**On Linux, raise the limit for receive buffers.** The engine asks for 2 MiB, and Linux gives no more than `net.core.rmem_max`, often 208 KiB, without an error. That is only some hundred small packets, so a busy server loses what arrives while it works. On a machine with 4 cores, 320 clients of this kind lost 3 to 16 % of the voice with 208 KiB and 0 to 9 % with 1 MiB. `sysctl -w net.core.rmem_max=4194304` raises it until the next start, a file in `/etc/sysctl.d` for good. `nstat -az UdpRcvbufErrors` counts the packets lost this way.
+
 ## For those who build the parts
 
 | File | Holds |
