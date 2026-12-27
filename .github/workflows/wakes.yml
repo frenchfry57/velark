@@ -28,27 +28,22 @@ jobs:
           cp bench/prepare.sh ../prepare.sh
           for v in base new; do
             bash ../prepare.sh $v
-            sed -i -e 's/^const WAYS: .*/const WAYS: [Way; 1] = [Way::One];/' -e 's/^const MEMBERS: .*/const MEMBERS: [usize; 1] = [100];/' -e 's/^const PIPE: .*/const PIPE: usize = 8 << 20;/' crates/velark-kit/examples/latency.rs
+            sed -i -e 's/^const WAYS: .*/const WAYS: [Way; 1] = [Way::One];/' -e 's/^const MEMBERS: .*/const MEMBERS: [usize; 1] = [100];/' crates/velark-kit/examples/latency.rs
             cargo +stable build --release -p velark-kit --example latency 2>&1 | grep -E '^error|Finished' -A12
             cp target/release/examples/latency ../latency-$v
           done
       - name: measure
         run: |
           cd ..
-          for i in 1 2 3; do for v in base new; do echo "## $i $v members"; ./latency-$v 20000 members | tail -n 1; done; done
+          for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v members"; ./latency-$v 20000 members | tail -n 1; done; done
+          for i in 1 2 3 4 5 6; do for v in base new; do echo "## $i $v quiet"; ./latency-$v 1 quiet | tail -n 1; done; done
           for v in base new; do
-            echo "## $v profile"
-            sudo perf record -q -e cpu-clock -F 5000 -o p.$v ./latency-$v 40000 members >/dev/null 2>&1
-            sudo perf report -i p.$v --comm server --no-children --stdio -g none --percent-limit 0.7 2>/dev/null | grep -v '^#' | cut -c1-150 | head -60
-          done
-          for v in base new; do
-            rm -f t.*; strace -ff -o t ./latency-$v 4000 members | tail -n 1
-            for t in t.*; do echo "$(wc -l < $t) $t"; done | sort -rn | head -2 | while read -r _ t; do
-              echo "## $v calls of $t"; sed 's/(.*//' $t | sort | uniq -c | sort -rn | head -12
-              echo "-- a round in the middle"; tail -n 1500 $t | cut -c1-110 | head -260
+            for i in 1 2 3; do
+              strace -f -ttt -o q ./latency-$v 1 quiet | tail -n 1
+              end=$(tail -n 1 q | awk '{print $2}')
+              echo "## $v traced $i, last 9 to 1 s before the end: waits, sends, receives"
+              awk -v e=$end '$2>e-9 && $2<e-1' q > w
+              grep -c 'epoll.*resumed\|epoll.*) = ' w; grep -c 'send.*(' w; grep -c 'recv.*(' w
             done
-          done
-          for v in base new; do
-            echo "## $v quiet"; strace -f -r -o q ./latency-$v 1 quiet | tail -n 1
-            tail -n 400 q | cut -c1-130 | head -150
+            head -120 w | cut -c1-105
           done
