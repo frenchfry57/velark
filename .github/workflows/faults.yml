@@ -1,0 +1,31 @@
+name: Soak faults
+on:
+  push:
+    branches: [bench/soak-faults]
+permissions:
+  contents: read
+jobs:
+  faults:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: none, file: Cargo.toml, edit: "s/^$//" }
+          - { name: leak, file: crates/velark-native/examples/soak/main.rs, edit: "s/^        socket.flush().await?;$/std::mem::forget(vec![1u8; 400]);&/" }
+          - { name: lost, file: crates/velark-native/examples/soak/main.rs, edit: "s/^        let class = &CLASSES.i.;$/&if number == 40 { return; }/" }
+          - { name: twice, file: crates/velark-native/examples/soak/main.rs, edit: "s/^        let delay = self.shared.now.*/&if number == 40 { let _ = self.seen[i].take(number, class.promise).map_err(|e| self.wrong(e.into())); }/" }
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --locked -p velark-kit -p velark-native --all-targets --all-features -- -D warnings
+        if: matrix.name == 'none'
+      - run: |
+          sed -i '${{ matrix.edit }}' ${{ matrix.file }}
+          git diff --stat | cat
+          cargo build --locked --release -p velark-native --example soak
+          target/release/examples/soak 4 16 2 | tail -n 40
