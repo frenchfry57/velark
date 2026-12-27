@@ -51,6 +51,8 @@ const BURST: usize = 3;
 /// stay below the queue of the reliable channel, which would end the session if it were full.
 const PART: usize = 32 * 1024;
 const WINDOW: u32 = 4;
+/// So many bytes at most, since a part is `PART` long with all in it.
+pub(crate) const MOST_BULK: usize = PART * WINDOW as usize;
 const _: () = assert!(PART <= MAX_ROOM_MESSAGE);
 
 /// Why the state of a room could not be read or changed.
