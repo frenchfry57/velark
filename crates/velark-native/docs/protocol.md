@@ -188,10 +188,11 @@ number calls for it, and moves on only if that packet authenticates. It keeps th
 previous key for 3 seconds for reordered packets.
 
 Every change costs a receiver several times what a packet does, so it takes only 64 in a
-row, and one more for each 100 ms that has passed. It drops a packet that would change
-keys sooner, before it derives anything, and the session goes on. Senders that keep to the
+row, and one more for each 10 ms that has passed. It drops a packet that would change
+keys sooner, before it derives anything. As after a loss, a later packet under the same keys
+does it, unless the peer has gone on to yet other keys meanwhile. Senders that keep to the
 rules above stay far below that: 64 changes by time are more than two hours of packets that
-all waited for the receiver, and nobody sends 2^20 packets in 100 ms.
+all waited for the receiver, and nobody sends 2^20 packets in 10 ms.
 
 A jump leaves the replay window behind, so packets that it overtakes are dropped
 whatever their key. Repairs replace what is reliable or repaired. The acknowledgement

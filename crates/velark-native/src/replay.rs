@@ -46,11 +46,14 @@ impl<const WORDS: usize> Window<WORDS> {
         self.bits[(pn >> 6) as usize % WORDS] |= 1 << (pn & 63);
     }
 
+    /// The oldest number that it can tell of.
+    pub fn oldest(&self) -> u64 {
+        self.next.saturating_sub(Self::SPAN)
+    }
     /// The highest packet up to `pn` that arrived, if it is not too old to tell.
     pub fn highest(&self, pn: u64) -> Option<u64> {
-        let oldest = self.next.saturating_sub(Self::SPAN);
         let here = |n: &u64| self.bits[(n >> 6) as usize % WORDS] >> (n & 63) & 1 == 1;
-        (oldest..self.next.min(pn + 1)).rev().find(here)
+        (self.oldest()..self.next.min(pn + 1)).rev().find(here)
     }
 
     /// Bitmap counting down from the highest packet: bit `i` is `highest - i`.

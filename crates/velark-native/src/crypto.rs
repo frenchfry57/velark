@@ -14,7 +14,7 @@ pub(crate) const KEY_GRACE: Duration = Duration::from_secs(3);
 /// for us if we slept.
 const CHANGES_AT_ONCE: u32 = 64;
 /// And one more for each time this has passed. No peer sends 2^20 packets in it.
-const CHANGE_EVERY: Duration = Duration::from_millis(100);
+const CHANGE_EVERY: Duration = Duration::from_millis(10);
 /// Refuse to send near counter exhaustion. Unreachable in practice.
 const PN_LIMIT: u64 = 1 << 62;
 
@@ -107,6 +107,11 @@ impl Sealer {
         };
         let old = last.checked_sub((last as u16).wrapping_sub(low).into());
         self.sent(low).is_some_and(|pn| pn >= self.gap.1) && old.is_some_and(|pn| pn >= known)
+    }
+    /// Change keys with the next packet.
+    #[cfg(test)]
+    pub fn wear_out(&mut self) {
+        self.since = self.since - REKEY_AFTER;
     }
     /// Leave a deliberate gap so acknowledgements of unsent packets are detectable.
     pub fn skip(&mut self) -> u64 {
@@ -353,9 +358,9 @@ mod tests {
         for (pn, mut packet) in changes(&mut s, &mut at, 58) {
             assert!(o.open(at, pn, &mut packet, HEADER).is_some());
         }
-        // Then ten million packets a second.
+        // Then a hundred million packets a second.
         for _ in 0..1000 {
-            at += Duration::from_millis(105);
+            at += Duration::from_micros(10_500);
             s.next_pn = (s.epoch.number + 1) << EPOCH_BITS;
             let (pn, mut packet) = seal(&mut s, at);
             assert!(o.open(at, pn, &mut packet, HEADER).is_some());

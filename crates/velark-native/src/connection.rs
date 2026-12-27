@@ -768,6 +768,8 @@ impl Connection {
         // round trip of a late packet for that of the path.
         const AHEAD: u64 = 64 * (ACK_WORDS as u64 - 1);
         self.late = None;
+        // A peer may have left out any number of packets before it, and searching takes time.
+        old = old.max(self.window.oldest());
         let top = loop {
             match self.window.highest(old + AHEAD) {
                 Some(top) if top >= old => break top,
@@ -1524,6 +1526,66 @@ impl Connection {
 mod change_of_keys {
     use super::*;
     use crate::sim::net::*;
+
+    #[test]
+    fn a_session_goes_on_after_a_change_of_keys_that_was_refused() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let mut sent = 0;
+        let mut send = |net: &mut Net, change: bool| {
+            if change {
+                net.conn(0).sealer.wear_out();
+            }
+            assert!(net.send(0, 1, &numbered(sent, 4)));
+            sent += 1;
+        };
+        // One more at once than is allowed, which no honest peer does.
+        for _ in 0..65 {
+            send(&mut net, true);
+        }
+        // It sends more under the last keys, the first of it too early as well.
+        for _ in 0..10 {
+            send(&mut net, false);
+            net.run_for(5 * MS);
+        }
+        net.run_for(Duration::from_secs(2));
+        assert!(net.conn(1).stats().forged > 0, "nothing was refused");
+        let numbers: Vec<_> = net.inbox[1].iter().map(|m| m.number).collect();
+        assert_eq!(numbers, (0..75).collect::<Vec<_>>());
+        // And back.
+        assert!(net.send(1, 1, &numbered(0, 4)));
+        net.run_for(Duration::from_secs(1));
+        assert_eq!(net.inbox[0].len(), 1);
+    }
+
+    #[test]
+    fn a_report_does_not_search_what_the_window_has_forgotten() {
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], Link::clean(20 * MS), 1);
+        net.run_for(Duration::from_secs(1));
+        let now = net.now;
+        let c = net.conn(0);
+        let last = 1 << 50;
+        for pn in [last, last - 500] {
+            c.window.commit(pn);
+        }
+        // To search all of it would take days.
+        c.late = Some((0, last - 500));
+        c.ack_by = now;
+        let mut buf = [0; MAX_DATAGRAM];
+        let mut w = Writer {
+            buf: &mut buf,
+            at: 0,
+            end: MAX_DATAGRAM,
+        };
+        c.write_ack(now, &mut w);
+        let len = w.at;
+        let mut r = Reader(&buf[..len]);
+        let Some(Frame::Ack(ack)) = read_frame(&mut r) else {
+            panic!()
+        };
+        assert!(ack.covers(last - 500));
+        assert!(c.late.is_none());
+    }
 
     #[test]
     fn late_packets_with_a_wide_gap_between_them_are_reported_once() {
