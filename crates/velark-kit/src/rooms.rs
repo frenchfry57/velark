@@ -347,7 +347,7 @@ impl Room {
     /// From a client to the application of the server. From the server to every member.
     ///
     /// A client waits here while much of what it sent is still on the way. A server never
-    /// waits for its members: one that falls 1 MiB behind is disconnected.
+    /// waits for its members: one that falls 1 MiB or some 4000 messages behind is disconnected.
     pub async fn send(&self, body: &[u8]) -> Result<(), RoomError> {
         loop {
             let body = body.to_vec();

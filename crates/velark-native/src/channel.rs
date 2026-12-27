@@ -475,6 +475,11 @@ impl Channel {
         fits.then_some((self.base + self.out.len() as u64) as u32)
     }
 
+    /// How many more packets full of a message a reliable queue takes, if its bytes allow.
+    pub fn packets_left(&self) -> usize {
+        (self.window + MAX_WAITING).saturating_sub(self.out.len())
+    }
+
     /// Returns false if a reliable queue has no room.
     pub fn enqueue(&mut self, now: Instant, payload: &[u8]) -> bool {
         if !self.reliable() {
@@ -879,6 +884,20 @@ impl Channel {
 mod tests {
     use super::*;
     use crate::sim::net::Rng;
+
+    #[test]
+    fn a_full_queue_is_foretold() {
+        let now = Instant::now();
+        let mut c = Channel::new(ChannelConfig::reliable(1).window(16));
+        assert!(c.enqueue(now, &vec![0; 5 * c.segment]));
+        let left = c.packets_left();
+        assert_eq!(left, 16 + MAX_WAITING - 5);
+        for n in (0..left).rev() {
+            assert!(c.enqueue(now, &[]));
+            assert_eq!(c.packets_left(), n);
+        }
+        assert!(!c.enqueue(now, &[]));
+    }
 
     /// Frames of a segment that was cut for a larger datagram, lost and acknowledged in
     /// every order, also while only its first half has been written.

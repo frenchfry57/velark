@@ -515,6 +515,10 @@ impl Connection {
             ..self.stats
         }
     }
+    pub fn packets_left(&self, channel: u8) -> Option<usize> {
+        let c = self.channels.get(self.lookup[channel as usize] as usize)?;
+        (c.cfg.mode == Mode::Reliable).then(|| c.packets_left())
+    }
     /// Queue a message that has not been sent yet. Its channel must exist.
     pub fn queue(&mut self, now: Instant, channel: u8, payload: &[u8]) {
         let i = self.lookup[channel as usize] as usize;
