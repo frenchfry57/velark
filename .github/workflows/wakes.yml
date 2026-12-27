@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  BASE: b4fa88b
+  BASE: 578eb0ac760aec98cc575a32a1e1f6428e1c3b2c
   NEW: origin/kit/fewer-wakes
 jobs:
   speed:
@@ -26,7 +26,7 @@ jobs:
           cp bench/prepare.sh ../prepare.sh
           for v in base new; do
             bash ../prepare.sh $v
-            cargo +stable build --release -p velark-kit --example latency --example load 2>&1 | grep -E '^error|Finished' -A5
+            cargo +stable build --release -p velark-kit --example latency --example load 2>&1 | grep -E '^error|Finished' -A12
             for e in latency load; do cp target/release/examples/$e ../$e-$v; done
           done
       - name: measure
