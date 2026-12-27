@@ -57,7 +57,7 @@ const SOON: u32 = 20;
 /// Stop growing the window once this much queueing delay has built up.
 const DELAY_TARGET: Duration = Duration::from_millis(25);
 /// The same while more important messages wait behind that queue.
-const HURRIED_TARGET: Duration = Duration::from_millis(10);
+const HURRIED_TARGET: Duration = Duration::from_millis(6);
 /// How long after the last of those it stays so.
 const HURRY: Duration = Duration::from_secs(10);
 /// On faster paths, look at the bigger picture only this often.
@@ -67,6 +67,19 @@ const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 /// arrives, behind a queue of at least the same length.
 const COLLAPSE: Duration = Duration::from_millis(50);
 const SLOWER: f64 = 0.4;
+/// While more important messages wait, look this often. The line got slower if the queue is at
+/// least [`NOTICED`] and grew by [`RISE`] of the time since the last look. That we send less
+/// ourselves also makes less arrive, but it never makes the queue grow.
+const GLANCE: Duration = Duration::from_millis(20);
+const NOTICED: Duration = Duration::from_millis(12);
+const RISE: f64 = 0.2;
+/// Queue to leave then.
+const SPARE: Duration = Duration::from_millis(5);
+/// Once somebody else was found to fill the queue, holding back like that only makes room for
+/// them. Not for this long.
+const RIVALS: Duration = Duration::from_secs(30);
+/// How far a small message may go beyond a full window if it overtakes less important data.
+const AHEAD: u64 = 3 * MTU;
 /// Queueing delay that marks a loss as an overflow.
 const QUEUE_EVIDENCE: Duration = Duration::from_millis(4);
 /// A queue this long shows that the buffer holds more than a few packets, so that the next
@@ -331,6 +344,8 @@ struct Drain {
     /// Smallest RTT seen meanwhile.
     floor: Duration,
     rounds: u8,
+    /// Done to look once more, because a line that gets slower meanwhile looks like a rival.
+    again: bool,
 }
 
 /// Growth while somebody else fills the queue: CUBIC of RFC 9438, as most senders use it.
@@ -404,6 +419,8 @@ pub(crate) struct Recovery {
     earlier: f64,
     /// Since when and how much, for [`COLLAPSE`].
     lately: (Instant, u64),
+    /// The least of the recent round trips at that time.
+    glanced: Duration,
     /// Packets from this one on were sent after the window followed a slower line.
     followed: u64,
     arrival: f64,
@@ -446,6 +463,8 @@ pub(crate) struct Recovery {
     congested_at: Option<Instant>,
     drain: Option<Drain>,
     contended: Option<Instant>,
+    /// When a queue was last found to be somebody else's.
+    rival: Option<Instant>,
     /// When a message last overtook less important data that was waiting to be sent.
     hurried: Option<Instant>,
     /// Only while that is set.
@@ -499,6 +518,7 @@ impl Recovery {
             round_bytes: 0,
             earlier: 0.0,
             lately: (now, 0),
+            glanced: Duration::MAX,
             followed: 0,
             arrival: 0.0,
             round_due: now,
@@ -527,6 +547,7 @@ impl Recovery {
             congested_at: None,
             drain: None,
             contended: None,
+            rival: None,
             hurried: None,
             cubic: None,
             climb: None,
@@ -885,18 +906,34 @@ impl Recovery {
     fn follow_a_slower_line(&mut self, now: Instant, next_pn: u64) {
         let (since, bytes) = self.lately;
         let took = now.saturating_duration_since(since);
-        if took < COLLAPSE || bytes < 8 * MTU {
+        let quick = self.quick(now);
+        let every = if quick { GLANCE } else { COLLAPSE };
+        if took < every || bytes < 8 * MTU {
             return;
         }
         self.lately = (now, 0);
         let rate = bytes as f64 / took.as_secs_f64();
         let least = self.recent.iter().min().copied().unwrap_or_default();
-        let holds = (rate * (self.min_rtt.0 + DEEP).as_secs_f64()) as u64;
-        let holds = holds.max(INITIAL_WINDOW);
+        let grew = least.saturating_sub(std::mem::replace(&mut self.glanced, least));
+        // How much queue it takes, how much to leave, whether the line got slower, and by what
+        // factor the window has to shrink at least.
+        let (queue, spare, slower, factor) = match quick {
+            true => (
+                NOTICED,
+                SPARE,
+                grew.as_secs_f64() >= took.as_secs_f64() * RISE,
+                1.2,
+            ),
+            false => {
+                let usual = self.arrival.max(self.earlier);
+                (COLLAPSE, DEEP, rate <= usual * SLOWER, 2.0)
+            }
+        };
+        let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
         if self.samples < 8
-            || least <= self.min_rtt.0 + self.reorder + COLLAPSE
-            || rate > self.arrival.max(self.earlier) * SLOWER
-            || holds * 2 > self.window
+            || least <= self.min_rtt.0 + self.reorder + queue
+            || !slower
+            || holds as f64 * factor > self.window as f64
             || self.contended(now)
             || self.largest_acked.is_none_or(|pn| pn < self.followed)
         {
@@ -912,15 +949,22 @@ impl Recovery {
             ),
             floor: Duration::MAX,
             rounds: 0,
+            again: false,
         });
         (self.window, self.threshold) = (holds, holds);
         self.climb = None;
+        // This queue was noticed before anything got lost, so the next one will be as well.
+        self.deep |= quick;
         self.recovering_since = Some(now);
         (self.arrival, self.earlier) = (rate, rate);
         // What is under way says nothing of the new window.
         (self.followed, self.round_end) = (next_pn, next_pn);
         self.round_rtt[0] = Duration::MAX;
         (self.round_start, self.round_bytes) = (now, 0);
+    }
+    /// What the path holds at this rate, with so much of a queue.
+    fn holds(&self, rate: f64, spare: Duration) -> u64 {
+        (rate * (self.min_rtt.0 + spare).as_secs_f64()) as u64
     }
 
     fn look_for_room(&mut self, round_rtt: Duration) {
@@ -986,6 +1030,24 @@ impl Recovery {
     pub fn hurry(&mut self, now: Instant) {
         self.hurried = Some(now);
     }
+    /// Somebody else filled the queue not long ago.
+    fn beside_a_rival(&self, now: Instant) -> bool {
+        let recent = |t: Instant| now.saturating_duration_since(t) < RIVALS;
+        self.rival.is_some_and(recent)
+    }
+    /// Messages wait behind the queue, and it is ours.
+    fn quick(&self, now: Instant) -> bool {
+        self.target(now) < DELAY_TARGET && !self.beside_a_rival(now)
+    }
+    /// Whether a small message may leave although the window is full, because it overtakes
+    /// less important data. Behind the queue of somebody else it would only get lost.
+    pub fn can_overtake(&self, now: Instant) -> bool {
+        self.timeouts == 0
+            && self.tight.is_none()
+            && self.has_room()
+            && self.in_flight + MTU <= self.window + AHEAD
+            && !self.beside_a_rival(now)
+    }
     /// How much queue of our own is fine.
     fn target(&self, now: Instant) -> Duration {
         let recent = |t: Instant| now.saturating_duration_since(t) < HURRY;
@@ -1027,7 +1089,7 @@ impl Recovery {
             if let Some(climb) = self.climb.filter(|c| empty && self.window < c.top()) {
                 self.follow(climb, now, bytes);
             }
-            if empty && self.empty >= ROOM {
+            if empty {
                 self.window += self.room(now) * bytes / self.window;
             }
         }
@@ -1037,7 +1099,15 @@ impl Recovery {
     /// How much to add in this round trip because the path seems to carry more, such as after
     /// its rate went up or somebody else stopped. Twice as much each time.
     fn room(&self, now: Instant) -> u64 {
-        let more = (MTU << (self.empty - ROOM).min(20)).min(self.window / 8);
+        // Small messages do not wait for long behind a queue that is noticed so soon.
+        let (rounds, first) = match self.quick(now) {
+            true => (1, MTU.max(self.window / 32)),
+            false => (ROOM, MTU),
+        };
+        let Some(doubled) = self.empty.checked_sub(rounds) else {
+            return 0;
+        };
+        let more = (first << doubled.min(20)).min(self.window / 8);
         let settling = self
             .congested_at
             .is_some_and(|t| now.saturating_duration_since(t) < self.min_rtt.0 * SETTLED);
@@ -1188,9 +1258,26 @@ impl Recovery {
                 self.contended = None;
                 self.cubic = None;
             } else if queue > (d.queue / 2).max(DELAY_TARGET / 2) {
+                if !d.again && self.cubic.is_none() && self.quick(now) {
+                    // Or the line got slower only now. Look once more before giving up on
+                    // short queues for so long.
+                    let holds = self.holds(self.arrival, SPARE).max(MIN_WINDOW);
+                    self.window = self.window.min(holds);
+                    self.threshold = self.threshold.min(self.window);
+                    self.drain = Some(Drain {
+                        queue,
+                        ours: (d.floor * 3 / 4, self.arrival * 0.75),
+                        floor: Duration::MAX,
+                        rounds: 0,
+                        again: true,
+                        ..d
+                    });
+                    return;
+                }
                 // It is not our queue. Holding back would only starve us.
                 // Less than that may also be what a line that got slower has left of ours.
                 self.contended = Some(now);
+                self.rival = Some(now);
                 if self.cubic.is_some() && queue + DELAY_TARGET < d.queue {
                     // But what came on top of it was. Or the path only became longer.
                     self.cubic = None;
@@ -1246,6 +1333,7 @@ impl Recovery {
             ),
             floor: Duration::MAX,
             rounds: 0,
+            again: false,
         });
         self.window = target;
         self.threshold = self.threshold.min(self.window);

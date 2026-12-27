@@ -5,8 +5,8 @@ use crate::{
     time::{Duration, Instant},
     unreliable::{Inbox, Outbox},
     wire::{
-        BASE_DATAGRAM, Data, HEADER, LOOSE_REST, LOOSE_START, MAX_FRAGMENT, MAX_SEGMENT, MIN_ACK,
-        Shard, TAG,
+        BASE_DATAGRAM, Data, HEADER, LOOSE_REST, LOOSE_START, MAX_FRAGMENT, MAX_SEGMENT, MAX_SMALL,
+        MIN_ACK, Shard, TAG,
     },
 };
 use std::collections::VecDeque;
@@ -532,6 +532,19 @@ impl Channel {
         };
     }
 
+    /// Whether the next message is small enough to leave although the window is full.
+    pub fn small_next(&self) -> bool {
+        if !self.reliable() {
+            return self.outbox.small_next();
+        }
+        let next = match self.lost {
+            0 => self.fresh,
+            _ => self.retry_from.saturating_sub(self.base) as usize,
+        };
+        self.out
+            .get(next)
+            .is_some_and(|s| s.data.len() <= MAX_SMALL)
+    }
     /// Offer the next frame to `write`, which returns false if it does not fit.
     /// `None` means nothing can be sent, `Some(None)` that the frame did not fit.
     pub fn next_frame(

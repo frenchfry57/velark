@@ -5,7 +5,7 @@ use crate::{
     repair::{Capacity, Path},
     replay::Window,
     time::{Duration, Instant},
-    wire::{Data, MAX_FRAGMENT, Shard, short_enough},
+    wire::{Data, MAX_FRAGMENT, MAX_SMALL, Shard, short_enough},
 };
 use std::collections::VecDeque;
 
@@ -354,6 +354,13 @@ impl Outbox {
             self.finish(self.fresh);
             self.settle();
         }
+    }
+
+    /// Whether the next message never sent is a small one.
+    pub fn small_next(&self) -> bool {
+        self.kept
+            .get(self.fresh)
+            .is_some_and(|m| m.data.len() <= MAX_SMALL)
     }
 
     /// Offer the next frame to `write`, which returns false if it does not fit.
