@@ -612,21 +612,12 @@ impl Node {
                 Some(value) => at.set(item, &value).await,
                 None => at.remove(item).await,
             };
-            done.map_err(state_error)
-        })
-    }
-    pub(super) fn set_for(
-        &self,
-        room: u64,
-        item: u32,
-        value: &[u8],
-        members: impl Iterator<Item = u32>,
-    ) -> Outcome {
-        let (at, value) = (self.room(room)?, value.to_vec());
-        let members: Vec<_> = members.map(MemberId::from).collect();
-        self.queue(room, async move {
-            let done = at.set_for(item, &value, &members).await;
-            done.map_err(state_error)
+            done.map_err(|e| match e {
+                StateError::NotServer => VELARK_ERROR_WRONG_ROLE,
+                StateError::TooLarge => VELARK_ERROR_TOO_LARGE,
+                StateError::TooManyKeys | StateError::Full => VELARK_ERROR_FULL,
+                _ => VELARK_ERROR_GONE,
+            })
         })
     }
 
@@ -841,14 +832,6 @@ fn room_error(e: RoomError) -> Failure {
         RoomError::TooLarge => VELARK_ERROR_TOO_LARGE,
         RoomError::Full => VELARK_ERROR_FULL,
         RoomError::WrongRole => VELARK_ERROR_WRONG_ROLE,
-        _ => VELARK_ERROR_GONE,
-    }
-}
-fn state_error(e: StateError) -> Failure {
-    match e {
-        StateError::NotServer => VELARK_ERROR_WRONG_ROLE,
-        StateError::TooLarge => VELARK_ERROR_TOO_LARGE,
-        StateError::TooManyKeys | StateError::Full => VELARK_ERROR_FULL,
         _ => VELARK_ERROR_GONE,
     }
 }

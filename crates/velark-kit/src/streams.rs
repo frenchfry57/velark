@@ -1316,10 +1316,10 @@ impl Streams {
         };
         let (mut old, mut new) = (None, None);
         // One copy for every listener.
-        hearers(&self.members, room, heard_by).for_each(|(other, m)| {
+        for (&(_, other), m) in members_of(&self.members, room) {
             let deaf = kind == StreamKind::Data && !self.quick.contains(&m.peer);
-            if other == member || deaf {
-                return;
+            if other == member || deaf || heard_by.as_ref().is_some_and(|l| !l.contains(&other)) {
+                continue;
             }
             let listener = self.listeners.get_mut(&m.peer);
             let message = match chain {
@@ -1332,7 +1332,7 @@ impl Streams {
                 listener.offered += message.len() as u64;
             }
             out.send(m.peer, kind.channel(), message.clone());
-        });
+        }
         Ok(())
     }
 
@@ -1841,18 +1841,6 @@ impl Incoming {
     }
 }
 
-/// Those of a room who hear a stream, in order. When they were named, nobody else is looked at:
-/// in a large room most members may be out of earshot.
-fn hearers<'a>(
-    members: &'a BTreeMap<(RoomId, MemberId), Member>,
-    room: RoomId,
-    heard_by: &'a Listeners,
-) -> impl Iterator<Item = (MemberId, &'a Member)> {
-    let everyone = heard_by.is_none().then(|| members_of(members, room));
-    let everyone = everyone.into_iter().flatten().map(|(&(_, id), m)| (id, m));
-    let named = heard_by.iter().flatten();
-    everyone.chain(named.filter_map(move |&id| Some((id, members.get(&(room, id))?))))
-}
 fn members_of(
     members: &BTreeMap<(RoomId, MemberId), Member>,
     room: RoomId,
@@ -2015,30 +2003,6 @@ mod tests {
 
     fn member(i: usize) -> MemberId {
         MemberId(i as u32 * 10)
-    }
-
-    #[test]
-    fn a_route_reaches_only_who_is_in_the_room() {
-        let mut members = BTreeMap::new();
-        for (room, i) in [(1, 1), (1, 2), (1, 4), (2, 3), (2, 4)] {
-            let peer = PeerId(room * 10 + i);
-            let m = Member {
-                peer,
-                era: 0,
-                heard_by: None,
-            };
-            members.insert((RoomId(room as u16), MemberId(i as u32)), m);
-        }
-        let peers = |route| {
-            let heard_by = listeners(route);
-            let peers = hearers(&members, ROOM, &heard_by).map(|(id, m)| (id.0, m.peer.0));
-            peers.collect::<Vec<_>>()
-        };
-        assert_eq!(peers(Route::Everyone), [(1, 11), (2, 12), (4, 14)]);
-        // The third is only in the other room, the ninth in none, and one is named twice.
-        let named = [9, 4, 3, 1, 4].map(MemberId).to_vec();
-        assert_eq!(peers(Route::Only(named)), [(1, 11), (4, 14)]);
-        assert_eq!(peers(Route::Only(vec![])), []);
     }
 
     /// A server and clients that are all in one room, without the part that would do this.

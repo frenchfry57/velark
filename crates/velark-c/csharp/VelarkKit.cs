@@ -296,13 +296,6 @@ namespace Velark.Kit
         {
             Check(NativeKit.velark_room_set(Open(), room, item, value, Size(value)));
         }
-        /// <summary>Server: the same for these members only. To others it is as if there were no
-        /// such item. Every call names all it is for, and Set means everybody again.</summary>
-        public void SetFor(ulong room, uint item, byte[] value, uint[] members)
-        {
-            UIntPtr count = (UIntPtr)members.Length;
-            Check(NativeKit.velark_room_set_for(Open(), room, item, value, Size(value), members, count));
-        }
         /// <summary>Server: take it away.</summary>
         public void Remove(ulong room, uint item) { Check(NativeKit.velark_room_remove(Open(), room, item)); }
 
@@ -399,7 +392,6 @@ namespace Velark.Kit
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_leave(IntPtr node, ulong room);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_members(IntPtr node, ulong room, [Out] uint[] members, UIntPtr capacity);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_set(IntPtr node, ulong room, uint item, byte[] data, UIntPtr length);
-        [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_set_for(IntPtr node, ulong room, uint item, byte[] data, UIntPtr length, uint[] members, UIntPtr count);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_remove(IntPtr node, ulong room, uint item);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_call(IntPtr node, ulong peer, uint method, byte[] data, UIntPtr length, uint withinMs, out uint request);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_answer(IntPtr node, uint request, byte[] data, UIntPtr length);

@@ -1,0 +1,41 @@
+name: Measure
+on:
+  push:
+    branches: [bench/security-keys]
+permissions:
+  contents: read
+jobs:
+  cost:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    name: cost ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          rustup toolchain install stable --profile minimal -c rustfmt -c clippy
+          lscpu | grep 'Model name'
+          cp -r bench ../bench
+          for v in before:154d5eddd1cf297d57ffa2caa1414862dfd0ce3f after:3edd523d46b3e7c4a121c2a0066d12a74fabd803; do
+            git checkout -qf --detach ${v#*:}
+            cargo +stable build --locked --release -p velark-native --all-features --example load
+            cp target/release/examples/load ../load-${v%%:*}
+            cat ../bench/keys.rs >> crates/velark-native/src/connection.rs
+            cargo +stable test --locked --release -p velark-native --lib -- review_cost --nocapture 2>&1 | grep -E '^(REVIEW|error|test result)' | sed "s/^/${v%%:*} /"
+          done
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            order="before after"; [ $((i % 2)) = 0 ] && order="after before"
+            for v in $order; do ../load-$v bulk 2 1 | sed "s/^/$v | bulk | /"; done
+          done
+      - run: |
+          git checkout -qf --detach 3edd523d46b3e7c4a121c2a0066d12a74fabd803
+          cargo +stable fmt --all --check
+          cargo +stable clippy --locked -p velark-native --all-targets --all-features -- -D warnings
+          cargo +stable test --locked -p velark-native --lib 2>&1 | tail -40
+          cargo +stable test --locked -p velark-native --lib 2>&1 | grep -q '^test result: ok'

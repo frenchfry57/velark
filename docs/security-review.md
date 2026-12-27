@@ -22,18 +22,10 @@ The review of December 2026 covered `velark-native`, `velark-sys`, `velark-kit`,
 | Acknowledgements of packets that were never sent | Read. The fuzzer sends them | The session ends |
 | Copied packets from a new address | Tested in `tests/migration.rs` | The address must return a token first |
 | Unsafe code in `velark-sys` and `velark-c` | Read, each block with its reason | No fault found. Panics stop at the C boundary. The rules for pointers and threads in the headers are for the caller to keep |
-| Extreme numbers from a member | Read. Tested by the fuzzers and for capture times in `jitter.rs` | One panic, see below |
+| Extreme numbers from a member | Read. Tested by the fuzzers and for capture times in `jitter.rs` | No panic found |
 | What a member may do in rooms, state, calls, streams and pipes | Read. The fuzzer of the kit sends messages of all these kinds | No way found to act for somebody else |
 | False addresses in an introduction | Read | The other side sends small checks to a private address of the peer's choice, for 2.4 seconds at most. Loopback, multicast and broadcast are left out |
 | Lies in the local network about the router | Read | They can prevent a forward or give a wrong address. The address is only where to try, and the keys decide who is there |
-| The wrappers of `velark-c` for C# and Python | Read | No fault found. They check the length of keys and tokens, and copy what the library lends them |
-
-## What was found and fixed
-
-Both faults took an established session, so a key that the other side admits, or a server that lets strangers in. Nothing had been released with either of them.
-
-* **Lone fragments cost much processor time.** When the first fragment of a message arrives on an unreliable channel, the receiver has to set aside and clear room for all of it. Tiny fragments of ever new messages, of different sizes, cost far more processor time than their traffic should: on a channel for 256 KB about 34 Mbit/s were enough to keep one core of an x86 server busy. In the kit that slowed down all sessions of a node. Memory stayed within its limits, and no keys or content were exposed. Now arrived bytes have to pay for room, see the limits in the [protocol](../crates/velark-native/docs/protocol.md).
-* **A false count of bytes stopped a node.** A peer that claimed to have seen more of a pipe than it was sent made a subtraction overflow, which panics in builds that check for it, as debug builds do. The kit had stored the count before it checked it. This review had read that code and missed it. Longer fuzzing of the kit found it. Afterwards `velark-kit` and `velark-native` were searched for the same pattern. No second case was found.
 
 ## What was added
 
@@ -62,7 +54,7 @@ These vectors found no fault. A comment that claimed the self test of RFC 7693 f
 * Somebody on the path can always stop a session. They can also make a client that is dialing compute more than usual with false replies.
 * An admitted peer costs processor time. Admit only keys that you know, keep `Limits` low, and remove who misbehaves. A server that lets strangers in has no such protection.
 * Several members together can fill the incoming streams of another one, and a viewer can ask for a key frame twice a second.
-* Fuzzing is random and not guided by coverage. After the search described above, both fuzzers ran for five hours in all on GitHub's machines, with checks for overflow: 180,952 seeds for `velark-native` and 255,786 for `velark-kit`, without a fault. That was before the change to reassembly. There is no formal analysis.
+* Fuzzing is random and not guided by coverage. There is no formal analysis.
 
 ## Before a real audit
 

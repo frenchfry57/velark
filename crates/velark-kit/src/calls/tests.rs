@@ -693,33 +693,3 @@ fn both_sides_can_fill_the_channel_on_a_lossy_link() {
     }
     assert!(shown > 40, "{shown}");
 }
-
-/// After a loss the callee says what it saw before the engine hears that it arrived.
-#[test]
-fn many_calls_on_a_fast_line_with_loss_do_not_end_the_session() {
-    let mut answered = 0;
-    for seed in crate::sim::seeds(10) {
-        let link = Link {
-            delay: Duration::from_micros(250),
-            loss: 3,
-            ..Link::good()
-        };
-        let mut w = world(seed, link, limit(64));
-        let mut waiting = vec![];
-        for _ in 0..1000 {
-            while let Ok(answer) = start(&mut w, &[7; 14_000], LONG) {
-                waiting.push(answer);
-            }
-            w.run(Duration::from_micros(200), |_| false);
-            assert!(!disconnected(&w, 1), "seed {seed}");
-            for call in arrived(&mut w, 0) {
-                assert!(call.take(w.now));
-                reply(&mut w, &call, ANSWERED, b"").unwrap();
-            }
-            let before = waiting.len();
-            waiting.retain_mut(|a| outcome(a).is_none());
-            answered += before - waiting.len();
-        }
-    }
-    assert!(answered > 1000, "{answered}");
-}

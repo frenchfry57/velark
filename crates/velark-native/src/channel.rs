@@ -407,13 +407,12 @@ impl Channel {
             return;
         }
         let lifetime = Path::lifetime(self.cfg.max_age.map(Into::into));
-        let useful = path.horizon(lifetime);
+        let (useful, mut rate) = (path.horizon(lifetime), thinned.rate(lifetime, interval));
         let latest = (self.cfg.mode == Mode::Latest).then_some(self.cfg.id);
-        let mut rate = match latest {
-            None => thinned.rate(lifetime, interval),
+        if latest.is_some() && rate > 0.0 {
             // Only the packets until the next message can help.
-            Some(_) => f32::from(u8::from(thinned.needs_sums(lifetime))),
-        };
+            rate = 1.0;
+        }
         if few && rate > 0.0 {
             rate = rate.max(1.0);
         }
@@ -473,11 +472,6 @@ impl Channel {
         }
         let fits = self.queued + len <= self.cfg.queue_bytes;
         fits.then_some((self.base + self.out.len() as u64) as u32)
-    }
-
-    /// How many more packets full of a message a reliable queue takes, if its bytes allow.
-    pub fn packets_left(&self) -> usize {
-        (self.window + MAX_WAITING).saturating_sub(self.out.len())
     }
 
     /// Returns false if a reliable queue has no room.
@@ -884,20 +878,6 @@ impl Channel {
 mod tests {
     use super::*;
     use crate::sim::net::Rng;
-
-    #[test]
-    fn a_full_queue_is_foretold() {
-        let now = Instant::now();
-        let mut c = Channel::new(ChannelConfig::reliable(1).window(16));
-        assert!(c.enqueue(now, &vec![0; 5 * c.segment]));
-        let left = c.packets_left();
-        assert_eq!(left, 16 + MAX_WAITING - 5);
-        for n in (0..left).rev() {
-            assert!(c.enqueue(now, &[]));
-            assert_eq!(c.packets_left(), n);
-        }
-        assert!(!c.enqueue(now, &[]));
-    }
 
     /// Frames of a segment that was cut for a larger datagram, lost and acknowledged in
     /// every order, also while only its first half has been written.

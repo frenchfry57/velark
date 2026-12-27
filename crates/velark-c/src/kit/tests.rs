@@ -312,32 +312,6 @@ fn calls_in_both_directions() {
 }
 
 #[test]
-fn state_for_one_is_not_heard_by_the_other() {
-    let (mut server, mut clients) = nodes(2);
-    let [a, b] = &mut clients[..] else { panic!() };
-    let (room, _, who_a) = in_room(&mut server, a);
-    let (_, _, who_b) = in_room(&mut server, b);
-    let (data, len) = text("ace");
-    // SAFETY: the nodes live, and the lists are as long as said.
-    unsafe {
-        let set = |item, who: *const u32, count| {
-            velark_room_set_for(server.node, room, item, data, len, who, count)
-        };
-        assert_eq!(set(1, null_mut(), 1), VELARK_ERROR_ARGUMENT);
-        assert_eq!(set(1, &who_b, usize::MAX), VELARK_ERROR_TOO_LARGE);
-        assert_eq!(set(1, null_mut(), 0), 0);
-        assert_eq!(set(2, &who_b, 1), 0);
-        let seen = b.wait(VELARK_KIT_STATE);
-        assert_eq!((seen.raw.item, &seen.data[..]), (2, &b"ace"[..]));
-        // It would have heard of the others first.
-        assert_eq!(set(3, &who_a, 1), 0);
-        assert_eq!(a.wait(VELARK_KIT_STATE).raw.item, 3);
-        assert_eq!(set(2, [who_a, who_b].as_ptr(), 2), 0);
-        assert_eq!(a.wait(VELARK_KIT_STATE).raw.item, 2);
-    }
-}
-
-#[test]
 fn streams_reach_the_others() {
     let (mut server, mut clients) = nodes(2);
     let [a, b] = &mut clients[..] else { panic!() };
