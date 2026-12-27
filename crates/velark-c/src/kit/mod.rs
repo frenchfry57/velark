@@ -517,6 +517,49 @@ pub unsafe extern "C" fn velark_room_hear(node: *mut Node, room: u64, kind: u32,
     done(|| unsafe { change(node) }?.hear(room, kind, hear))
 }
 
+/// # Safety
+/// `listeners` is null or points to `count` members that nobody changes for `'a`.
+unsafe fn members<'a>(listeners: *const u32, count: usize) -> Outcome<&'a [u32]> {
+    let len = count.checked_mul(4).ok_or(VELARK_ERROR_TOO_LARGE)?;
+    // SAFETY: as the caller promises.
+    let all = unsafe { bytes(listeners.cast(), len)? };
+    // SAFETY: any four bytes are a number.
+    match unsafe { all.align_to() } {
+        ([], members, []) => Ok(members),
+        _ => Err(VELARK_ERROR_ARGUMENT),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_route(
+    node: *mut Node,
+    room: u64,
+    member: u32,
+    route: u32,
+    listeners: *const u32,
+    count: usize,
+) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses, and `count` members.
+    done(|| unsafe { change(node)?.route(room, member, None, route, members(listeners, count)?) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn velark_room_route_stream(
+    node: *mut Node,
+    room: u64,
+    member: u32,
+    stream: u32,
+    route: u32,
+    listeners: *const u32,
+    count: usize,
+) -> i32 {
+    // SAFETY: the caller gives a node that no other call uses, and `count` members.
+    done(|| unsafe {
+        let listeners = members(listeners, count)?;
+        change(node)?.route(room, member, Some(stream), route, listeners)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn velark_stream_push(
     node: *mut Node,

@@ -30,6 +30,7 @@ STREAM_OPENED, STREAM, STREAM_CLOSED, BITRATE, KEY_WANTED, QUALITY = 19, 20, 21,
 PIPE_OFFERED, PIPE_DATA, PIPE_WRITABLE, PIPE_ENDED = 25, 26, 27, 28
 VOICE, VIDEO, DATA = 0, 1, 2
 HEAR_OFF, HEAR_TOO, HEAR_ALONE = 0, 1, 2
+ROUTE_EVERYONE, ROUTE_ONLY = 0, 1
 KEY, DELTA, DISPOSABLE = 0, 1, 2
 SERVER = 0
 
@@ -75,6 +76,8 @@ def _declare():
         ("node_answer", any_, u32, text, size), ("node_refuse", any_, u32, u32),
         ("room_open_stream", any_, u64, u32, out32), ("room_hear", any_, u64, u32, u32),
         ("room_open_stream_to", any_, u64, u32, u32, out32),
+        ("room_route", any_, u64, u32, u32, any_, size),
+        ("room_route_stream", any_, u64, u32, u32, u32, any_, size),
         ("stream_push", any_, u32, u64, u32, text, size), ("stream_close", any_, u32),
         ("node_open_pipe", any_, u64, text, size, out32), ("pipe_accept", any_, u32),
         ("pipe_write", any_, u32, any_, size, c.POINTER(size)), ("pipe_finish", any_, u32),
@@ -274,6 +277,16 @@ class Node:
     def hear(self, room, kind, hear=HEAR_ALONE):
         """Server: get what members send in streams of this kind, by default alone."""
         self._do(_lib.velark_room_hear, room, kind, hear)
+
+    def route(self, room, member, listeners=None, stream=None):
+        """Server: only these members hear what `member` sends, nobody if there are none, and
+        with None everyone does again. With the `stream` of an event only that one, and with
+        SERVER as the member one of your own."""
+        to = list(listeners or ())
+        how = ROUTE_EVERYONE if listeners is None else ROUTE_ONLY
+        where = (room, member) if stream is None else (room, member, stream)
+        function = _lib.velark_room_route if stream is None else _lib.velark_room_route_stream
+        self._do(function, *where, how, (c.c_uint32 * len(to))(*to), len(to))
 
     def push(self, stream, captured, data, frame=KEY):
         """Send a frame that was captured at so many seconds of a clock of your own. False if it

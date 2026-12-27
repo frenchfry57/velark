@@ -81,6 +81,20 @@ class Together(unittest.TestCase):
         a.close_stream(stream)
         self.wait(b, kit.STREAM_CLOSED)
 
+        # The server chooses who hears whom.
+        self.server.hear(room, kit.DATA, kit.HEAR_TOO)
+        stream = a.open_stream(at_a, kit.DATA)
+        for data, route, heard in ((b"none", [], False), (b"b", [who_b], True), (b"all", None, True)):
+            self.server.route(room, who_a, route)
+            self.server.hear(room, kit.DATA, kit.HEAR_TOO)  # waits until the route is there
+            self.assertTrue(a.push(stream, 0, data))
+            passed = self.wait(self.server, kit.STREAM)
+            self.assertEqual(passed.data, data)
+            if heard:
+                self.assertEqual(self.wait(b, kit.STREAM).data, data)
+        self.server.route(room, who_a, [], stream=passed.stream)
+        a.close_stream(stream)
+
         # What clients press is for the server alone, and each gets its own answer.
         self.server.hear(room, kit.DATA)
         self.assertTrue(a.push(a.open_stream(at_a, kit.DATA), 0, b"left"))
@@ -174,6 +188,7 @@ class Header(unittest.TestCase):
             self.assertEqual(getattr(kit, name[4:]), numbers[name], name)
         for prefix, names in (("STREAM_", ("VOICE", "VIDEO", "DATA")),
                               ("", ("HEAR_OFF", "HEAR_TOO", "HEAR_ALONE")),
+                              ("", ("ROUTE_EVERYONE", "ROUTE_ONLY")),
                               ("FRAME_", ("KEY", "DELTA", "DISPOSABLE")), ("", ("SERVER",))):
             for name in names:
                 self.assertEqual(getattr(kit, name), numbers[prefix + name], name)

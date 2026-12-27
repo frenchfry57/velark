@@ -417,6 +417,95 @@ fn a_server_hears_input_and_answers_each_alone() {
 }
 
 #[test]
+fn a_server_chooses_who_hears_whom() {
+    const DATA: u32 = VELARK_STREAM_DATA;
+    let (mut server, mut clients) = nodes(3);
+    let [a, b, c] = &mut clients[..] else {
+        panic!()
+    };
+    let (room, at_a, who_a) = in_room(&mut server, a);
+    let (_, _, who_b) = in_room(&mut server, b);
+    let (_, _, who_c) = in_room(&mut server, c);
+    let (mut voice, mut world) = (0, 0);
+    let node = server.node;
+    let hear_too = || {
+        // SAFETY: the node lives.
+        unsafe { velark_room_hear(node, room, DATA, VELARK_HEAR_TOO) }
+    };
+    let route = |stream: Option<(u32, u32)>, route, to: &[u32]| {
+        // SAFETY: the node lives.
+        unsafe {
+            let (at, n) = (to.as_ptr(), to.len());
+            let routed = match stream {
+                Some((who, id)) => velark_room_route_stream(node, room, who, id, route, at, n),
+                None => velark_room_route(node, room, who_a, route, at, n),
+            };
+            assert_eq!(routed, 0);
+        }
+        // This one is asked, so what was queued before it is done.
+        assert_eq!(hear_too(), 0);
+    };
+    let push = |node, stream, at| {
+        // SAFETY: the node lives.
+        unsafe { assert_eq!(velark_stream_push(node, stream, at, 0, null(), 0), 0) }
+    };
+    assert_eq!(hear_too(), 0);
+    // SAFETY: the node lives.
+    unsafe { assert_eq!(velark_room_open_stream(a.node, at_a, DATA, &mut voice), 0) };
+    let heard = |by: &mut Owned| by.wait(VELARK_KIT_STREAM).raw.value;
+
+    push(a.node, voice, 1);
+    let id = server.wait(VELARK_KIT_STREAM).raw.stream;
+    assert_eq!((heard(b), heard(c)), (1, 1));
+    // Each frame has passed the server before the next route.
+    route(None, VELARK_ROUTE_ONLY, &[who_b]);
+    push(a.node, voice, 2);
+    assert_eq!((heard(&mut server), heard(b)), (2, 2));
+    route(None, VELARK_ROUTE_ONLY, &[]);
+    push(a.node, voice, 3);
+    assert_eq!(heard(&mut server), 3);
+    route(None, VELARK_ROUTE_EVERYONE, &[who_b]);
+    push(a.node, voice, 4);
+    assert_eq!((heard(&mut server), heard(b), heard(c)), (4, 4, 4));
+    // One stream apart from what its member has.
+    route(Some((who_a, id)), VELARK_ROUTE_ONLY, &[who_c]);
+    push(a.node, voice, 5);
+    assert_eq!((heard(&mut server), heard(c)), (5, 5));
+    route(Some((who_a, id)), VELARK_ROUTE_EVERYONE, &[]);
+    push(a.node, voice, 6);
+    assert_eq!((heard(b), heard(c)), (6, 6));
+
+    // SAFETY: the node lives.
+    unsafe { assert_eq!(velark_room_open_stream(node, room, DATA, &mut world), 0) };
+    route(Some((VELARK_SERVER, world)), VELARK_ROUTE_ONLY, &[who_c]);
+    push(node, world, 7);
+    assert_eq!(heard(c), 7);
+    route(Some((VELARK_SERVER, world)), VELARK_ROUTE_EVERYONE, &[]);
+    push(node, world, 8);
+    assert_eq!((heard(a), heard(b), heard(c)), (8, 8, 8));
+
+    // SAFETY: the node lives, and nothing reads what is not there.
+    unsafe {
+        let to = |route, at, n| velark_room_route(node, room, who_a, route, at, n);
+        assert_eq!(to(2, null(), 0), VELARK_ERROR_ARGUMENT);
+        assert_eq!(to(VELARK_ROUTE_ONLY, null(), 1), VELARK_ERROR_ARGUMENT);
+        let too_many = to(VELARK_ROUTE_ONLY, &who_b, usize::MAX);
+        assert_eq!(too_many, VELARK_ERROR_TOO_LARGE);
+        let two = [who_b; 2];
+        let odd = two.as_ptr().cast::<u8>().wrapping_add(1).cast();
+        assert_eq!(to(VELARK_ROUTE_ONLY, odd, 1), VELARK_ERROR_ARGUMENT);
+        let stream =
+            |who, id| velark_room_route_stream(node, room, who, id, VELARK_ROUTE_ONLY, null(), 0);
+        assert_eq!(stream(who_a, 1 << 16), VELARK_ERROR_ARGUMENT);
+        assert_eq!(stream(VELARK_SERVER, 99), VELARK_ERROR_GONE);
+        let nowhere = velark_room_route(node, 99, who_a, VELARK_ROUTE_ONLY, null(), 0);
+        assert_eq!(nowhere, 0);
+    }
+    let failed = server.wait(VELARK_KIT_FAILED).raw;
+    assert_eq!((failed.error, failed.room), (VELARK_ERROR_GONE, 99));
+}
+
+#[test]
 fn a_client_comes_back_to_a_server_that_was_restarted() {
     let ((secret, server_key), (mine, key)) = (identity(), identity());
     let mut server = listen(c"127.0.0.1:0".as_ptr(), &secret, &[key]);

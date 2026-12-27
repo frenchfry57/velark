@@ -19,7 +19,7 @@ use tokio::{
 use velark_kit::{
     Call, CallError, Error, Event, FrameKind, Grade, Hear, Identity, JoinError, JoinRequest,
     Limits, MemberId, PeerId, PipeError, PipeOffer, PipeReader, PipeWriter, PublicKey, Reason,
-    Room, RoomError, StateError, Stream, StreamError, StreamKind,
+    Room, RoomError, Route, StateError, Stream, StreamError, StreamId, StreamKind,
 };
 
 /// How long a function that asks the thread of the node waits for it, and how long the peers
@@ -801,6 +801,40 @@ impl Node {
         };
         let at = self.room(room)?;
         self.ask(async move { at.hear(kind, hear).await.map_err(stream_error) })
+    }
+    pub(super) fn route(
+        &self,
+        room: u64,
+        member: u32,
+        stream: Option<u32>,
+        route: u32,
+        listeners: &[u32],
+    ) -> Outcome {
+        let route = match route {
+            VELARK_ROUTE_EVERYONE => Route::Everyone,
+            VELARK_ROUTE_ONLY => Route::Only(listeners.iter().map(|&m| m.into()).collect()),
+            _ => return Err(VELARK_ERROR_ARGUMENT),
+        };
+        let member = MemberId::from(member);
+        let stream = match stream {
+            // The caller knows its own by another number than the members do.
+            Some(own) if member == MemberId::SERVER => match self.streams.get(&own) {
+                Some((at, stream)) if *at == room => Some(stream.id()),
+                _ => return Err(VELARK_ERROR_GONE),
+            },
+            Some(id) => Some(StreamId::from(
+                u16::try_from(id).map_err(|_| VELARK_ERROR_ARGUMENT)?,
+            )),
+            None => None,
+        };
+        let at = self.room(room)?;
+        self.queue(room, async move {
+            let routed = match stream {
+                Some(stream) => at.route_stream(member, stream, route).await,
+                None => at.route(member, route).await,
+            };
+            routed.map_err(stream_error)
+        })
     }
     pub(super) fn push_frame(
         &self,

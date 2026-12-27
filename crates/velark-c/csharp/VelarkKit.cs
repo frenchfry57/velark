@@ -74,6 +74,7 @@ namespace Velark.Kit
     public enum StreamKind : uint { Voice = 0, Video = 1, Data = 2 }
     /// <summary>Who gets what members send: only members, the server too, or it alone.</summary>
     public enum Hear : uint { Off = 0, Too = 1, Alone = 2 }
+    internal enum RouteTo : uint { Everyone = 0, Only = 1 }
     public enum Frame : uint { Key = 0, Delta = 1, Disposable = 2 }
     public enum EndReason : uint
     {
@@ -354,6 +355,22 @@ namespace Velark.Kit
         {
             Check(NativeKit.velark_room_hear(Open(), room, (uint)kind, (uint)hear));
         }
+        /// <summary>Server: only these members hear what a member sends, nobody if there are none,
+        /// and with null everyone does again.</summary>
+        public void Route(ulong room, uint member, uint[] listeners)
+        {
+            RouteTo route = listeners == null ? RouteTo.Everyone : RouteTo.Only;
+            uint[] to = listeners ?? new uint[0];
+            Check(NativeKit.velark_room_route(Open(), room, member, (uint)route, to, (UIntPtr)to.Length));
+        }
+        /// <summary>Server: the same for one stream, with its number from an event. For a stream of
+        /// your own the member is Server and the number what OpenStream gave.</summary>
+        public void RouteStream(ulong room, uint member, uint stream, uint[] listeners)
+        {
+            RouteTo route = listeners == null ? RouteTo.Everyone : RouteTo.Only;
+            uint[] to = listeners ?? new uint[0];
+            Check(NativeKit.velark_room_route_stream(Open(), room, member, stream, (uint)route, to, (UIntPtr)to.Length));
+        }
         /// <summary>Send a frame that was captured at this time of a clock of your own. Never waits.
         /// False if it was dropped because too much is waiting.</summary>
         public bool Push(uint stream, ulong capturedUs, byte[] data, Frame frame = Frame.Key)
@@ -442,6 +459,8 @@ namespace Velark.Kit
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_open_stream(IntPtr node, ulong room, uint kind, out uint stream);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_open_stream_to(IntPtr node, ulong room, uint member, uint kind, out uint stream);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_hear(IntPtr node, ulong room, uint kind, uint hear);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_route(IntPtr node, ulong room, uint member, uint route, uint[] listeners, UIntPtr count);
+        [DllImport(Library, CallingConvention = C)] internal static extern int velark_room_route_stream(IntPtr node, ulong room, uint member, uint stream, uint route, uint[] listeners, UIntPtr count);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_stream_push(IntPtr node, uint stream, ulong capturedUs, uint frame, byte[] data, UIntPtr length);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_stream_close(IntPtr node, uint stream);
         [DllImport(Library, CallingConvention = C)] internal static extern int velark_node_open_pipe(IntPtr node, ulong peer, byte[] label, UIntPtr length, out uint pipe);

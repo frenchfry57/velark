@@ -47,6 +47,9 @@ extern "C" {
 #define VELARK_HEAR_TOO 1   /* the server as well as the members */
 #define VELARK_HEAR_ALONE 2 /* the server and nobody else: what clients tell one that decides */
 
+#define VELARK_ROUTE_EVERYONE 0 /* all other members, as at first */
+#define VELARK_ROUTE_ONLY 1     /* these members, and nobody if there are none */
+
 #define VELARK_FRAME_KEY 0        /* stands alone */
 #define VELARK_FRAME_DELTA 1      /* builds on the key or delta frame before it */
 #define VELARK_FRAME_DISPOSABLE 2 /* the same, and nothing builds on it */
@@ -219,6 +222,17 @@ int32_t velark_room_open_stream_to(velark_node *node, uint64_t room, uint32_t me
 /* Server, asks: get what members send in streams of this kind as VELARK_KIT_STREAM. `hear` is a
  * VELARK_HEAR_*. Off again once the room has ended with its last member. */
 int32_t velark_room_hear(velark_node *node, uint64_t room, uint32_t kind, uint32_t hear);
+/* Server, queued: choose who hears all streams of a member, also those it opens later, for example
+ * the players near it. `route` is a VELARK_ROUTE_*, and only one of them looks at the `count`
+ * `listeners`. It replaces the route before it and is forgotten when the member leaves. Naming
+ * a member that is not there changes nothing. */
+int32_t velark_room_route(velark_node *node, uint64_t room, uint32_t member, uint32_t route,
+                          const uint32_t *listeners, size_t count);
+/* Server, queued: the same for one stream, whatever velark_room_route says of its member. `stream` is
+ * that of VELARK_KIT_STREAM_OPENED. For a stream of your own to the whole room, `member` is
+ * VELARK_SERVER and `stream` what velark_room_open_stream gave. */
+int32_t velark_room_route_stream(velark_node *node, uint64_t room, uint32_t member, uint32_t stream,
+                                 uint32_t route, const uint32_t *listeners, size_t count);
 /* Send a frame that was captured at `captured_us` of a clock of your own. Never waits. If too
  * much is waiting the frame is dropped, with VELARK_ERROR_FULL. `frame` is a VELARK_FRAME_*, and
  * only counts for video. */

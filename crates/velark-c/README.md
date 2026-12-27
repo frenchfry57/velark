@@ -100,7 +100,9 @@ sends one and makes calls meanwhile:
   next `VELARK_KIT_PIPE_WRITABLE`, so a file of any size needs little memory on both sides.
 * `VELARK_KIT_PIPE_ENDED` without an error means that the other side has taken every byte.
 
-Missing in it: routes that limit who hears a stream, and direct connections between clients.
+`velark_room_route` limits who hears a member, for example to the players near it.
+
+Missing in it: direct connections between clients.
 
 ## Safety
 

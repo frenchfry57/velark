@@ -132,6 +132,20 @@ static class TestKit
         a.CloseStream(stream);
         Wait(b, NodeEventKind.StreamClosed);
 
+        // The server chooses who hears whom.
+        stream = a.OpenStream(atA, StreamKind.Data);
+        foreach (string word in new[] { "none", "b", "all" })
+        {
+            server.Route(room, whoA, word == "all" ? null : word == "b" ? new[] { whoB } : new uint[0]);
+            server.HearStreams(room, StreamKind.Data, Hear.Too); // waits until the route is there
+            Test.Must(a.Push(stream, 0, Bytes(word)), "room for a routed frame");
+            NodeEvent passed = Wait(server, NodeEventKind.Stream);
+            Test.Must(Text(passed) == word, "the server hears all");
+            if (word != "none") Test.Must(Text(Wait(b, NodeEventKind.Stream)) == word, "routed: " + word);
+            if (word == "all") server.RouteStream(room, whoA, passed.Stream, new uint[0]);
+        }
+        a.CloseStream(stream);
+
         // What clients press is for the server alone, and each gets its own answer.
         server.HearStreams(room, StreamKind.Data, Hear.Alone);
         uint input = a.OpenStream(atA, StreamKind.Data);
@@ -228,6 +242,7 @@ static class TestKit
         Same<NodeSetting>(header, "NODE_", 0);
         Same<StreamKind>(header, "STREAM_", 0);
         Same<Hear>(header, "HEAR_", 0);
+        Same<RouteTo>(header, "ROUTE_", 0);
         Same<Frame>(header, "FRAME_", 0);
         Same<EndReason>(header, "REASON_", 1);
         // Two pointers and two sizes are shorter where a pointer has 4 bytes.
