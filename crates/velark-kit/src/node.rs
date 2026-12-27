@@ -793,7 +793,8 @@ fn config(identity: Identity, limits: &Limits) -> Config {
     let mut config = Config::new(identity, channels());
     config.session_queue_bytes = SESSION_WAITING;
     config.max_sessions = limits.sessions;
-    config.max_sessions_per_peer = limits.sessions_per_key;
+    // The hub keeps to the limit, and tells whom it ends. This is for a crowd that comes at once.
+    config.max_sessions_per_peer = limits.sessions_per_key.max(1).saturating_mul(2);
     config.max_strangers = limits.strangers;
     config.max_strangers_per_host = limits.strangers_per_address;
     // Outside this the engine refuses to start, or sessions would end between two probes.
@@ -2318,6 +2319,61 @@ mod tests {
         .await;
         new.send(b"new").await.unwrap();
         until(&mut server, |e| matches!(e, Event::Message { .. })).await;
+    }
+
+    /// It used to hear nothing, took itself for lost after the idle timeout, came back and took
+    /// the place of the next one, for ever.
+    #[tokio::test]
+    async fn a_client_that_was_replaced_hears_so_and_stays_away() {
+        let limits = Limits {
+            sessions_per_key: 2,
+            ..Limits::default()
+        };
+        let (s, secret) = (Identity::generate().unwrap(), [9; 32]);
+        let (key, client) = (s.public(), || Identity::from_private(secret));
+        let local = (Ipv4Addr::LOCALHOST, 0).into();
+        let server = Node::listen(local, s, [client().public()], limits);
+        let mut server = soon(server).await.unwrap();
+        let at = server.local_addr();
+        let ended = |e: &Event| match e {
+            Event::Disconnected { peer, reason, .. } => Some((*peer, *reason)),
+            _ => None,
+        };
+        let (mut devices, mut gone) = (vec![], vec![]);
+        for _ in 0..3 {
+            let device = Node::connect(at, key, client(), limits);
+            let mut device = soon(device).await.unwrap();
+            until(&mut device, |e| matches!(e, Event::Connected { .. })).await;
+            loop {
+                match soon(server.next()).await.unwrap() {
+                    Event::Connected { .. } => break,
+                    e => gone.extend(ended(&e)),
+                }
+            }
+            devices.push(device);
+        }
+        let told = until(&mut devices[0], |e| matches!(e, Event::Disconnected { .. })).await;
+        let Event::Disconnected {
+            reason,
+            reconnecting,
+            ..
+        } = told
+        else {
+            unreachable!()
+        };
+        assert_eq!((reason, reconnecting), (Reason::Replaced, false));
+        let end = soon(devices[0].next()).await;
+        assert!(
+            matches!(end, Err(Error::Ended(Reason::Replaced))),
+            "{end:?}"
+        );
+        while gone.is_empty() {
+            gone.extend(ended(&soon(server.next()).await.unwrap()));
+        }
+        assert_eq!(gone, [(PeerId(1), Reason::Replaced)]);
+        // The others stay.
+        let sessions = server.handle.ask(|hub| hub.sessions()).await.unwrap();
+        assert_eq!(sessions, 2);
     }
 
     #[tokio::test]
