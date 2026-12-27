@@ -446,6 +446,7 @@ pub(crate) struct Recovery {
     drain: Option<Drain>,
     contended: Option<Instant>,
     suspected: Option<Instant>,
+    rival_at: Option<Instant>,
     /// When a message last overtook less important data that was waiting to be sent.
     hurried: Option<Instant>,
     /// Only while that is set.
@@ -527,6 +528,7 @@ impl Recovery {
             drain: None,
             contended: None,
             suspected: None,
+            rival_at: None,
             hurried: None,
             cubic: None,
             climb: None,
@@ -878,7 +880,7 @@ impl Recovery {
     fn follow_a_slower_line(&mut self, now: Instant, next_pn: u64) {
         let (since, bytes) = self.lately;
         let took = now.saturating_duration_since(since);
-        let hurried = self.target(now) < DELAY_TARGET;
+        let hurried = self.target(now) < DELAY_TARGET && !self.rival_lately(now);
         let (time, wait, slower, cut, extra) = match hurried {
             true => (ms(K.time), ms(K.queue), K.slower, K.cut, ms(K.extra)),
             false => (COLLAPSE, COLLAPSE, SLOWER, 2.0, DEEP),
@@ -904,7 +906,10 @@ impl Recovery {
         self.drain = Some(Drain {
             refresh: false,
             queue: least.saturating_sub(self.min_rtt.0),
-            window: self.window,
+            window: match self.drain {
+                Some(d) if K.keep > 0.0 && !d.refresh => d.window.max(self.window),
+                _ => self.window,
+            },
             ours: (
                 Duration::from_secs_f64(least.as_secs_f64() / 2.0),
                 rate / 2.0,
@@ -1197,6 +1202,7 @@ impl Recovery {
                 // It is not our queue. Holding back would only starve us.
                 // Less than that may also be what a line that got slower has left of ours.
                 if hurried
+                    && !self.rival_lately(now)
                     && K.twice > 0.0
                     && self.cubic.is_none()
                     && self.suspected.is_none_or(|t| {
@@ -1219,6 +1225,7 @@ impl Recovery {
                     return;
                 }
                 self.contended = Some(now);
+                self.rival_at = Some(now);
                 if self.cubic.is_some() && queue + DELAY_TARGET < d.queue {
                     // But what came on top of it was. Or the path only became longer.
                     self.cubic = None;
@@ -2019,6 +2026,8 @@ pub(crate) struct Knobs {
     pub roomn: f64,
     pub roommax: f64,
     pub rounds: f64,
+    pub keep: f64,
+    pub memory: f64,
 }
 pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
     let get = |name: &str, default: f64| {
@@ -2038,12 +2047,18 @@ pub(crate) static K: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
         roomn: get("K_ROOMN", 2.0),
         roommax: get("K_ROOMMAX", 8.0),
         rounds: get("K_ROUNDS", 3.0),
+        keep: get("K_KEEP", 0.0),
+        memory: get("K_MEMORY", 0.0),
     }
 });
 fn ms(x: f64) -> Duration {
     Duration::from_secs_f64(x / 1e3)
 }
 impl Recovery {
+    fn rival_lately(&self, now: Instant) -> bool {
+        self.rival_at
+            .is_some_and(|t| now.saturating_duration_since(t) < ms(K.memory * 1e3))
+    }
     pub fn rivalled(&self, now: Instant) -> bool {
         self.contended(now)
     }
