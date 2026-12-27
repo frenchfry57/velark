@@ -1,0 +1,60 @@
+name: Soak kit
+on:
+  push:
+    branches: [bench/soak-kit]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --locked -p velark-kit -p velark-native --all-targets --all-features -- -D warnings
+        if: "!cancelled()"
+      - run: cargo +stable test --locked -p velark-kit --no-fail-fast
+        if: "!cancelled()"
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        loss: ["", "delay 10ms 3ms loss 1%"]
+    name: kit ${{ matrix.os }} ${{ matrix.loss }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked --release -p velark-kit --example soak
+      - if: matrix.loss != ''
+        run: |
+          sudo modprobe sch_netem || { sudo apt-get update -q >/dev/null; sudo apt-get install -y -q linux-modules-extra-$(uname -r) >/dev/null; sudo modprobe sch_netem; }
+          sudo tc qdisc add dev lo root netem limit 100000 ${{ matrix.loss }}
+          tc qdisc show dev lo
+      - run: |
+          nproc; lscpu | grep 'Model name'; date -u
+          target/release/examples/soak 285 48 30
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, first: 3000000 }
+          - { os: ubuntu-24.04-arm, first: 4000000 }
+    name: fuzz ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: crates/velark-kit/tests/fuzz.sh 900 ${{ matrix.first }}
