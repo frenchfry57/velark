@@ -187,6 +187,70 @@ acknowledged.
 * With the bursts of 6 from the table above, the 99th percentile of events at 10 ms RTT fell from
   215 to 101 ms (60 seconds for each seed).
 
+### Small messages beside a transfer
+
+A transfer that always has more to send, and next to it 50 reliable messages of 40 bytes a second
+with a higher priority on the same session. The delay counts from what an empty path takes one way.
+The line holds back up to 300 ms and is steady, swings (all of its rate, half, all and one and a
+half, a second each) or wanders (a random walk between a fifth and twice the rate, with a step
+every second). "Trouble" is 10 ms of jitter and 1 % loss. Means of 40 seeds of 35 seconds, before →
+after the sender began to follow a slower line at once while small messages wait, see
+[protocol.md](protocol.md#loss-detection-congestion-and-pacing).
+
+| Mbit/s | RTT ms | Line | Trouble | Median ms | p99 ms | Transfer Mbit/s |
+| ---: | ---: | --- | --- | ---: | ---: | ---: |
+| 2 | 60 | steady | – | 16.7 → 8.9 | 27.1 → 19.3 | 1.9 → 1.9 |
+| 2 | 60 | swings, 1 s | – | 18.5 → 9.2 | 177.1 → 80.9 | 1.8 → 1.8 |
+| 2 | 60 | wanders, 1 s | – | 18.4 → 9.2 | 160.7 → 75.1 | 1.8 → 1.8 |
+| 2 | 60 | wanders, 1 s | yes | 29.0 → 17.1 | 147.4 → 107.4 | 1.8 → 1.7 |
+| 5 | 40 | steady | – | 13.7 → 7.6 | 20.6 → 13.9 | 4.8 → 4.8 |
+| 5 | 40 | swings, 1 s | – | 10.2 → 6.1 | 108.0 → 54.8 | 4.6 → 4.6 |
+| 5 | 40 | wanders, 1 s | – | 11.2 → 6.8 | 90.8 → 47.2 | 4.7 → 4.7 |
+| 5 | 40 | wanders, 1 s | yes | 21.2 → 15.2 | 94.0 → 78.2 | 4.7 → 4.6 |
+| 10 | 80 | steady | – | 6.8 → 7.5 | 12.5 → 12.5 | 9.7 → 9.7 |
+| 10 | 80 | swings, 1 s | – | 8.3 → 4.3 | 127.0 → 96.3 | 8.6 → 8.5 |
+| 10 | 80 | wanders, 1 s | – | 10.1 → 5.6 | 150.0 → 81.8 | 9.0 → 9.2 |
+| 10 | 80 | wanders, 1 s | yes | 20.1 → 14.5 | 153.7 → 128.2 | 9.0 → 9.0 |
+| 20 | 20 | steady | – | 8.0 → 6.0 | 13.7 → 12.4 | 19.4 → 19.5 |
+| 20 | 20 | swings, 1 s | – | 8.2 → 5.1 | 54.8 → 27.1 | 19.2 → 19.0 |
+| 20 | 20 | wanders, 1 s | – | 7.9 → 5.4 | 51.3 → 23.9 | 19.5 → 19.5 |
+| 20 | 20 | wanders, 1 s | yes | 15.6 → 13.0 | 54.1 → 45.8 | 19.2 → 19.2 |
+| 30 | 60 | steady | – | 8.3 → 6.6 | 13.2 → 12.0 | 29.0 → 29.0 |
+| 30 | 60 | swings, 1 s | – | 5.6 → 5.1 | 76.8 → 67.1 | 26.4 → 26.7 |
+| 30 | 60 | wanders, 1 s | – | 6.2 → 5.2 | 83.6 → 56.1 | 27.6 → 28.2 |
+| 30 | 60 | wanders, 1 s | yes | 16.1 → 14.6 | 111.8 → 97.4 | 27.4 → 27.9 |
+| 50 | 40 | steady | – | 7.6 → 5.6 | 11.6 → 8.0 | 48.4 → 48.4 |
+| 50 | 40 | swings, 1 s | – | 5.4 → 5.0 | 55.0 → 49.3 | 45.7 → 46.8 |
+| 50 | 40 | wanders, 1 s | – | 5.9 → 5.1 | 54.5 → 36.0 | 47.5 → 48.1 |
+| 50 | 40 | wanders, 1 s | yes | 14.5 → 13.5 | 78.0 → 68.6 | 46.2 → 46.9 |
+| 50 | 150 | steady | – | 7.4 → 5.6 | 10.6 → 9.5 | 48.7 → 48.7 |
+| 50 | 150 | swings, 1 s | – | 11.4 → 3.5 | 255.1 → 159.4 | 42.5 → 43.2 |
+| 50 | 150 | wanders, 1 s | – | 8.7 → 4.2 | 255.3 → 144.2 | 40.6 → 44.0 |
+| 50 | 150 | wanders, 1 s | yes | 13.5 → 10.1 | 332.7 → 220.6 | 28.1 → 28.7 |
+| 100 | 10 | steady | – | 7.5 → 5.7 | 10.6 → 7.7 | 97.3 → 97.3 |
+| 100 | 10 | swings, 1 s | – | 7.1 → 5.3 | 24.1 → 19.1 | 97.2 → 97.1 |
+| 100 | 10 | wanders, 1 s | – | 7.1 → 5.2 | 20.0 → 12.2 | 98.5 → 98.4 |
+| 100 | 10 | wanders, 1 s | yes | 11.9 → 10.8 | 32.5 → 28.7 | 97.0 → 97.1 |
+
+* **On lines that change, the slowest 1 % come 30 % sooner**, in the geometric mean over 56 cases of
+  this kind: 67 ms instead of 96, the median 7 instead of 11. The transfer gets as much as before.
+  On steady lines it is 20 instead of 26 ms.
+* **A line that drops to half of its rate still costs about one round trip.** What is under way
+  then has to get through, and nobody knows of the drop any sooner. At 50 Mbit/s and 150 ms RTT,
+  the 159 ms are close to that.
+* **Two of the 56 got worse**, both at 50 Mbit/s and 150 ms RTT: swings every 0.3 s from 9 to 50 ms,
+  for 25 instead of 22 Mbit/s, and swings every second with trouble from 237 to 262 ms.
+* At 10 Mbit/s, 80 ms RTT and changes every 0.2 or 0.3 s the transfer is 7 to 10 % slower, at
+  2 Mbit/s up to 6 %.
+* A transfer without small messages next to it behaves exactly as before.
+* **Others on the line get about as much as before.** Shares of a line with 5 to 50 Mbit/s, 20 to
+  100 ms RTT and queues of 30 to 300 ms, ours / theirs, means of 15 cases with 16 seeds each: a
+  CUBIC flow 19 / 80 → 18 / 81 % on steady lines and 22 / 70 → 22 / 71 % on swinging ones, a Reno
+  flow 31 / 67 → 31 / 68 and 37 / 54 → 36 / 57 %, another Velark transfer without small messages
+  36 / 61 → 32 / 65 and 35 / 53 → 35 / 55 %. The last one is less even at 50 Mbit/s and 100 ms
+  RTT, where ours got 10 instead of 17 Mbit/s of a steady line. Next to CUBIC and Reno on swinging
+  lines the p99 rose, from 200 to 223 and from 138 to 165 ms.
+
 ### Does it still back off?
 
 Bulk transfer over a bottleneck of about 20 Mbit/s, alone or against simulated Reno

@@ -1301,9 +1301,7 @@ fn a_small_message_need_not_wait_for_a_window_full_of_bulk() {
 #[test]
 #[ignore = "benchmark"]
 fn report_beside_bulk() {
-    println!(
-        "| Mbit/s | RTT ms | jitter ms | loss % | rate | bulk Mbit/s | median ms | 99 % ms |"
-    );
+    println!("| Mbit/s | RTT ms | jitter ms | loss % | rate | bulk Mbit/s | median ms | 99 % ms |");
     println!("|--:|--:|--:|--:|---|--:|--:|--:|");
     let mut rows = vec![];
     for (mbit, rtt) in [

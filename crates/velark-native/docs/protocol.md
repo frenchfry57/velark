@@ -459,23 +459,36 @@ initial window. It departs from it for interactive traffic on lossy links.
   70 %, with the growth rate matched to that of a sender that halves.
 * **Delay.** The window stops growing at 25 ms of queueing over the 10-second minimum RTT
   and drains a standing queue. For ten seconds after a message overtook less important
-  data that was waiting, the limit is 10 ms, because the message cannot overtake what is
+  data that was waiting, the limit is 6 ms, because the message cannot overtake what is
   in the network already. If more than half of the queue stays, and 12.5 ms at least,
   somebody else is filling it, and the sender stops yielding for ten seconds. Meanwhile it
   grows as CUBIC does (RFC 9438). If it was their queue that ended slow start less than ten
   seconds ago and the limit is 25 ms, slow start goes on once, until a loss. If the queue
   becomes 50 ms longer than what the others kept, it drains again, and gives that growth
   up if the addition was its own.
+* **Small messages next to bulk.** While that limit of 6 ms holds, a queue that stays after
+  one drain is not yet called somebody else's, because a line that gets slower meanwhile
+  looks the same. A second drain decides. A message of up to 300 bytes that overtakes less
+  important data may also leave up to three packets beyond a full window. This, the second
+  drain and the quicker rules in the next two points do not apply for 30 seconds after
+  somebody else's queue was found. Yielding more quickly would only make room for them, and
+  what is sent on top of a full queue gets lost.
 * **Room.** Where a queue of 10 ms or more was seen before, the next one will be noticed
   before anything is lost. There, after two round trips that filled the window and no
   queue, the window grows by one packet per round trip, then two, four and so on, up to an
   eighth. For 25 round trips after congestion it does so only up to what the path held
-  then.
+  then. While small messages overtake bulk, it begins after one round trip and with a 32nd
+  of the window.
 * **A slower line.** If for 50 ms less than 0.4 of the rate of the last two rounds
   arrives, behind a queue of more than 50 ms, the window becomes what arrives in the
   shortest round trip and 10 ms, provided that this halves it at least. It does not wait
   for the end of the round, which lasts as long as the queue. If the queue stays all the
-  same, it was somebody else's, and the window goes back to what it was.
+  same, it was somebody else's, and the window goes back to what it was. While small
+  messages overtake bulk, it looks every 20 ms, or every eight packets on a slow line. A
+  queue of more than 12 ms that grew by a fifth of the time since the last look is enough
+  then. The window becomes what arrives in the shortest round trip and 5 ms, provided that
+  this is a sixth less at least. The growth of the queue is what counts there, not how much
+  arrives: less also arrives when the sender itself holds back next to somebody else.
 * **Pacing** lets bursts of ten packets or 2 ms of data through. It does not apply
   while fewer than ten packets are in flight, so request and response traffic never
   waits for it. If bursts themselves cause loss, it tightens to two packets or 2 ms of data.
