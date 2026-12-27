@@ -15,6 +15,8 @@
 //!
 //! Loopback loses nothing by itself. For loss and delay put `netem` on the interface.
 #[path = "../../velark-native/examples/soak/measure.rs"]
+// The engine's soak uses more of it.
+#[allow(dead_code)]
 mod measure;
 
 use measure::{
@@ -183,8 +185,7 @@ async fn read_pipe(shared: Arc<Shared>, ledger: Arc<Ledger>, offer: PipeOffer, b
     };
     match reader.read_to_end(2 * FILE).await {
         Ok(body) => match check(PIPES, &body) {
-            Some(head) if label[..] == body[..24] => {
-                let _ = head;
+            Some(_) if label[..] == body[..24] => {
                 shared.done(PIPES, body.len(), at);
             }
             _ => shared.problem(format!("{by}: a pipe of {} bytes is changed", body.len())),
@@ -201,10 +202,8 @@ async fn read_pipe(shared: Arc<Shared>, ledger: Arc<Ledger>, offer: PipeOffer, b
 struct Guest {
     since: u64,
     ledger: Option<Arc<Ledger>>,
-    /// Calls that ran, and the next chat message.
+    /// Calls that ran.
     calls: Seen,
-    chat: Seen,
-    voice: u64,
 }
 
 fn limits(sessions: usize) -> Limits {
@@ -277,8 +276,6 @@ impl Server {
                     since: shared.now(),
                     ledger: None,
                     calls: Seen::new(),
-                    chat: Seen::new(),
-                    voice: 0,
                 };
                 if self.guests.insert(peer, guest).is_some() {
                     shared.problem(format!("{peer:?} connected twice"));
@@ -688,6 +685,10 @@ impl Client {
             }
             _ => return self.wrong(format!("{name} {number} is changed")),
         };
+        if asleep {
+            // It wakes up to more than it has room for, and all of that is old.
+            return;
+        }
         let track = self.frames.entry(of).or_insert_with(|| Track {
             row,
             seen: Seen::new(),
@@ -700,9 +701,7 @@ impl Client {
         track.first = track.first.min(number);
         track.top = track.top.max(number);
         track.got += 1;
-        if !asleep {
-            track.late += self.shared.got(row, frame.data.len(), at);
-        }
+        track.late += self.shared.got(row, frame.data.len(), at);
         if let Err(e) = result {
             self.wrong(format!("{name} {number} came {e}"));
         }
@@ -875,7 +874,7 @@ impl Seat {
                 nap = now + self.rng.between(30 * SECOND, 180 * SECOND);
                 shared.tally.slept.fetch_add(1, Relaxed);
                 ledger.cut(SLEEPS);
-                client.streams = None;
+                client.forget();
                 // The whole thread, and with it the task of the node.
                 thread::sleep(Duration::from_micros(NAP));
                 client.back_by = Some(shared.now() + BACK);
