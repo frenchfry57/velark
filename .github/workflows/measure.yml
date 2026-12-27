@@ -1,0 +1,42 @@
+name: Measure
+on:
+  push:
+    branches: [bench/security-reassembly]
+permissions:
+  contents: read
+jobs:
+  cost:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    name: cost ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          rustup toolchain install stable --profile minimal
+          cp crates/velark-native/src/sim/cost.rs ../cost.rs
+          for v in before:578eb0ac760aec98cc575a32a1e1f6428e1c3b2c after:85f7885861918344d4f641f97d134a0d48ebba46; do
+            git checkout -qf --detach ${v#*:}
+            cp ../cost.rs crates/velark-native/src/sim/cost.rs
+            sed -i 's/^mod chaos;/mod chaos;\nmod cost;/' crates/velark-native/src/sim.rs
+            cargo +stable build --locked --release -p velark-native --all-features --example load
+            cp target/release/examples/load ../load-${v%%:*}
+            t=$(cargo +stable test --locked --release -p velark-native --lib --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))/\1/p')
+            cp "$t" ../cost-${v%%:*}
+            rm crates/velark-native/src/sim/cost.rs
+          done
+      - run: |
+          lscpu | grep 'Model name'; nproc
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            order="before after"; [ $((i % 2)) = 0 ] && order="after before"
+            for v in $order; do
+              ../cost-$v cost_of_reassembly --ignored --nocapture --test-threads=1 | grep -E '^(engine|inbox|attack)' | sed "s/^/$v | /"
+              ../load-$v bulk 2 1 | sed "s/^/$v | bulk | /"
+            done
+          done
