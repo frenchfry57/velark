@@ -81,8 +81,8 @@ declares these for every session. Applications do not use the engine's channels 
 | Id | Mode | Priority | Carries |
 | ---: | --- | ---: | --- |
 | 0 | reliable | 0 | Hello, join, leave, errors, introductions |
-| 2 | reliable | 32 | Room messages |
 | 1 | reliable | 32 | Answers about pipes. Calls and answers with a peer that lacks feature bit 7 |
+| 2 | reliable | 32 | Room messages |
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
