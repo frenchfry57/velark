@@ -1,7 +1,7 @@
 //! A host and several bots over real sockets, on a good and on a bad line.
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use velark_demo::{
-    arena::{COINS, SPEED, Spot},
+    arena::{COINS, Spot},
     bots::{Plan, Reports, run},
     host::Host,
     line::Weather,
@@ -35,7 +35,6 @@ fn check(all: &Reports) {
     assert_eq!(one.facts.coins.len(), COINS as usize);
     for bot in &all.bots {
         assert_eq!(bot.losses, 0, "a lost session");
-        assert_eq!(bot.doubted, 0, "the server believed no honest bot");
         assert_eq!(bot.facts, one.facts);
         assert!(bot.said > 5, "said only {}", bot.said);
         for other in all.bots.iter().filter(|other| other.me != bot.me) {
@@ -111,39 +110,4 @@ async fn players_come_back_after_the_server_was_gone() {
     in_time.expect("nobody came back");
     second.unwrap().stop().await.unwrap();
     assert_eq!(news, [News::Down(Reason::Shutdown), News::Back]);
-}
-
-/// Says at once that it is at the furthest coin.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_player_who_jumps_gets_no_coin_sooner() {
-    let here = "127.0.0.1:0".parse().unwrap();
-    let identity = Identity::generate().unwrap();
-    let host = Host::start(here, identity, |_| {}).await.unwrap();
-    let start = Instant::now();
-    let mut eve = Player::join(host.invite, None, "Eve").await.unwrap();
-    let jump = async {
-        while eve.facts.coins.len() < COINS as usize {
-            let event = eve.event().await.unwrap();
-            eve.take(event).await;
-        }
-        let places = eve.facts.coins.values().map(|&(x, y)| Spot {
-            x: f32::from(x) + 0.5,
-            y: f32::from(y) + 0.5,
-        });
-        let away = |s: &Spot| s.x.hypot(s.y);
-        let goal = places.max_by(|a, b| away(a).total_cmp(&away(b))).unwrap();
-        while eve.won == 0 {
-            eve.walk(goal).await;
-            if let Ok(event) = tokio::time::timeout(STEP, eve.event()).await {
-                eve.take(event.unwrap()).await;
-            }
-        }
-        away(&goal)
-    };
-    let in_time = tokio::time::timeout(Duration::from_secs(30), jump).await;
-    // The server lets a player be 1.15 times as fast, and 4 cells and a bit away in x and y.
-    let way = in_time.expect("no coin at all") - 5.7 * 2f32.sqrt();
-    assert!(start.elapsed().as_secs_f32() >= way / (SPEED * 1.15));
-    assert!(eve.doubted > 0 || way < 1.0);
-    host.stop().await.unwrap();
 }

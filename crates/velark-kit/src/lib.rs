@@ -36,7 +36,7 @@ pub use event::{Event, Reason};
 pub use handle::Room;
 pub use hello::Limits;
 pub use jitter::Frame;
-pub use keys::{key_from_text, key_to_text, stored_identity};
+pub use keys::{BadInvite, Invite, key_from_text, key_to_text, stored_identity};
 pub use node::{Error, Node};
 pub use part::{MemberId, PeerId, RoomId};
 pub use pipes::{MAX_PIPE_LABEL, PipeError, PipeOffer, PipeReader, PipeWriter};

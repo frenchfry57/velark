@@ -352,7 +352,7 @@ impl Drop for Stream {
 impl Room {
     /// Start talking or showing in this room. What a server opens is heard by every member,
     /// also by those that come later, as a stream of `MemberId::SERVER`. A server cannot send
-    /// video. Its streams end with the room, which ends with its last member.
+    /// video. Its streams end with the room.
     pub async fn open_stream(&self, kind: StreamKind) -> Result<Stream, StreamError> {
         self.start(None, kind).await
     }
@@ -366,7 +366,7 @@ impl Room {
         self.start(Some(member), kind).await
     }
     /// Get the frames of this kind that the members send, as `Event::Stream`. Servers only. Off
-    /// at first, and again once the room has ended with its last member.
+    /// at first, and again once the room has ended.
     pub async fn hear(&self, kind: StreamKind, hear: Hear) -> Result<(), StreamError> {
         let (room, era) = (self.id, self.handle.era());
         let done = self.handle.with(move |parts, _, _| {
@@ -609,6 +609,8 @@ pub(crate) struct Streams {
     last_ids: BTreeMap<(RoomId, Option<MemberId>), u16>,
     /// What the application listens to.
     ears: BTreeMap<(RoomId, u8), Hear>,
+    /// Server: rooms that stay without members, and so do the two above for them.
+    kept: BTreeSet<RoomId>,
     /// Closed streams by when they end.
     lingering: BTreeSet<(Instant, PeerId, u16)>,
     /// Clients that have `VIDEO_FEEDBACK`.
@@ -650,6 +652,7 @@ impl Streams {
             last_slot: 0,
             last_ids: BTreeMap::new(),
             ears: BTreeMap::new(),
+            kept: BTreeSet::new(),
             lingering: BTreeSet::new(),
             rooms: BTreeMap::new(),
             unattached: Handle::new().0,
@@ -856,7 +859,7 @@ impl Streams {
         kind: StreamKind,
         hear: Hear,
     ) -> Result<(), StreamError> {
-        if self.role == Role::Client || members_of(&self.members, room).next().is_none() {
+        if self.role == Role::Client || self.ended_room(room) {
             return Err(StreamError::NotInRoom);
         }
         match hear {
@@ -864,6 +867,33 @@ impl Streams {
             _ => self.ears.insert((room, kind.byte()), hear),
         };
         Ok(())
+    }
+    /// Nobody is in it, and it does not stay without.
+    fn ended_room(&self, room: RoomId) -> bool {
+        !self.kept.contains(&room) && members_of(&self.members, room).next().is_none()
+    }
+    /// Whether our own streams and `hear` stay when the room has no members. If not, and it has
+    /// none, they end.
+    pub(crate) fn keep(&mut self, room: RoomId, yes: bool) {
+        if yes {
+            self.kept.insert(room);
+        } else if self.kept.remove(&room) && self.ended_room(room) {
+            self.end_room(room);
+        }
+    }
+    fn end_room(&mut self, room: RoomId) {
+        self.end_own(|o| o.room == room);
+        self.last_ids.remove(&(room, None));
+        self.ears.retain(|ear, _| ear.0 != room);
+    }
+    fn end_own(&mut self, which: impl Fn(&Own) -> bool) {
+        self.own.retain(|_, o| {
+            let over = which(o);
+            if over {
+                o.over.store(true, Relaxed);
+            }
+            !over
+        });
     }
     /// The members get nothing of this kind from each other.
     fn alone(&self, room: RoomId, kind: StreamKind) -> bool {
@@ -885,7 +915,7 @@ impl Streams {
                     return Err(StreamError::Unsupported);
                 }
             }
-            None if members_of(&self.members, room).next().is_none() => {
+            None if self.ended_room(room) => {
                 return Err(StreamError::NotInRoom);
             }
             None => {}
@@ -1513,17 +1543,9 @@ impl Streams {
         };
         self.members.remove(&(room, member));
         self.last_ids.remove(&(room, Some(member)));
-        let empty = members_of(&self.members, room).next().is_none();
-        self.own.retain(|_, o| {
-            let over = o.room == room && (empty || o.to == Some(member));
-            if over {
-                o.over.store(true, Relaxed);
-            }
-            !over
-        });
-        if empty {
-            self.last_ids.remove(&(room, None));
-            self.ears.retain(|ear, _| ear.0 != room);
+        self.end_own(|o| o.room == room && o.to == Some(member));
+        if self.ended_room(room) {
+            self.end_room(room);
         }
         let Some(speaker) = self.speakers.get_mut(&peer) else {
             return;

@@ -86,7 +86,6 @@ A position goes over two such lines, from one bot to the server and on to the ne
 | --- | --- | --- |
 | Movement | A stream of `StreamKind::Data` with 30 positions a second. Only the newest counts, and `Track` moves evenly between the last two | `player.rs`, `track.rs` |
 | Chat | `room.send`, which the server passes on with `send_to_others` | `player.rs`, `host.rs` |
-| Where players may be | The server hears the positions as well, with `room.hear`, and follows them as far as one can walk | `host.rs` |
 | Coins, names and scores | The state of the room, which only the server sets | `host.rs` |
 | Taking a coin, the dice | `node.call`. It runs at most once, so no coin counts twice | `player.rs`, `host.rs` |
 | The big file | `node.open_pipe` | `player.rs`, `host.rs` |
@@ -98,7 +97,7 @@ To start something of your own, copy `player.rs` and `host.rs` and replace `aren
 
 What it leaves out:
 
-* **The server knows where players are, but tells the others what players say.** It follows the positions no faster than one can walk, and gives a coin only to somebody who can be there. A changed program that jumps gains the few cells of leeway that lost positions make necessary, and no more, but the others still see it jump. For more, let only the server hear the positions, with `Hear::Alone`, and send its own to everybody.
+* **The server believes where players say they are.** It passes streams on, and its application does not see them. So a changed program could take every coin.
 * **Everybody with the line gets in.** To admit only some, give `Node::listen` their keys.
 * A player has a new key each time, so points last through a lost connection but not through a new start. `stored_identity` would keep the key.
 

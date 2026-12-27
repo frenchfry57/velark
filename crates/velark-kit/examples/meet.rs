@@ -31,10 +31,8 @@ async fn main() -> Result<()> {
 /// Introduces every two that come one after the other, and answers calls.
 async fn server(addr: SocketAddr) -> Result<()> {
     let identity = Identity::generate()?;
-    let mut limits = Limits::default();
-    limits.strangers = 16;
     println!("key {}", key_to_text(&identity.public()));
-    let mut node = Node::listen(addr, identity, [], limits).await?;
+    let mut node = Node::listen(addr, identity, [], Limits::anyone(16)).await?;
     let mut waiting = None;
     loop {
         match node.next().await? {

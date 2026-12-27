@@ -1,7 +1,7 @@
 //! The arena for somebody with a keyboard.
 use crate::{
     Failure,
-    arena::{MAX_CHAT, SPEED, Spot, clean},
+    arena::{MAX_CHAT, Spot, clean},
     keys::{self, Key},
     line::{Line, Weather},
     player::{FILE, News, Player, STEP, Transfer, send_file},
@@ -19,6 +19,8 @@ use tokio::{
 use velark_kit::{CallError, Error, Grade, MemberId};
 use velark_sys::terminal;
 
+/// Cells a second.
+const SPEED: f32 = 14.0;
 const LINES: usize = 50;
 
 struct Game {

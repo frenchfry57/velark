@@ -182,6 +182,8 @@ struct Table {
     ids: BTreeSet<u32>,
     /// A member waits for something. Only to be believed while `settled`.
     waits: bool,
+    /// The room stays without members.
+    kept: bool,
     /// Nothing has changed since `settle`. A busy server asks thousands of times a second.
     settled: bool,
 }
@@ -485,7 +487,7 @@ impl Server {
         if value.len() > MAX_VALUE {
             return Err(StateError::TooLarge);
         }
-        // Made by the first member. One made here could outlive the room for good.
+        // Made by the first member or by `keep`. One made here could outlive the room for good.
         let table = self.rooms.get_mut(&room).ok_or(StateError::Gone)?;
         table.settled = false;
         // Only those who are here, so that no list is longer than the room.
@@ -538,14 +540,14 @@ impl Server {
         }
     }
 
-    /// Drop the member, and the state with the last one, since the room has then ended.
+    /// Drop the member, and the state with the last one, if the room has then ended.
     fn left(&mut self, room: RoomId, peer: PeerId) {
         if let Some(table) = self.rooms.get_mut(&room)
             && let Some(member) = table.members.remove(&peer)
         {
             table.settled = false;
             table.ids.remove(&member.id);
-            if table.members.is_empty() {
+            if table.members.is_empty() && !table.kept {
                 self.rooms.remove(&room);
             }
         }
@@ -1017,6 +1019,21 @@ impl State {
         }
     }
 
+    /// Whether the state stays when the room has no members. If not, and it has none, it goes.
+    pub fn keep(&mut self, room: RoomId, yes: bool) {
+        let Side::Server(s) = &mut self.0 else {
+            return;
+        };
+        if yes {
+            s.rooms.entry(room).or_default().kept = true;
+        } else if let Some(table) = s.rooms.get_mut(&room) {
+            table.kept = false;
+            if table.members.is_empty() {
+                s.rooms.remove(&room);
+            }
+        }
+    }
+
     /// As if somebody were in the room already.
     #[cfg(test)]
     fn open(&mut self, room: RoomId) {
@@ -1080,6 +1097,15 @@ impl State {
     pub fn forget_parked(&mut self) {
         if let Side::Client(c) = &mut self.0 {
             c.parked.clear();
+        }
+    }
+
+    /// The rooms that it has something of.
+    #[cfg(test)]
+    pub fn rooms(&self) -> Vec<RoomId> {
+        match &self.0 {
+            Side::Server(s) => s.rooms.keys().copied().collect(),
+            Side::Client(c) => c.rooms.keys().copied().collect(),
         }
     }
 
@@ -1253,6 +1279,11 @@ mod tests {
                 p.state.set(ROOM, key, value)
             })
             .unwrap();
+        }
+        fn keep(&mut self, yes: bool) {
+            let now = self.w.now;
+            let hub = &mut self.w.nodes[0].hub;
+            hub.with(now, |p, _, _| p.state.keep(ROOM, yes));
         }
         fn remove(&mut self, key: u32) {
             let now = self.w.now;
@@ -1440,13 +1471,18 @@ mod tests {
             };
             let loss = [0, 10, 30][seed as usize % 3];
             let mut g = Game::new(seed, 3, Link::bad(loss), limits);
+            let mut kept = false;
             for _ in 0..60 {
                 let i = 1 + g.roll(3) as usize;
                 match g.roll(20) {
                     0 => g.join(i),
                     1 => g.leave(i),
-                    // The room ends, and another one takes its id.
+                    // The room ends, and another one takes its id. Or all are gone for a while.
                     2 if g.roll(3) == 0 => (1..=3).for_each(|i| g.leave(i)),
+                    16 => {
+                        kept = !kept;
+                        g.keep(kept);
+                    }
                     3..=6 => {
                         let key = g.roll(30) as u32;
                         g.remove(key);
@@ -1520,17 +1556,26 @@ mod tests {
             let loss = [0, 10, 30][seed as usize % 3];
             let mut g = Game::new(seed, 3, Link::bad(loss), limits);
             let mut told = Told::default();
+            let mut kept = false;
             for _ in 0..80 {
                 let i = 1 + g.roll(3) as usize;
                 let key = g.roll(20) as u32;
                 let alone = g.members[i].is_some() && g.members.iter().flatten().count() == 1;
                 match g.roll(24) {
-                    // The last one to leave takes the state along, also to come back.
-                    what @ 0..=1 if alone => {
+                    // The last one to leave takes the state along, also to come back, unless the
+                    // room is kept.
+                    what @ 0..=1 if alone && !kept => {
                         told.keys.clear();
                         g.leave(i);
                         if what == 0 {
                             g.join(i);
+                        }
+                    }
+                    18 => {
+                        kept = !kept;
+                        g.keep(kept);
+                        if !kept && g.members.iter().all(Option::is_none) {
+                            told.keys.clear();
                         }
                     }
                     0 => g.join(i),
@@ -1544,7 +1589,7 @@ mod tests {
                         g.set(key, &value);
                         told.keys.insert(key, (value, None));
                     }
-                    9..=17 if g.members.iter().any(Option::is_some) => {
+                    9..=17 if kept || g.members.iter().any(Option::is_some) => {
                         // Often the same value for others, as when somebody walks by.
                         let value = match told.keys.get(&key) {
                             Some((value, _)) if g.roll(3) > 0 => value.clone(),

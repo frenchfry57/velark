@@ -103,9 +103,19 @@ fn run(seed: u64) -> [u64; 3] {
     let mut asked: Vec<JoinRequest> = vec![];
     let (mut answers, mut own) = (vec![], vec![]);
     let [mut joined, mut cut, mut said] = [0; 3];
+    // Rooms that the application keeps, by name, and which one of its id each is.
+    let mut kept: BTreeMap<&str, (RoomId, u32)> = BTreeMap::new();
     let steps = 100 + d.below(500);
     for step in 0..steps {
         STEP.set(step);
+        // Each stays for 60 steps, with whoever comes. No dice here either, and not in all seeds.
+        if seed % 3 != 2 && step % 20 == 5 {
+            let name = NAMES[step / 20 % 3];
+            with(&mut w, 0, |p, out| match kept.remove(name) {
+                Some((id, _)) => p.close_room(id, 1, out).unwrap(),
+                None => drop(kept.insert(name, p.open_room(name).unwrap())),
+            });
+        }
         let client = 1 + d.below(3);
         // Mostly a room that there is. Their numbers are not used again.
         let open: Vec<RoomId> = with(&mut w, 0, |p, _| {
@@ -223,6 +233,20 @@ fn run(seed: u64) -> [u64; 3] {
             }
         }
         w.serve(0);
+        with(&mut w, 0, |p, _| {
+            for (name, &(id, era)) in &kept {
+                assert_eq!(p.rooms.server.names.get(*name), Some(&id));
+                assert_eq!(p.rooms.era(id), era);
+            }
+            // Nothing that a client does keeps any other.
+            for (id, room) in &p.rooms.server.rooms {
+                let ours = kept.values().any(|(kept, _)| kept == id);
+                assert_eq!(room.kept, ours);
+                assert!(ours || !room.members.is_empty());
+            }
+            let all: Vec<RoomId> = p.rooms.server.rooms.keys().copied().collect();
+            assert_eq!(p.state.rooms(), all);
+        });
         for event in std::mem::take(&mut w.nodes[0].events) {
             match event {
                 Event::JoinRequest(ask) => asked.push(ask),
