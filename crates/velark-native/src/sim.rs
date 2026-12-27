@@ -1315,6 +1315,27 @@ mod endurance {
     use super::*;
 
     #[test]
+    fn a_bad_path_does_not_reach_the_limit_on_changes_of_keys() {
+        let link = Link {
+            loss: Loss::Random(10.0),
+            jitter: 100 * MS,
+            duplicate: 5.0,
+            ..Link::clean(50 * MS)
+        };
+        let mut net = Net::new(&[ChannelConfig::reliable(1)], link, 7);
+        // Keys change every 120 s, so 25 times.
+        for i in 0..1500 {
+            assert!(net.send(0, 1, &numbered(i, 100)));
+            net.run_for(Duration::from_secs(2));
+        }
+        net.run_for(Duration::from_secs(5));
+        assert_eq!(net.inbox[1].len(), 1500);
+        for end in 0..2 {
+            assert_eq!(net.conn(end).stats().forged, 0);
+        }
+    }
+
+    #[test]
     fn repairs_arrive_however_many_messages_overtook_them() {
         let link = Link {
             loss: Loss::Random(2.0),
