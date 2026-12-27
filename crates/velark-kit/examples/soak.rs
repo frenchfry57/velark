@@ -693,6 +693,7 @@ impl Client {
             StreamKind::Voice => (VOICE, Promise::Newest),
             StreamKind::Video => (VIDEO, Promise::Newest),
             StreamKind::Data => (DATA, Promise::Once),
+            other => unreachable!("nobody opens {other:?}"),
         };
         let name = ROWS[row].0;
         let number = u64::from(frame.number);
