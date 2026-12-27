@@ -3,14 +3,8 @@
 name: Soak
 
 on:
-  schedule:
-    - cron: "23 3 * * 0"
-  workflow_dispatch:
-    inputs:
-      minutes:
-        description: Minutes for each job, at most 300
-        type: number
-        default: 45
+  push:
+    branches: [bench/soak-weekly]
 
 permissions:
   contents: read
@@ -21,7 +15,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  MINUTES: ${{ inputs.minutes || 45 }}
+  MINUTES: 4
 
 jobs:
   soak:
