@@ -137,6 +137,12 @@ acknowledges the tick. The server always builds on the newest tick the client ac
 so a lost update needs no repair: the next one contains it. A new member, or one that fell
 behind the oldest remembered removal, gets a full snapshot on channel 6.
 
+A key can be for some members only. The others get neither the key nor a message because of it,
+and one that may see it no more gets a removal. The server remembers for each member which keys
+turned to it or away and at which version, as many as it remembers removals. Clients do not know
+of any of this. The versions count the changes of all rooms, so the number itself still tells how
+many there were.
+
 **Calls.** A request holds an id (4), a method (2), the time the caller will still wait in
 milliseconds (4), and up to 60,000 bytes. An answer holds the id, a status and a body. The
 server drops requests whose time ran out before they started, and says so. A cancelled call

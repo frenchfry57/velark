@@ -44,6 +44,7 @@ guest.close().await;
 | Chat, commands, anything under 64 kB that must arrive | `room.send` | In order, once |
 | A question with an answer | `node.call` | Runs at most once |
 | Values that everybody should agree on: scores, doors, settings | `room.set` on the server | Everybody ends up with the newest |
+| The same for some of them: cards in a hand, who is near | `room.set_for` on the server | Nobody else learns of it |
 | Positions, pointers, input, sensors | a stream of `StreamKind::Data` | At once or not at all |
 | Voice | a stream of `StreamKind::Voice` | Played evenly |
 | Video, a screen | a stream of `StreamKind::Video` | The newest wins, nothing waits |
@@ -114,6 +115,37 @@ What a client presses and what comes back for it, 60 times a second each way, si
 | 120 ms | 5 % | 229 / 283 ms | 126 / 149 ms |
 
 `cargo test -p velark-kit --release --lib report_input -- --ignored --nocapture` prints more, also what it costs: with loss about two thirds more packets than without this protection, and none without loss.
+
+## State that not everybody may see
+
+A client can show its user whatever it was sent, also what the game hides. So do not send it:
+
+```rust,no_run
+# use velark_kit::{MemberId, Room};
+# async fn example(room: Room, ann: MemberId, bob: MemberId, x: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+room.set_for(7, x, &[ann]).await?; // Only Ann has it.
+room.set_for(7, x, &[ann, bob]).await?; // Bob came near. Nothing is sent to Ann.
+room.set_for(7, x, &[bob]).await?; // Ann sees it removed.
+room.set(7, x).await?; // Now it is for everybody.
+# Ok(())
+# }
+```
+
+* **Every call names everybody it is for.** `set` always means all, so a key does not stay private by itself.
+* **The others get nothing**, not even a packet at that moment. They could tell from the version in their next update how many changes there were in all rooms, but not of what.
+* **Somebody who joins, or joins again after a lost session, has a new `MemberId`** and is on no list. Call it again on `Event::MemberJoined`.
+* It works with clients of any earlier version. To them a key appears and is removed.
+
+It also saves most of the traffic of a large room. Things that move about, each a key of 20 bytes set 20 times a second, sent to all or to the tenth of the room that is near:
+
+| Members | Things | To each, all / near | From the server, all / near | Its processor, all / near |
+| --: | --: | --: | --: | --: |
+| 20 | 20 | 10.9 / 2.1 kB/s | 217 / 43 kB/s | 0.1 % / 0.1 % |
+| 100 | 100 | 52.5 / 5.5 kB/s | 5246 / 547 kB/s | 0.8 % / 0.9 % |
+| 100 | 1000 | 520.9 / 44.4 kB/s | 52092 / 4435 kB/s | 9.1 % / 11.9 % |
+| 300 | 300 | 156.5 / 13.8 kB/s | 46938 / 4125 kB/s | 6.0 % / 10.8 % |
+
+Counted without the headers of packets. The share of one core includes finding out who is near, and not the encryption and sending, which shrink with the traffic. `cargo test -p velark-kit --release --lib report_state -- --ignored --nocapture` prints it.
 
 ## Video and how good the connection is
 
