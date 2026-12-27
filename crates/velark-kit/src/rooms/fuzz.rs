@@ -243,6 +243,17 @@ fn run(seed: u64) -> [u64; 3] {
         w.nodes[3].events.clear();
     }
     // And it can still do what it came for.
+    // Joins without an answer count for the client, so the server has to answer them all.
+    w.run(Duration::from_secs(5), |_| false);
+    for event in std::mem::take(&mut w.nodes[0].events) {
+        if let Event::JoinRequest(ask) = event {
+            asked.push(ask);
+        }
+    }
+    for ask in asked {
+        let (peer, serial) = (ask.0.peer, ask.0.serial);
+        with(&mut w, 0, |p, out| p.rooms.drop_request(peer, serial, out));
+    }
     let joined_before: Vec<RoomId> = with(&mut w, 2, |p, _| {
         p.rooms.client.rooms.keys().copied().collect()
     });

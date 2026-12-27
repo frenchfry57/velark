@@ -102,7 +102,7 @@ Not in it: codecs, capturing sound or pictures, accounts, and finding servers. B
 
 | | |
 | --- | --- |
-| [`velark-demo`](crates/velark-demo/README.md) | A small arena with chat and bots on `velark-kit`, and a program to start from |
+| [`velark-demo`](crates/velark-demo/README.md) | A small arena in the terminal that shows the kit in a minute, and a program to start from: `cargo run --release -p velark-demo -- try` |
 | [`velark-direct`](crates/velark-direct/README.md) | Finds a direct path between two clients behind home routers, for `velark-kit`. Tried behind Linux routers in CI, not yet in real homes |
 | [`velark-portmap`](crates/velark-portmap/README.md) | Asks the home router to forward a port. Not used by the kit, and not yet tried on a real router |
 | [`velark-compare`](crates/velark-compare/README.md), [`velark-probe`](crates/velark-probe/README.md) | Measure Velark against other transports, and the connection between two real devices |
