@@ -50,6 +50,9 @@ impl Pick {
         Link {
             delay: MS * self.of(&[0, 1, 5, 20, 100, 300]) + Duration::from_micros(50),
             jitter: MS * self.of(&[0, 0, 3, 50]),
+            bunches: self
+                .of(&[false, false, false, true])
+                .then(|| (5 * MS, 25 * MS)),
             loss: match self.below(5) {
                 0 | 1 => Loss::Random(0.0),
                 2 => Loss::Random(1.0 + self.below(30) as f64),

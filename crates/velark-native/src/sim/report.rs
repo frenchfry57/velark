@@ -1399,6 +1399,61 @@ fn report_beside_bulk_and_others() {
     });
 }
 
+/// The wait for the next bunch was taken for a queue of our own. It was 4 and 2 Mbit/s.
+#[test]
+fn a_line_that_lets_packets_through_in_bunches_is_used() {
+    for (rate, least) in [(2.5e6, 17.0), (12.5e6, 80.0)] {
+        let link = Link {
+            rate: Some(rate),
+            queue: 50 * MS,
+            bunches: Some((5 * MS, 25 * MS)),
+            ..Link::clean(10 * MS)
+        };
+        let [bulk, ..] = beside_bulk(link, Rate::Steady, Other::Nobody, 3);
+        assert!(bulk > least, "{bulk}");
+    }
+}
+/// A transfer beside small messages on lines that let packets through in bunches.
+#[test]
+#[ignore = "benchmark"]
+fn report_bunches() {
+    println!("| Mbit/s | RTT ms | bunches ms | bulk Mbit/s | median ms | 99 % ms |");
+    println!("|--:|--:|--:|--:|--:|--:|");
+    let row = |(rate, rtt): (f64, u32), bunches: Option<(u32, u32)>| {
+        let link = Link {
+            rate: Some(rate / 8.0 * 1e6),
+            queue: 50 * MS,
+            bunches: bunches.map(|(least, most)| (least * MS, most * MS)),
+            ..Link::clean(rtt * MS / 2)
+        };
+        let runs = [1, 2, 3, 4, 5].map(|seed| beside_bulk(link, Rate::Steady, Other::Nobody, seed));
+        let [bulk, median, worst] = [0, 1, 2].map(|i| runs.iter().map(|r| r[i]).sum::<f64>() / 5.0);
+        let each = match bunches {
+            Some((least, most)) => format!("{least} to {most}"),
+            None => "none".into(),
+        };
+        format!("| {rate} | {rtt} | {each} | {bulk:.1} | {median:.1} | {worst:.1} |")
+    };
+    std::thread::scope(|s| {
+        let mut threads = vec![];
+        for line in [
+            (5.0, 50),
+            (20.0, 20),
+            (20.0, 50),
+            (20.0, 150),
+            (100.0, 20),
+            (100.0, 50),
+        ] {
+            for bunches in [None, Some((2, 6)), Some((5, 25)), Some((10, 50))] {
+                threads.push(s.spawn(move || row(line, bunches)));
+            }
+        }
+        for t in threads {
+            println!("{}", t.join().unwrap());
+        }
+    });
+}
+
 /// A transfer alone on a line whose rate goes through `parts` of the usual one, each for
 /// `every` ms: how much of what the line could carry arrived, in percent.
 fn over_changes(link: Link, parts: &[f64], every: u32, seed: u64) -> f64 {

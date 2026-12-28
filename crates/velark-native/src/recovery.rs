@@ -29,6 +29,8 @@ const PROBE_SLOTS: usize = 16;
 /// Without observed reordering, this many later packets prove a loss at once.
 const REORDER: u64 = 3;
 const GRANULARITY: Duration = Duration::from_millis(1);
+/// Longer than this is no way of letting packets through but an outage.
+const MOST_HELD: Duration = Duration::from_millis(100);
 const INITIAL_RTT: Duration = Duration::from_millis(100);
 /// Receivers hold an acknowledgement at most this long.
 pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(5);
@@ -349,6 +351,55 @@ struct Drain {
     again: bool,
 }
 
+/// How long the line holds packets back to let them through together, as Wi-Fi and mobile
+/// networks do. Seen from packets whose acknowledgements came together.
+struct Bunches {
+    /// On average.
+    held: Duration,
+    /// How many of them that average has seen, up to 16.
+    seen: u32,
+    /// Of the bunch that is coming in: when its first and last packet were sent, the longest
+    /// time between two of them, and when the first and last acknowledgement came.
+    sent: (Instant, Instant),
+    gap: Duration,
+    came: (Instant, Instant),
+}
+impl Bunches {
+    fn new(now: Instant) -> Self {
+        Self {
+            held: Duration::ZERO,
+            seen: 0,
+            sent: (now, now),
+            gap: Duration::ZERO,
+            came: (now, now),
+        }
+    }
+    /// A packet that was sent at `sent` was acknowledged, and no later one before it.
+    #[inline(always)]
+    fn add(&mut self, now: Instant, sent: Instant) {
+        let since = |t: Instant| now.saturating_duration_since(t);
+        if since(self.came.1) >= GRANULARITY || since(self.came.0) >= 2 * GRANULARITY {
+            self.end();
+            (self.sent, self.gap, self.came) = ((sent, sent), Duration::ZERO, (now, now));
+        }
+        self.gap = self.gap.max(sent.saturating_duration_since(self.sent.1));
+        (self.sent.1, self.came.1) = (sent, now);
+    }
+    /// Those sent over a longer time than they came in had to wait for each other. A queue
+    /// lets one after the other through. It only closes a gap between two bursts of ours, so
+    /// the longest one does not count.
+    fn end(&mut self) {
+        let over = |(from, to): (Instant, Instant)| to.saturating_duration_since(from);
+        let mut held = over(self.sent).saturating_sub(self.gap + over(self.came));
+        if held <= MAX_ACK_DELAY {
+            // That may be the wait for an acknowledgement.
+            held = Duration::ZERO;
+        }
+        self.seen = (self.seen + 1).min(16);
+        self.held = (self.held * (self.seen - 1) + held.min(MOST_HELD)) / self.seen;
+    }
+}
+
 /// Growth while somebody else fills the queue: CUBIC of RFC 9438, as most senders use it.
 /// Soon back to where it was, careful there, and then faster and faster.
 #[derive(Clone, Copy)]
@@ -434,6 +485,7 @@ pub(crate) struct Recovery {
     /// Extra time that reordered packets have needed.
     reorder: Duration,
     reordered_at: Instant,
+    bunches: Bunches,
 
     window: u64,
     /// Growth too small for a whole byte so far, in the units of `grow`.
@@ -528,6 +580,7 @@ impl Recovery {
             delivered: INITIAL_RTT,
             reorder: Duration::ZERO,
             reordered_at: now,
+            bunches: Bunches::new(now),
             window: INITIAL_WINDOW,
             unspent: 0,
             threshold: u64::MAX,
@@ -789,6 +842,9 @@ impl Recovery {
                 self.lost -= 1;
                 late = true;
             }
+            if limited && !p.lazy && already.is_none_or(|a| p.pn > a) {
+                self.bunches.add(now, p.at);
+            }
             if already.is_some_and(|a| p.pn < a) {
                 // A later packet was acknowledged first, so the path reorders.
                 let took = now.saturating_duration_since(p.at);
@@ -907,7 +963,8 @@ impl Recovery {
     fn follow_a_slower_line(&mut self, now: Instant, next_pn: u64) {
         let (since, bytes) = self.lately;
         let took = now.saturating_duration_since(since);
-        let quick = self.quick(now);
+        // Where packets come in bunches, the delay always goes up and down.
+        let quick = self.quick(now) && self.bunches.held <= MAX_ACK_DELAY;
         let every = if quick { GLANCE } else { COLLAPSE };
         if took < every || bytes < 8 * MTU {
             return;
@@ -932,7 +989,7 @@ impl Recovery {
         };
         let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
         if self.samples < 8
-            || least <= self.min_rtt.0 + self.reorder + queue
+            || least <= self.min_rtt.0 + self.bunches.held + self.reorder + queue
             || !slower
             || holds as f64 * factor > self.window as f64
             || self.contended(now)
@@ -965,17 +1022,34 @@ impl Recovery {
     }
     /// What the path holds at this rate, with so much of a queue.
     fn holds(&self, rate: f64, spare: Duration) -> u64 {
-        (rate * (self.min_rtt.0 + spare).as_secs_f64()) as u64
+        (rate * (self.min_rtt.0 + self.bunches.held + spare).as_secs_f64()) as u64
+    }
+
+    /// How much of a round trip a queue took. The least one ever seen met an opening of the
+    /// line right away, and most do not.
+    fn queue(&self, rtt: Duration) -> Duration {
+        rtt.saturating_sub(self.min_rtt.0 + self.bunches.held)
     }
 
     fn look_for_room(&mut self, round_rtt: Duration) {
-        let queue = round_rtt.saturating_sub(self.min_rtt.0);
+        let queue = self.queue(round_rtt);
         self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.reorder / 2;
         let full = self.round_peak * 4 >= self.window * 3;
         if self.deep && full && queue <= QUEUE_EVIDENCE && self.drain.is_none() {
             self.empty += 1;
         } else {
             self.empty = 0;
+        }
+        // It was the line that held packets back, and not a queue, that ended slow start. One
+        // odd bunch does not show that.
+        let known = self.bunches.seen >= 8 && self.bunches.held > MAX_ACK_DELAY;
+        if known
+            && !self.deep
+            && queue.is_zero()
+            && self.drain.is_none()
+            && self.slowed.take().is_some()
+        {
+            self.threshold = u64::MAX;
         }
     }
 
@@ -1023,7 +1097,7 @@ impl Recovery {
         if recent == Duration::MAX {
             return Duration::ZERO;
         }
-        recent.saturating_sub(self.min_rtt.0)
+        self.queue(recent)
     }
 
     /// A message overtook less important data. It cannot overtake what is in the network, so
@@ -1064,7 +1138,7 @@ impl Recovery {
 
     fn grow(&mut self, now: Instant, bytes: u64) {
         let least = self.recent.iter().min().copied().unwrap_or_default();
-        let queue = least.saturating_sub(self.min_rtt.0);
+        let queue = self.queue(least);
         // Few packets show the jitter rather than the queue. More of them also see the least
         // delay, and with this allowance they would fill the queue.
         let noise = match self.window < 2 * MIN_WINDOW {
@@ -1249,7 +1323,8 @@ impl Recovery {
             if d.rounds < 3 {
                 return;
             }
-            let (d, queue) = (*d, d.floor.saturating_sub(self.min_rtt.0));
+            let d = *d;
+            let queue = self.queue(d.floor);
             self.drain = None;
             if d.refresh {
                 self.min_rtt = (d.floor, now);
@@ -1300,7 +1375,7 @@ impl Recovery {
             }
             return;
         }
-        let queue = round_rtt.saturating_sub(self.min_rtt.0);
+        let queue = self.queue(round_rtt);
         let refresh = now.saturating_duration_since(self.min_rtt.1) >= MIN_RTT_WINDOW;
         if refresh && queue <= QUEUE_EVIDENCE {
             // The path itself changed a little. No need to look closer.
@@ -1316,7 +1391,8 @@ impl Recovery {
                     .cubic
                     .is_some_and(|c| queue > c.level + DELAY_TARGET * 2))
         {
-            let share = (self.min_rtt.0 + QUEUE_EVIDENCE).as_secs_f64() / round_rtt.as_secs_f64();
+            let share = (self.min_rtt.0 + self.bunches.held + QUEUE_EVIDENCE).as_secs_f64()
+                / round_rtt.as_secs_f64();
             (used as f64 * share.max(0.4)) as u64
         } else {
             return;

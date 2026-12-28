@@ -44,6 +44,9 @@ pub struct Link {
     pub delay: Duration,
     /// Extra delay, uniform per packet, so packets overtake each other.
     pub jitter: Duration,
+    /// Packets wait for the next opening and then arrive together, as on Wi-Fi and mobile
+    /// networks. The least and the longest time between two of them.
+    pub bunches: Option<(Duration, Duration)>,
     pub loss: Loss,
     pub duplicate: f64,
     /// Bytes per second in each direction, with a drop-tail queue.
@@ -57,6 +60,7 @@ impl Link {
         Self {
             delay,
             jitter: Duration::ZERO,
+            bunches: None,
             loss: Loss::Random(0.0),
             duplicate: 0.0,
             rate: None,
@@ -100,6 +104,8 @@ pub struct Net {
     pub outages: [Vec<(Instant, Instant)>; 2],
     /// Only for these, so that they do not depend on what is sent.
     fates: [Rng; 2],
+    /// When the line last let packets through, in each direction.
+    openings: [Instant; 2],
     pub worst_queue: Duration,
     pub packets: Vec<u64>,
     pub bytes: Vec<u64>,
@@ -125,6 +131,7 @@ impl Net {
             outages: Default::default(),
             fates: [1, 2]
                 .map(|way| Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(way) | 1)),
+            openings: [now; 2],
             worst_queue: Duration::ZERO,
             packets: vec![],
             bytes: vec![],
@@ -247,7 +254,15 @@ impl Net {
                 0 => 0,
                 j => self.rng.next() % j,
             };
-            let at = leave + self.link.delay + Duration::from_nanos(jitter);
+            let mut at = leave + self.link.delay + Duration::from_nanos(jitter);
+            if let Some((least, most)) = self.link.bunches {
+                while self.openings[way] < at {
+                    let part = self.fates[way].unit();
+                    self.openings[way] +=
+                        least + Duration::from_secs_f64((most - least).as_secs_f64() * part);
+                }
+                at = self.openings[way];
+            }
             self.order += 1;
             self.flying
                 .insert((at, self.order), (from ^ 1, packet.clone()));

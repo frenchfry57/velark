@@ -25,6 +25,7 @@ fn every_mode_keeps_its_promise_on_a_terrible_link() {
             mtu: MAX_DATAGRAM,
             delay: 20 * MS,
             jitter: 30 * MS,
+            bunches: None,
             loss: Loss::Random(20.0),
             duplicate: 10.0,
             rate: None,
