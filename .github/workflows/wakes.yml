@@ -5,14 +5,19 @@ on:
 permissions:
   contents: read
 env:
+  # main with all of 292 to 324, and this on top of it
   BASE: origin/bench/wakes-base
   NEW: origin/kit/fewer-wakes
+  NEW_C: origin/c/fewer-wakes
 jobs:
-  count:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  speed:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    name: speed ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -20,17 +25,79 @@ jobs:
           fetch-depth: 0
       - run: |
           set -o pipefail; rustup toolchain install stable --profile minimal
-          sudo apt-get update -q >/dev/null; sudo apt-get install -yq valgrind >/dev/null
-          cp bench/prepare.sh ..
+          cp bench/prepare.sh bench/speed.c ..
           for v in base=$BASE new=$NEW; do
             bash ../prepare.sh ${v#*=}
-            sed -i -e 's/^const WAYS: .*/const WAYS: [Way; 1] = [Way::One];/' -e 's/^const MEMBERS: .*/const MEMBERS: [usize; 1] = [10];/' crates/velark-kit/examples/latency.rs
-            cargo +stable build --release -p velark-kit --example latency 2>&1 | grep -E '^error|Finished' -A12
-            cp target/release/examples/latency ../one-${v%%=*}
+            cargo +stable build --release -p velark-kit --example latency --example load 2>&1 | grep -E '^error|Finished' -A12
+            for e in latency load; do cp target/release/examples/$e ../$e-${v%%=*}; done
           done
-          cd ..
-          for v in base new; do
-            valgrind --tool=callgrind --separate-threads=yes --cache-sim=yes --callgrind-out-file=cg.$v ./one-$v 24000 members 2>&1 | tail -n 14
-            for f in cg.$v-01 cg.$v-02; do echo "## $v $f"; callgrind_annotate --threshold=85 $f | cut -c1-260 | head -60; done
-            echo "## $v memcpy"; callgrind_annotate --tree=caller --inclusive=yes --threshold=100 cg.$v-01 | grep -E '^ *[0-9,]+ .* [*<] ' | grep -B12 -E '[*] .*memcpy' | tail -40 | cut -c1-300 || true
+          for v in base=$BASE new=$NEW_C; do
+            git checkout -qf --detach ${v#*=}
+            cargo +stable build --release -p velark-c --features kit 2>&1 | grep -E '^error|Finished' -A12
+            cc -O2 -Icrates/velark-c/include ../speed.c target/release/libvelark_c.a -lpthread -ldl -lm -o ../c-${v%%=*}
           done
+      - name: measure
+        run: |
+          lscpu | grep 'Model name'; nproc; uname -r
+          for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v latency"; ../latency-$v 20000; done; done
+          for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v c"; ../c-$v; done; done
+          for i in 6 7 8 9 10; do for v in base new; do echo "## $i $v latency"; ../latency-$v 20000 members; done; done
+          for i in 1 2; do for v in base new; do echo "## $i $v load"; ../load-$v 8 64 256; done; done
+  phone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          set -o pipefail; rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          B=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$B/aarch64-linux-android24-clang
+          cp bench/prepare.sh bench/speed.c ..; mkdir ../out
+          for v in base=$BASE new=$NEW; do
+            bash ../prepare.sh ${v#*=}
+            cargo +stable build --release --target aarch64-linux-android -p velark-kit --example latency --example load
+            for e in latency load; do cp target/aarch64-linux-android/release/examples/$e ../out/$e-${v%%=*}; done
+          done
+          for v in base=$BASE new=$NEW_C; do
+            git checkout -qf --detach ${v#*=}
+            cargo +stable build --release --target aarch64-linux-android -p velark-c --features kit
+            $B/aarch64-linux-android24-clang -O2 -s -Icrates/velark-c/include ../speed.c target/aarch64-linux-android/release/libvelark_c.a -ldl -lm -o ../out/c-${v%%=*}
+          done
+          mv ../out .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone
+          path: out
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        ref: [kit/fewer-wakes, c/fewer-wakes]
+    name: tests ${{ matrix.os }} ${{ matrix.ref }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - shell: bash
+        env:
+          REF: ${{ matrix.ref }}
+          P: ${{ matrix.ref == 'c/fewer-wakes' && '-p velark-c' || '-p velark-native -p velark-kit' }}
+        run: |
+          git checkout -qf --detach origin/$REF
+          set -o pipefail; rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          cargo +stable test $P --all-features --no-fail-fast
+          cargo +stable test --release $P --all-features --no-fail-fast
+      - if: matrix.os == 'ubuntu-latest' && !cancelled()
+        run: |
+          cargo +stable fmt --all --check
+          cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
+          RUSTDOCFLAGS='-D warnings' cargo +stable doc --workspace --no-deps --all-features
