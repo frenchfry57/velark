@@ -19,6 +19,7 @@ use crate::{
     event::Event,
     handle::{Back, Handle, Room, number},
     hello::{Agreed, Limits, wire},
+    hub::Parts,
     part::{MemberId, Membership, Out, Part, PeerId, Role, RoomId, Violation},
     wire::{Channel, Reader},
 };
@@ -99,6 +100,8 @@ pub enum RoomError {
     TooLarge,
     /// The room is full, or the peer is in too many rooms.
     Full,
+    /// The name is empty or longer than 64 bytes.
+    BadName,
     /// Only the server, or only a client, can do this.
     WrongRole,
     /// The node has stopped.
@@ -169,10 +172,10 @@ impl JoinRequest {
         }
     }
 
-    /// Let the peer in. Creates the room if it is the first, and the room ends when the last
-    /// one leaves, together with its state. So compare `Room::number` with that of the room
-    /// before to know when to set the state anew. `Gone` if the request was answered before, or
-    /// the peer has left or has asked again and got in.
+    /// Let the peer in. Creates the room if there is none of this name. Such a room ends when
+    /// the last one leaves, together with its state, and the next has another
+    /// [`Room::number`]. One from [`Node::open_room`](crate::Node::open_room) stays. `Gone` if the
+    /// request was answered before, or the peer has left or has asked again and got in.
     pub async fn accept(&self) -> Result<Room, RoomError> {
         Ok(self.admit().await?.0)
     }
@@ -316,12 +319,51 @@ fn check(name: &str, ticket: &[u8]) -> Result<(), JoinError> {
     Ok(())
 }
 
+/// See `Node::open_room`.
+pub(crate) fn open(
+    handle: Handle,
+    name: &str,
+) -> impl Future<Output = Result<Room, RoomError>> + Send + 'static + use<> {
+    let good = check(name, b"").is_ok().then(|| name.to_owned());
+    async move {
+        let name = good.ok_or(RoomError::BadName)?;
+        let opened = handle.with(move |parts, _, _| parts.open_room(&name));
+        let (id, era) = opened.await.map_err(|_| RoomError::Closed)??;
+        let handle = handle.at(era);
+        Ok(Room { id, handle })
+    }
+}
+
+// The other parts keep something for a room too, and must do so for just as long.
+impl Parts {
+    pub(crate) fn open_room(&mut self, name: &str) -> Result<(RoomId, u32), RoomError> {
+        let id = self.rooms.keep(name)?;
+        self.state.keep(id, true);
+        self.streams.keep(id, true);
+        Ok((id, self.rooms.era(id)))
+    }
+    pub(crate) fn close_room(
+        &mut self,
+        id: RoomId,
+        code: u8,
+        out: &mut Out,
+    ) -> Result<(), RoomError> {
+        self.rooms.close(id, code, out)?;
+        // If there are members, it ends for these when they hear that the last one is out.
+        self.state.keep(id, false);
+        self.streams.keep(id, false);
+        Ok(())
+    }
+}
+
 // ---- what the application does with a room ----
 
-/// Rooms are the same if their ids are. The handle does not count.
+/// The same room of a server, or on a client the same membership. A room that got the id of one
+/// that has ended is another one, and so is a room that was joined again. Do not compare rooms
+/// of two nodes.
 impl PartialEq for Room {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.number() == other.number()
     }
 }
 impl Eq for Room {}
@@ -403,6 +445,17 @@ impl Room {
         self.run(move |rooms, id, out| rooms.kick(id, member, code, out))
             .await
     }
+    /// Server only: put all members out, tell them `code`, and end the room with its state.
+    pub async fn close(&self, code: u8) -> Result<(), RoomError> {
+        let (id, era) = (self.id, self.handle.era());
+        let done = self.handle.with(move |parts, _, out| {
+            if parts.rooms.stale(id, era) {
+                return Err(RoomError::Gone);
+            }
+            parts.close_room(id, code, out)
+        });
+        done.await.map_err(|_| RoomError::Closed)?
+    }
     /// Who is in the room, in order, ourselves included. On a client this can be ahead of
     /// the `MemberJoined` and `MemberLeft` that still wait.
     pub async fn members(&self) -> Result<Vec<MemberId>, RoomError> {
@@ -439,6 +492,8 @@ struct ServerRoom {
     /// Never goes down, so no member id is used twice.
     next_member: u32,
     members: BTreeMap<MemberId, PeerId>,
+    /// Our application made it, so it stays without members. No client can cause this.
+    kept: bool,
 }
 
 #[derive(Default)]
@@ -664,6 +719,7 @@ impl Rooms {
             generation: 0,
             next_member: 1,
             members: BTreeMap::new(),
+            kept: false,
         };
         self.server.rooms.insert(id, room);
     }
@@ -867,6 +923,7 @@ impl Rooms {
             generation: server.generations,
             next_member: 1,
             members: BTreeMap::new(),
+            kept: false,
         };
         server.rooms.insert(RoomId(id), room);
         server.names.insert(name.to_owned(), RoomId(id));
@@ -947,10 +1004,35 @@ impl Rooms {
             member,
             peer: Some(peer),
         });
-        if room.members.is_empty() {
+        if room.members.is_empty() && !room.kept {
             self.server.names.remove(&room.name);
             self.server.rooms.remove(&id);
         }
+    }
+
+    /// The room of this name, which stays from now on until `close`.
+    fn keep(&mut self, name: &str) -> Result<RoomId, RoomError> {
+        self.only(Role::Server)?;
+        let id = self.open(name).ok_or(RoomError::Full)?;
+        if let Some(room) = self.server.rooms.get_mut(&id) {
+            room.kept = true;
+        }
+        Ok(id)
+    }
+
+    fn close(&mut self, id: RoomId, code: u8, out: &mut Out) -> Result<(), RoomError> {
+        self.only(Role::Server)?;
+        let room = self.server.rooms.get_mut(&id).ok_or(RoomError::Gone)?;
+        room.kept = false;
+        if room.members.is_empty() {
+            self.server.names.remove(&room.name);
+            self.server.rooms.remove(&id);
+            return Ok(());
+        }
+        for member in self.members(id)? {
+            self.exit(id, member, Some(code), out);
+        }
+        Ok(())
     }
 
     fn kick(
@@ -2697,6 +2779,7 @@ mod tests {
         });
         let new = new.unwrap();
         assert_eq!(old.id(), new.id(), "the id was not used again");
+        assert_ne!(old, new, "one room is not the other");
 
         let member = MemberId(1);
         assert_eq!(old.send(b"meant for a").await, Err(RoomError::Gone));
@@ -2718,6 +2801,198 @@ mod tests {
         // The new room is untouched and works.
         assert!(new.me().await.is_ok());
         new.send(b"meant for secret").await.unwrap();
+    }
+
+    // ---- rooms that stay ----
+
+    fn parts<T>(w: &mut World, f: impl FnOnce(&mut Parts, &mut Out) -> T) -> T {
+        let now = w.now;
+        w.nodes[0].hub.with(now, |p, _, out| f(p, out))
+    }
+
+    /// One member comes and goes while the values change, also while nobody is there.
+    #[test]
+    fn a_kept_room_and_its_state_stay_without_members() {
+        type Values = BTreeMap<u32, Vec<u8>>;
+        const KEYS: u32 = 40;
+        for seed in crate::sim::seeds(14) {
+            let mut w = world(seed, 1, Link::bad(20));
+            let (id, era) = parts(&mut w, |p, _| p.open_room("a")).unwrap();
+            // What is for all, and what each member was given alone.
+            let (mut all, mut alone) = (Values::new(), vec![]);
+            let mut change = |w: &mut World, round: u32| {
+                for n in 0..12 {
+                    let key = (round * 7 + n * 5 + seed as u32) % KEYS;
+                    if n % 3 == 2 {
+                        parts(w, |p, _| p.state.remove(id, key)).unwrap();
+                        all.remove(&key);
+                    } else {
+                        let value = vec![round as u8; 1 + 90 * n as usize];
+                        parts(w, |p, _| p.state.set(id, key, &value)).unwrap();
+                        all.insert(key, value);
+                    }
+                }
+                all.clone()
+            };
+            let mut last = MemberId(0);
+            for round in 0..6 {
+                // Nobody is there.
+                change(&mut w, 10 * round);
+                w.run(Duration::from_millis(200), |_| false);
+                assert_eq!(parts(&mut w, |p, _| p.rooms.members(id)), Ok(vec![]));
+                w.nodes[1].events.clear();
+                let (same, me) = enter(&mut w, 1, "a");
+                assert_eq!((same, parts(&mut w, |p, _| p.rooms.era(id))), (id, era));
+                assert!(me > last, "{me:?} was used before");
+                last = me;
+                // What was only for those before does not turn up for this one.
+                let own = (KEYS + round, vec![round as u8; 9]);
+                parts(&mut w, |p, _| p.state.set_for(id, own.0, &own.1, &[me])).unwrap();
+                alone.push(own.clone());
+                let mut right = change(&mut w, 10 * round + 5);
+                right.insert(own.0, own.1);
+                let mut seen = Values::new();
+                w.run(LONG, |w| {
+                    for event in std::mem::take(&mut w.nodes[1].events) {
+                        if let Event::State { key, value, .. } = event {
+                            assert!(key <= KEYS + round, "seed {seed}: {key}");
+                            assert!(key < KEYS || key == KEYS + round, "seed {seed}: {key}");
+                            match value {
+                                Some(value) => seen.insert(key, value),
+                                None => seen.remove(&key),
+                            };
+                        }
+                    }
+                    seen == right
+                });
+                assert_eq!(seen, right, "seed {seed}, round {round}");
+                with(&mut w, 1, |r, out| r.leave(id, None, out)).unwrap();
+                w.run(LONG, |w| {
+                    w.nodes[0]
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, Event::MemberLeft { .. }))
+                });
+                w.nodes[0].events.clear();
+            }
+            // They still count against the limit of the room, until the server removes them.
+            for (key, value) in alone {
+                let kept = parts(&mut w, |p, _| p.state.get(id, key).map(<[u8]>::to_vec));
+                assert_eq!(kept, Some(value));
+            }
+            parts(&mut w, |p, out| p.close_room(id, 0, out)).unwrap();
+            assert!(parts(&mut w, |p, _| p.state.get(id, KEYS).is_none()));
+            check_moves(&mut w, 0);
+        }
+    }
+
+    #[test]
+    fn a_kept_room_ends_only_when_the_server_says_so() {
+        let mut w = world(5, 2, Link::good());
+        // One that a join made is kept from now on, and asking twice changes nothing.
+        let (id, _) = enter(&mut w, 1, "a");
+        let (same, era) = parts(&mut w, |p, _| p.open_room("a")).unwrap();
+        assert_eq!(same, id);
+        assert_eq!(parts(&mut w, |p, _| p.open_room("a")), Ok((id, era)));
+        let (b, _) = enter(&mut w, 2, "a");
+        assert_eq!(b, id);
+        parts(&mut w, |p, _| p.state.set(id, 1, b"x")).unwrap();
+        (0..3).for_each(|i| {
+            events(&mut w, i);
+        });
+        parts(&mut w, |p, out| p.close_room(id, 9, out)).unwrap();
+        settle(&mut w);
+        for client in 1..=2 {
+            let told = events(&mut w, client);
+            let removed = |e: &&Event| matches!(e, Event::Removed { code: 9, .. });
+            assert_eq!(told.iter().filter(removed).count(), 1, "{told:?}");
+        }
+        assert!(parts(&mut w, |p, _| p.rooms.stale(id, era)));
+        let again = parts(&mut w, |p, out| p.close_room(id, 9, out));
+        assert_eq!(again, Err(RoomError::Gone));
+        // The next one of this name is another, without values, and ends as any other.
+        let (next, _) = enter(&mut w, 1, "a");
+        let newer = parts(&mut w, |p, _| p.rooms.era(next));
+        assert_ne!((next, newer), (id, era));
+        assert!(parts(&mut w, |p, _| p.state.get(next, 1).is_none()));
+        with(&mut w, 1, |r, out| r.leave(next, None, out)).unwrap();
+        settle(&mut w);
+        assert!(parts(&mut w, |p, _| p.rooms.stale(next, newer)));
+        // Without members it is gone at once.
+        let (empty, _) = parts(&mut w, |p, _| p.open_room("b")).unwrap();
+        parts(&mut w, |p, out| p.close_room(empty, 0, out)).unwrap();
+        let left = parts(&mut w, |p, _| {
+            p.rooms.server.rooms.len() + p.rooms.server.names.len()
+        });
+        assert_eq!(left, 0);
+        // A client has no say in this.
+        let now = w.now;
+        let asked = w.nodes[1].hub.with(now, |p, _, _| p.open_room("c"));
+        assert_eq!(asked, Err(RoomError::WrongRole));
+        check_moves(&mut w, 0);
+    }
+
+    #[test]
+    fn a_server_goes_on_hearing_and_speaking_in_a_kept_room() {
+        let mut w = world(6, 1, Link::good());
+        let (id, _) = parts(&mut w, |p, _| p.open_room("a")).unwrap();
+        let now = w.now;
+        let data = StreamKind::Data;
+        parts(&mut w, |p, out| {
+            p.streams.hear(id, data, crate::Hear::Alone).unwrap();
+            p.streams.start(now, id, None, data, out).unwrap()
+        });
+        for _ in 0..3 {
+            let (_, me) = enter(&mut w, 1, "a");
+            let theirs = events(&mut w, 1);
+            let ours = |e: &&Event| matches!(e, Event::StreamOpened { from, .. } if *from == MemberId::SERVER);
+            assert_eq!(theirs.iter().filter(ours).count(), 1);
+            let now = w.now;
+            let client = &mut w.nodes[1].hub;
+            client.with(now, |p, now, out| {
+                let (slot, _, over, _) = p.streams.start(now, id, None, data, out).unwrap();
+                p.streams.push(now, slot, &over, (1, 0, None), b"x", out);
+            });
+            settle(&mut w);
+            let heard = |e: &&Event| matches!(e, Event::Stream { from, .. } if *from == me);
+            assert_eq!(events(&mut w, 0).iter().filter(heard).count(), 1);
+            with(&mut w, 1, |r, out| r.leave(id, None, out)).unwrap();
+            settle(&mut w);
+        }
+        parts(&mut w, |p, out| p.close_room(id, 0, out)).unwrap();
+        let heard = parts(&mut w, |p, _| p.streams.hear(id, data, crate::Hear::Too));
+        assert_eq!(heard, Err(StreamError::NotInRoom));
+    }
+
+    #[tokio::test]
+    async fn an_application_keeps_a_room() {
+        let [server_id, client_id] = [(); 2].map(|()| Identity::generate().unwrap());
+        let (key, local) = (server_id.public(), "127.0.0.1:0".parse().unwrap());
+        let listen = Node::listen(local, server_id, [], Limits::anyone(4));
+        let mut server = soon(listen).await.unwrap();
+        for bad in ["", &"x".repeat(65)] {
+            assert_eq!(server.open_room(bad).await, Err(RoomError::BadName));
+        }
+        let room = server.open_room("a").await.unwrap();
+        room.set(1, b"before").await.unwrap();
+        let connect = Node::connect(server.local_addr(), key, client_id, Limits::default());
+        let client = soon(connect).await.unwrap();
+        assert_eq!(client.open_room("b").await, Err(RoomError::WrongRole));
+        for _ in 0..2 {
+            let (mine, theirs) = tokio::join!(soon(client.join("a", b"")), async {
+                next_join(&mut server).await.accept().await.unwrap()
+            });
+            assert_eq!(theirs, room);
+            let mine = mine.unwrap();
+            soon(async { while mine.get(1).await != Ok(Some(b"before".to_vec())) {} }).await;
+            assert_eq!(mine.close(0).await, Err(RoomError::WrongRole));
+            mine.leave().await.unwrap();
+        }
+        soon(async { while !room.members().await.unwrap().is_empty() {} }).await;
+        room.close(0).await.unwrap();
+        assert_eq!(room.close(0).await, Err(RoomError::Gone));
+        assert_eq!(room.get(1).await, Err(StateError::Gone));
+        assert_ne!(server.open_room("a").await.unwrap(), room);
     }
 
     /// A `Room` of room "a" after it has ended and "secret" has been given its id, with a
@@ -2748,6 +3023,7 @@ mod tests {
         });
         theirs.unwrap();
         assert_eq!(old.id(), new.id(), "the id was not used again");
+        assert_ne!(old, new, "one room is not the other");
         (server, clients, old, new)
     }
 

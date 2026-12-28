@@ -2,8 +2,8 @@
 use crate::{
     Failure,
     arena::{
-        COINS, GRAB, HEIGHT, Invite, MAX_CHAT, MAX_NAME, NOT_UNDERSTOOD, NOT_WELCOME, PING, ROLL,
-        ROOM, SPEED, Spot, TOO_FAR, TOO_LATE, WIDTH, clean, coin_value, player_key, player_value,
+        COINS, GRAB, HEIGHT, MAX_CHAT, MAX_NAME, NOT_UNDERSTOOD, NOT_WELCOME, PING, ROLL, ROOM,
+        SPEED, Spot, TOO_FAR, TOO_LATE, WIDTH, clean, coin_value, player_key, player_value,
     },
 };
 use std::{
@@ -13,8 +13,8 @@ use std::{
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 use velark_kit::{
-    Call, Error, Event, Hear, Identity, JoinRequest, Limits, MemberId, Node, PeerId, PipeOffer,
-    PublicKey, Room, StreamKind,
+    Call, Error, Event, Hear, Identity, Invite, JoinRequest, Limits, MemberId, Node, PeerId,
+    PipeOffer, PublicKey, Room, StreamKind,
 };
 
 /// Players at the same time. Anybody with the invite gets in, so this is the only bound.
@@ -43,17 +43,16 @@ impl Host {
         listen: SocketAddr,
         identity: Identity,
         tell: impl Fn(String) + Send + Sync + 'static,
-    ) -> Result<Self, Error> {
-        let mut limits = Limits::default();
-        // Nobody's key is known here, so everybody is a stranger, and bots share an address.
-        limits.sessions = MOST_PLAYERS;
-        limits.strangers = MOST_PLAYERS;
+    ) -> Result<Self, Failure> {
+        let mut limits = Limits::anyone(MOST_PLAYERS);
+        // Bots share an address.
         limits.strangers_per_address = MOST_PLAYERS;
         let key = identity.public();
         let node = Node::listen(listen, identity, [], limits).await?;
         let addr = node.local_addr();
+        let arena = Arena::new(node.open_room(ROOM).await?).await?;
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(serve(node, stopped, tell));
+        let task = tokio::spawn(serve(node, arena, stopped, tell));
         Ok(Self {
             invite: Invite { addr, key },
             stop,
@@ -69,10 +68,10 @@ impl Host {
 
 async fn serve(
     mut node: Node,
+    mut arena: Arena,
     mut stopped: oneshot::Receiver<()>,
     tell: impl Fn(String),
 ) -> Result<(), Error> {
-    let mut arena = Arena::default();
     loop {
         let event = tokio::select! {
             event = node.next() => event?,
@@ -86,17 +85,15 @@ async fn serve(
                     tell(format!("{name} joined"));
                 }
             }
-            Event::MemberLeft { room, member, .. } => {
-                if let Some(name) = arena.leave(&room, member).await {
+            Event::MemberLeft { member, .. } => {
+                if let Some(name) = arena.leave(member).await {
                     tell(format!("{name} left"));
                 }
             }
-            Event::Message { room, from, body } if body.len() <= MAX_CHAT * 4 => {
-                let _ = room.send_to_others(from, &body).await;
+            Event::Message { from, body, .. } if body.len() <= MAX_CHAT * 4 => {
+                let _ = arena.room.send_to_others(from, &body).await;
             }
-            Event::Stream {
-                room, from, frame, ..
-            } => arena.follow(&room, from, &frame.data),
+            Event::Stream { from, frame, .. } => arena.follow(from, &frame.data),
             Event::Call(call) => arena.answer(call).await,
             Event::Pipe(offer) => {
                 if let Some((room, name)) = arena.who(offer.peer()) {
@@ -120,16 +117,29 @@ struct Seat {
     at: Spot,
     seen: Instant,
 }
-#[derive(Default)]
 struct Arena {
-    /// Lives as long as somebody is in it. The next one starts without any state.
-    room: Option<Room>,
+    /// Stays, with the coins, when nobody is in it.
+    room: Room,
     seats: Vec<Seat>,
     coins: [(u8, u8); COINS as usize],
     /// Scores and places of players who left, by their key.
     left: HashMap<PublicKey, (u32, Spot)>,
 }
 impl Arena {
+    async fn new(room: Room) -> Result<Self, Failure> {
+        // The others get the positions as well, without waiting for us.
+        room.hear(StreamKind::Data, Hear::Too).await?;
+        let mut arena = Self {
+            room,
+            seats: vec![],
+            coins: Default::default(),
+            left: HashMap::new(),
+        };
+        for coin in 0..COINS {
+            arena.place(coin).await;
+        }
+        Ok(arena)
+    }
     async fn enter(&mut self, ask: JoinRequest) -> Option<String> {
         // The ticket is ours to give a meaning. Here it is the name.
         let name = clean(&String::from_utf8_lossy(ask.ticket()), MAX_NAME);
@@ -138,18 +148,6 @@ impl Arena {
             return None;
         }
         let (room, member) = ask.admit().await.ok()?;
-        let same = |old: &Room| old.number() == room.number();
-        if !self.room.as_ref().is_some_and(same) {
-            self.seats.drain(..).for_each(|seat| {
-                self.left.insert(seat.key, (seat.score, seat.at));
-            });
-            self.room = Some(room.clone());
-            // The others get the positions as well, without waiting for us.
-            let _ = room.hear(StreamKind::Data, Hear::Too).await;
-            for coin in 0..COINS {
-                self.place(coin).await;
-            }
-        }
         // Whoever lost the connection may be back before we have noticed the loss.
         if let Some(i) = self.seats.iter().position(|s| s.key == ask.key()) {
             let old = self.seats.swap_remove(i);
@@ -173,26 +171,20 @@ impl Arena {
         });
         Some(name)
     }
-    async fn leave(&mut self, room: &Room, member: MemberId) -> Option<String> {
-        // Ids start again in the next room, so an old one must not be mistaken.
-        self.room.as_ref().filter(|r| r.number() == room.number())?;
+    async fn leave(&mut self, member: MemberId) -> Option<String> {
         let i = self.seats.iter().position(|s| s.member == member)?;
         let seat = self.seats.swap_remove(i);
         if self.left.len() >= MOST_SCORES {
             self.left.clear();
         }
         self.left.insert(seat.key, (seat.score, seat.at));
-        let _ = room.remove(player_key(member)).await;
+        let _ = self.room.remove(player_key(member)).await;
         Some(seat.name)
     }
     /// A player says where it is. We believe that it is on the way there, as far as it can
     /// have got. So whoever is honest is soon where it says, and nobody jumps.
-    fn follow(&mut self, room: &Room, member: MemberId, place: &[u8]) {
-        let ours = self
-            .room
-            .as_ref()
-            .is_some_and(|r| r.number() == room.number());
-        let seat = self.seats.iter_mut().find(|s| ours && s.member == member);
+    fn follow(&mut self, member: MemberId, place: &[u8]) {
+        let seat = self.seats.iter_mut().find(|s| s.member == member);
         if let (Some(seat), Some(to)) = (seat, Spot::read(place)) {
             let time = seat.seen.elapsed().min(LONGEST);
             seat.at = seat.at.towards(to.inside(), FASTEST * time.as_secs_f32());
@@ -201,20 +193,19 @@ impl Arena {
     }
     fn who(&self, peer: PeerId) -> Option<(Room, String)> {
         let seat = self.seats.iter().find(|s| s.peer == peer)?;
-        Some((self.room.clone()?, seat.name.clone()))
+        Some((self.room.clone(), seat.name.clone()))
     }
 
     /// Put a coin somewhere else.
     async fn place(&mut self, coin: u32) {
-        let Some(room) = &self.room else { return };
         let place = (1 + below(WIDTH - 2), 1 + below(HEIGHT - 2));
         self.coins[coin as usize] = place;
-        let _ = room.set(coin, &coin_value(place)).await;
+        let _ = self.room.set(coin, &coin_value(place)).await;
     }
 
     async fn answer(&mut self, call: Call) {
         let seat = self.seats.iter_mut().find(|s| s.peer == call.peer());
-        let (Some(seat), Some(room)) = (seat, &self.room) else {
+        let Some(seat) = seat else {
             let _ = call.refuse(NOT_UNDERSTOOD).await;
             return;
         };
@@ -228,7 +219,7 @@ impl Arena {
                 } else {
                     seat.score += 1;
                     let value = player_value(&seat.name, seat.score);
-                    let _ = room.set(player_key(seat.member), &value).await;
+                    let _ = self.room.set(player_key(seat.member), &value).await;
                     self.place(coin.into()).await;
                     call.answer(&[]).await
                 }
@@ -236,7 +227,7 @@ impl Arena {
             (ROLL, _) => {
                 let number = 1 + below(6);
                 let line = format!("{} rolled a {number}", seat.name);
-                let _ = room.send(line.as_bytes()).await;
+                let _ = self.room.send(line.as_bytes()).await;
                 call.answer(&[number]).await
             }
             (PING, _) => call.answer(&[]).await,

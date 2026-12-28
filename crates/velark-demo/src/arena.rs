@@ -1,6 +1,6 @@
 //! What host and players agree on: the arena, and what their messages look like.
-use std::{fmt, net::SocketAddr, str::FromStr};
-use velark_kit::{MemberId, PublicKey, key_from_text, key_to_text};
+
+use velark_kit::MemberId;
 
 /// The only room of the server.
 pub const ROOM: &str = "arena";
@@ -125,28 +125,6 @@ pub fn clean(text: &str, most: usize) -> String {
     visible.take(most).collect::<String>().trim().to_owned()
 }
 
-/// Where the server is and how to recognise it, in one word: `192.0.2.1:7777/<64 digits>`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Invite {
-    pub addr: SocketAddr,
-    pub key: PublicKey,
-}
-impl fmt::Display for Invite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, key_to_text(&self.key))
-    }
-}
-impl FromStr for Invite {
-    type Err = &'static str;
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (addr, key) = text.trim().split_once('/').ok_or("no / in the line")?;
-        Ok(Self {
-            addr: addr.parse().map_err(|_| "bad address in the line")?,
-            key: key_from_text(key).ok_or("the key after the / has 64 hex digits")?,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,13 +151,6 @@ mod tests {
         let read = Spot::read(&corner.write()).unwrap();
         assert!((corner.x - read.x).abs() < 0.01 && read.y == 27.5);
         assert_eq!(Spot::read(b"abc"), None);
-
-        for addr in ["127.0.0.1:7777", "[::1]:7777"] {
-            let addr = addr.parse().unwrap();
-            let invite = Invite { addr, key: [9; 32] };
-            assert_eq!(invite.to_string().parse(), Ok(invite));
-        }
-        assert!("127.0.0.1:7777".parse::<Invite>().is_err());
     }
 
     #[test]

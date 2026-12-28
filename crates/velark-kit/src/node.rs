@@ -9,7 +9,7 @@ use crate::{
     hub::{Action, Hub},
     part::{PeerId, Role, RoomId},
     pipes::{self, PipeError, PipeWriter},
-    rooms::JoinError,
+    rooms::{JoinError, RoomError},
     wire::{Channel, MESSAGES_WAITING, Reader, channels, session_waiting},
 };
 use std::{
@@ -554,6 +554,17 @@ impl Node {
             id: RoomId(number as u16),
             handle: self.handle.at(era),
         }
+    }
+
+    /// Server only: the room of this name, which is made if there is none and from now on stays
+    /// when its last member leaves, together with its state. [`Room::close`] ends it. Members
+    /// still have to ask, see [`Event::JoinRequest`].
+    /// The future does not borrow the node.
+    pub fn open_room(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Room, RoomError>> + Send + 'static + use<> {
+        crate::rooms::open(self.handle.clone(), name)
     }
 
     /// Client only: ask to join the room of this name. Returns once the application of the
@@ -1274,7 +1285,7 @@ fn hear(hub: &mut Hub, last_end: &mut Option<Reason>, event: Engine<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FrameKind, JoinRequest, Quality, StreamKind, rooms::RoomError, state::StateError};
+    use crate::{FrameKind, JoinRequest, Quality, StreamKind, state::StateError};
 
     #[track_caller]
     fn soon<T>(f: impl Future<Output = T>) -> impl Future<Output = T> {

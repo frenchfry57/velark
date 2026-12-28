@@ -1,8 +1,11 @@
 //! Keys as text, and a key that outlives the program.
 use std::{
+    fmt,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
+    net::SocketAddr,
     path::Path,
+    str::FromStr,
     time::Duration,
 };
 use velark_native::{Identity, PublicKey};
@@ -22,6 +25,54 @@ pub fn key_from_text(text: &str) -> Option<PublicKey> {
         *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
     }
     Some(key)
+}
+
+/// Where a server is and how to recognise it, in one word: `192.0.2.7:7000/5d1c...`, with the
+/// 64 digits of `key_to_text` after the `/`. To hand to somebody in a chat or on the command
+/// line, who reads it with `parse`.
+///
+/// It is no secret and admits nobody by itself. `Node::local_addr` is only the right address if
+/// others reach the server there, so not for a server that listens on `0.0.0.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Invite {
+    /// What clients give to `Node::connect`.
+    pub addr: SocketAddr,
+    /// The public key of the server.
+    pub key: PublicKey,
+}
+impl fmt::Display for Invite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, key_to_text(&self.key))
+    }
+}
+/// A text that is no `Invite`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BadInvite {
+    /// Before the `/` there has to be an IP address with a port. Names are not looked up.
+    Address,
+    /// After the `/` there have to be 64 hex digits.
+    Key,
+}
+impl fmt::Display for BadInvite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Address => "no address with a port before the /",
+            Self::Key => "no key of 64 hex digits after a /",
+        })
+    }
+}
+impl std::error::Error for BadInvite {}
+/// Spaces around it do not matter.
+impl FromStr for Invite {
+    type Err = BadInvite;
+    fn from_str(text: &str) -> Result<Self, BadInvite> {
+        let (addr, key) = text.trim().split_once('/').ok_or(BadInvite::Key)?;
+        Ok(Self {
+            addr: addr.parse().map_err(|_| BadInvite::Address)?,
+            key: key_from_text(key).ok_or(BadInvite::Key)?,
+        })
+    }
 }
 
 /// The identity whose private key is in this file. Makes one and stores it there if there is
@@ -103,6 +154,28 @@ mod tests {
         // The last two have 64 bytes, but not 64 digits.
         for bad in ["", &text[1..], &"+1".repeat(32), &"é".repeat(32)] {
             assert_eq!(key_from_text(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_invite_is_read_as_it_was_written() {
+        for addr in ["192.0.2.7:7000", "[2001:db8::1]:7000"] {
+            let addr = addr.parse().unwrap();
+            let invite = Invite {
+                addr,
+                key: [0xa5; 32],
+            };
+            assert_eq!(format!(" {invite}\n").parse(), Ok(invite));
+        }
+        let key = "a5".repeat(32);
+        for (bad, why) in [
+            ("".to_owned(), BadInvite::Key),
+            ("192.0.2.7:7000".to_owned(), BadInvite::Key),
+            (format!("192.0.2.7:7000/{key}a"), BadInvite::Key),
+            (format!("192.0.2.7/{key}"), BadInvite::Address),
+            (format!("example.com:7000/{key}"), BadInvite::Address),
+        ] {
+            assert_eq!(bad.parse::<Invite>(), Err(why), "{bad}");
         }
     }
 

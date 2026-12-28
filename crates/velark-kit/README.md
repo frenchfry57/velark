@@ -56,7 +56,7 @@ A server hears streams of data and has its own, see [A server that decides](#a-s
 
 Two things that are easy to miss:
 
-* **A room ends when the last member leaves, and its state with it.** The next one to join makes a new room without any values. A server that keeps them for longer sets them again when `Room::number` has changed.
+* **A room ends when the last member leaves, and its state with it.** The next one to join makes a new room without any values. If yours should stay, make it with `node.open_room(name)`, also before anybody is there: then it lasts, with its values, until `room.close(code)` or until the server stops. Nothing is stored on a disk.
 * **The application of the server does not see the frames of streams** unless it asks for them with `Room::hear`. And a frame may be missing, so what has to arrive goes with `room.send` or `node.call`.
 
 ## A server that decides
@@ -284,10 +284,29 @@ loop {
 * **To shut somebody out**, `revoke(key, code)`. All sessions with that key end at once and hear `code`, so their clients do not dial again. `disconnect` only ends one session, and its owner may come back.
 * **To replace a key**, for example of a lost device: `allow` the new one, let the client connect with it, then `revoke` the old one. Nobody else notices.
 * The node keeps no list on disk. Give the next `listen` the keys that are still good.
+* **To let anybody in**, give `listen` no keys and `Limits::anyone(100)`, for up to 100 sessions at the same time, 8 from one address. Everybody still has a key, and you still decide who enters a room. But whoever is unwelcome can come back with a new key, and nothing but these limits holds back a crowd.
 * With `Limits::strangers` above 0 a revoked key can return as a stranger. Look at the key in `Event::Connected` there.
 * The key of the server itself cannot change while it runs, and clients accept only the one that they know. Tell them the new one beforehand, and start a node with it.
 
 `tests/keys.rs` does the first two with a room under traffic.
+
+Clients need the address of the server and its public key. `Invite` puts both in one line to hand to somebody, such as `192.0.2.7:7000/5d1c...`:
+
+```rust,no_run
+use velark_kit::{Identity, Invite, Limits, Node};
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let (addr, server) = ("192.0.2.7:7000".parse()?, Identity::generate()?);
+let line = Invite { addr, key: server.public() }.to_string();
+let host = Node::listen(addr, server, [], Limits::anyone(100)).await?;
+
+// Somewhere else, with the line:
+let invite: Invite = line.parse()?;
+let me = Identity::generate()?;
+let guest = Node::connect(invite.addr, invite.key, me, Limits::default()).await?;
+# Ok(())
+# }
+```
 
 ## What to expect
 

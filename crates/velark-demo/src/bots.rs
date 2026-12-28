@@ -1,7 +1,7 @@
 //! Players without a keyboard, for company, for load and for the tests.
 use crate::{
     Failure,
-    arena::{Invite, Spot},
+    arena::Spot,
     host::below,
     line::{Line, Weather},
     player::{Facts, News, Player, STEP, Transfer, send_file},
@@ -16,7 +16,7 @@ use tokio::{
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep},
 };
-use velark_kit::MemberId;
+use velark_kit::{Invite, MemberId};
 
 const NAMES: [&str; 8] = ["Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gwen", "Hugo"];
 const LINES: [&str; 6] = [

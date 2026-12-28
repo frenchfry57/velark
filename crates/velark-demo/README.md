@@ -87,7 +87,7 @@ A position goes over two such lines, from one bot to the server and on to the ne
 | Movement | A stream of `StreamKind::Data` with 30 positions a second. Only the newest counts, and `Track` moves evenly between the last two | `player.rs`, `track.rs` |
 | Chat | `room.send`, which the server passes on with `send_to_others` | `player.rs`, `host.rs` |
 | Where players may be | The server hears the positions as well, with `room.hear`, and follows them as far as one can walk | `host.rs` |
-| Coins, names and scores | The state of the room, which only the server sets | `host.rs` |
+| Coins, names and scores | The state of the room, which only the server sets. It made the room with `node.open_room`, so the coins stay when nobody is there | `host.rs` |
 | Taking a coin, the dice | `node.call`. It runs at most once, so no coin counts twice | `player.rs`, `host.rs` |
 | The big file | `node.open_pipe` | `player.rs`, `host.rs` |
 | Coming back | The kit dials and joins again. Only the stream has to be opened again | `Event::Rejoined` in `player.rs` |

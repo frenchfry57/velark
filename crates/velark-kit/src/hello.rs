@@ -111,6 +111,21 @@ impl Default for Limits {
         }
     }
 }
+impl Limits {
+    /// The default for a server that anybody may connect to, up to `sessions` at the same time.
+    /// At most 8 of these come from one address: for more clients behind one router, or on one
+    /// computer, raise `strangers_per_address` too.
+    ///
+    /// Everybody has a key also then. Who may enter a room is decided for each
+    /// [`JoinRequest`](crate::JoinRequest).
+    pub fn anyone(sessions: usize) -> Self {
+        Self {
+            sessions,
+            strangers: sessions,
+            ..Self::default()
+        }
+    }
+}
 const _: () = assert!(MAX_ROOM_MESSAGE > 64_000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
