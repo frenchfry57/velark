@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: |
-          rustup toolchain install stable --profile minimal
+          set -o pipefail; rustup toolchain install stable --profile minimal
           sudo apt-get update -q >/dev/null; sudo apt-get install -yq valgrind >/dev/null
           cp bench/prepare.sh ..
           for v in base=$BASE new=$NEW; do
@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: |
-          rustup toolchain install stable --profile minimal
+          set -o pipefail; rustup toolchain install stable --profile minimal
           cp bench/prepare.sh ..
           for v in base=$BASE new=$NEW; do
             bash ../prepare.sh ${v#*=}
