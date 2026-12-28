@@ -379,6 +379,28 @@ fn a_large_window_fills_a_long_path() {
     println!("50 ms and 1 % loss: {lossy:.0} Mbit/s");
 }
 
+/// It needs nearly as many packets of the ordinary size on the way as one session keeps track of.
+#[test]
+fn one_session_fills_a_gigabit_over_20_ms() {
+    let link = Link {
+        rate: Some(125e6),
+        queue: 20 * MS,
+        ..Link::clean(10 * MS)
+    };
+    let channel = ChannelConfig::reliable(1).window(2048).queue_bytes(8 << 20);
+    let mut net = Net::new(&[channel], link, 4);
+    net.conn(0).allow_large();
+    let mut got = 0;
+    for step in 0..3000 {
+        while net.send(0, 1, &numbered(0, 16_384)) {}
+        net.run_for(MS);
+        let new: usize = net.inbox[1].drain(..).map(|m| m.len).sum();
+        got += if step < 2000 { 0 } else { new };
+    }
+    let rate = got as f64 * 8.0 / 1e6;
+    assert!(rate > 950.0, "{rate} Mbit/s");
+}
+
 /// Both begin as an old version would, and the messages of this session can show that both
 /// take more.
 #[test]

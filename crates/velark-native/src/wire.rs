@@ -2,6 +2,8 @@
 
 /// Datagrams start at this size, which every IPv6 path carries. Handshakes keep it.
 pub(crate) const BASE_DATAGRAM: usize = 1200;
+/// What fits an Ethernet path. Every reliable segment fits a datagram of this size.
+pub(crate) const ORDINARY: usize = 1452;
 /// Largest UDP payload ever sent or accepted, for paths with jumbo frames.
 pub const MAX_DATAGRAM: usize = 8952;
 /// Application bytes in one fragment of an unreliable message, and in a reliable

@@ -13,7 +13,7 @@ use crate::{
     mtu::Doubt,
     repair::{Capacity, Path},
     time::{Duration, Instant},
-    wire::{ACK_WORDS, Ack, BASE_DATAGRAM},
+    wire::{ACK_WORDS, Ack, BASE_DATAGRAM, ORDINARY},
 };
 use std::{cmp::Ordering, collections::VecDeque};
 
@@ -22,7 +22,8 @@ const INITIAL_WINDOW: u64 = 10 * MTU;
 const MIN_WINDOW: u64 = 4 * MTU;
 /// Bounds sender bookkeeping for one connection.
 pub(crate) const MAX_TRACKED: usize = 1984;
-const MAX_WINDOW: u64 = MAX_TRACKED as u64 * MTU;
+/// As many bytes as those packets hold on an ordinary path.
+const MAX_WINDOW: u64 = (MAX_TRACKED * ORDINARY) as u64;
 /// Slots beyond `MAX_TRACKED` reserved for loss probes.
 const PROBE_SLOTS: usize = 16;
 /// Without observed reordering, this many later packets prove a loss at once.

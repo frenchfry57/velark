@@ -17,8 +17,6 @@ const ACK_EVERY: u32 = 8;
 /// Fill datagrams beyond the ordinary size only while the window holds this many, so that
 /// a small window is not spent on one or two.
 const LARGE_AFTER: u64 = 8;
-/// What fits an Ethernet path. Every reliable segment fits a datagram of this size.
-const ORDINARY: usize = 1452;
 /// Without a sign of life for this long, larger datagrams are suspected.
 const SILENCE: Duration = Duration::from_secs(1);
 /// Redundancy allowed per data packet on top of its own size, so that small messages
