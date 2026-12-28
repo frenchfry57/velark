@@ -4,25 +4,30 @@ on:
     branches: [bench/net]
 permissions:
   contents: read
+  actions: read
 jobs:
-  meet:
-    strategy: { fail-fast: false, matrix: { include: [ { n: 1, os: ubuntu-latest }, { n: 2, os: windows-latest }, { n: 3, os: macos-latest } ] } }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
-    defaults: { run: { shell: bash } }
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - env: { PHONE: '${{ secrets.NET_PHONES }}' }
+      - uses: actions/download-artifact@v4
+        with: { name: here, run-id: '52365540904', github-token: '${{ github.token }}' }
+      - env: { PHONE: '${{ secrets.NET_PHONE }}', CLIENT: '${{ secrets.NET_CLIENT }}' }
         run: |
-          rustc --edition 2024 -O net/meet2.rs -o meet2
-          printf '%s\n' "$PHONE" | sed -n '${{ matrix.n }}p' > theirs
-          mkdir public
-          ./meet2 7370 7371 public/at theirs 150 > meet.log 2>&1 &
-          for i in $(seq 40); do [ -s public/at ] && break; sleep 0.5; done
-          sleep 1
+          rustc --edition 2024 -O net/meet2.rs -o meet2; chmod +x velark-probe; umask 077
+          printf '%s\n' "$PHONE" > theirs; printf '%s\n' "$CLIENT" > client
+          [ $(wc -w < theirs) = 2 ] || { echo "no address of the phone"; exit 1; }
+          ./velark-probe key --identity server > server.pub; ./velark-probe key --identity client > client.pub
+          ./meet2 7370 7371 ours theirs 150 > meet.log 2>&1 &
+          for i in $(seq 40); do [ -s ours ] && break; sleep 0.5; done
+          mkdir public; cat ours server.pub > public/at
       - uses: actions/upload-artifact@v4
-        with: { name: 'at${{ matrix.n }}', path: public }
+        with: { name: at, path: public }
       - run: |
-          for i in $(seq 180); do grep -qE '^(both ways|no way|the other never|our public address changed)' meet.log && break; sleep 1; done
+          for i in $(seq 700); do grep -qE '^(both ways|no way|the other never|our public address changed)' meet.log && break; sleep 0.25; done
           cat meet.log
+          grep -q '^both ways' meet.log
+          timeout 260 ./velark-probe serve --allow $(cat client.pub) --identity server > serve.log 2>&1 || true
+          grep -E '^a client' serve.log || echo "nobody came"
