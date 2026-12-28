@@ -1,0 +1,30 @@
+name: Soak timer
+on:
+  push:
+    branches: [bench/soak-timer-fix]
+permissions:
+  contents: read
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt && rustup default stable
+      - run: |
+          set +e
+          cargo fmt --check | head; cargo clippy --locked -p velark-native --all-targets --all-features -- -D warnings 2>&1 | tail -2
+          export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+          e=crates/velark-native/src/endpoint.rs
+          for kind in without with; do
+            cp $e keep.rs; [ $kind = without ] && sed -i '/^            s.conn.refresh_due();$/d' $e
+            cargo test --locked --release -p velark-native --lib --no-run 2> build || tail -5 build
+            path=$(sed -n 's/.*Executable.*(\(.*\))$/\1/p' build); cp $path ./$kind; cp keep.rs $e; touch $e
+            ./$kind the_timer_moves 2>&1 | grep -a "test result\|late" | sed "s/^/== $kind: /"
+            for s in 700006014 800044265; do FUZZ_SEED=$s FUZZ_COUNT=1 ./$kind fuzz_endpoints > log 2>&1; echo "== $kind, seed $s: $? $(grep -a 'late on' log)"; done
+          done
+          ./with 2>&1 | grep -a "test result\|panicked" | sed 's/^/== all: /'
+          for s in 10000000 20000000 30000000 40000000; do FUZZ_SEED=$s FUZZ_SECS=120 ./with fuzz_endpoints --nocapture > log.$s 2>&1 & done; wait
+          for s in 10000000 20000000 30000000 40000000; do echo "== $(grep -a 'late on\|Repeat it\|fuzz: seeds' log.$s | cut -c1-120)"; done
