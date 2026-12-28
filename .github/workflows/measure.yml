@@ -1,0 +1,47 @@
+name: Measure
+on:
+  push:
+    branches: [bench/fourth]
+permissions:
+  contents: read
+env:
+  MAIN: 272fbba4800d40139b52a3ba1207723d2a755259
+  ALL: 4db2804ba0e06d2429f5e1ff4a110c4ddf0806af
+jobs:
+  tests:
+    runs-on: ${{ matrix.os }}
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, windows-latest] } }
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --locked -p velark-native -p velark-kit --all-targets --all-features -- -D warnings
+      - run: cargo +stable test --locked --release -p velark-native -p velark-kit -p velark-c --all-features
+  sim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: rustup toolchain install stable --profile minimal
+      - run: |
+          for v in $MAIN $ALL; do
+            git checkout -qf --detach $v; cargo +stable test --locked --release -p velark-native --lib --no-run 2>&1 | tee ../out
+            cp "$(sed -n 's/.*Executable unittests src.lib.rs (\(.*\)).*/\1/p' ../out | head -1)" ../sim-$v
+          done
+      - run: |
+          for r in report_beside_bulk report_beside_bulk_and_others report_games report_sharing report_changes report_outages; do for v in $MAIN $ALL; do n=main; [ $v = $MAIN ] || n=all; echo "=== $r $n"; timeout 900 ../sim-$v sim::report::$r --exact --ignored --nocapture 2>&1 | grep '^|' || true; done; done
+  load:
+    runs-on: ${{ matrix.os }}
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm], copy: [1, 2] } }
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          rustup toolchain install stable --profile minimal
+          for v in $MAIN $ALL; do git checkout -qf --detach $v; cargo +stable build --locked --release -p velark-kit --example load; cp target/release/examples/load ../kit-$v; cargo +stable build --locked --release -p velark-native --example load; cp target/release/examples/load ../load-$v; done
+      - run: |
+          lscpu | grep 'Model name'
+          for i in 1 2 3; do for v in $MAIN $ALL $ALL $MAIN; do n=main; [ $v = $MAIN ] || n=all; echo "=== $i $n"; for a in 'bulk 3 1' 'echo 1 20000 1' 'echo 100 200 1' 'tick 100 300 1'; do ../load-$v $a 2>&1 | grep -v '^|--'; done; ../kit-$v 8 64 256 2>&1 | tail -3; done; done
