@@ -1,0 +1,96 @@
+name: Queue
+on:
+  push:
+    branches: [bench/queue-2]
+permissions:
+  contents: read
+jobs:
+  cost:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        again: [1, 2]
+    name: part cost-${{ matrix.os }}-${{ matrix.again }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          set -e
+          rustup toolchain install stable --profile minimal
+          git fetch -q https://github.com/YVL113/velark main
+          base=$(git merge-base HEAD FETCH_HEAD); echo "base $base"
+          build() { cargo +stable build --release -p velark-native --example queue_cost --example load 2>&1 | grep -E "^error|Finished"; cp target/release/examples/queue_cost $1; cp target/release/examples/load load-$1; }
+          build new
+          git checkout -q $base -- crates/velark-native/src
+          build old
+          cmp old new && exit 1 || true
+          cp old same; cp load-old load-same
+          sudo apt-get -qq update; sudo apt-get -qq install -y valgrind > /dev/null
+          grep -m1 "model name" /proc/cpuinfo || lscpu | grep -m1 "Model name"
+      - run: |
+          for i in $(seq 1 41); do
+            for load in "5 40 0 200" "50 40 0 30" "500 20 0 4" "5 40 50 200" "50 40 50 30" "500 20 50 4" "50 40 1000 30"; do
+              case $((i % 3)) in 0) order="old new same";; 1) order="new same old";; 2) order="same old new";; esac
+              for v in $order; do echo "$v cost: $load : $(./$v $load)"; done
+            done
+          done
+          for i in $(seq 1 30); do
+            case $((i % 3)) in 0) order="old new same";; 1) order="new same old";; 2) order="same old new";; esac
+            for v in $order; do echo "$v udp: $(./load-$v bulk 2 1 | grep native)"; done
+          done
+          for load in "50 40 0 5" "50 40 50 5" "50 40 1000 5" "500 20 0 1"; do
+            for i in 1 2 3; do for v in old new; do
+              valgrind --tool=callgrind --callgrind-out-file=/dev/null ./$v $load > o 2> e || { tail -3 e; continue; }
+              echo "$v instr: $load : $(cat o) $(grep -o 'Collected : [0-9]*' e | grep -o '[0-9]*')"
+            done; done
+          done
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [twins, swings]
+    name: part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          set -e
+          rustup toolchain install stable --profile minimal
+          git fetch -q https://github.com/YVL113/velark main
+          base=$(git merge-base HEAD FETCH_HEAD); echo "base $base"
+          build() {
+            cargo +stable test --release -p velark-native --lib --no-run 2>&1 | grep -E "^error|Finished"
+            cp "$(find target/release -type f -name 'velark_native-*' -executable -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2)" $1
+          }
+          build new
+          for f in recovery connection channel unreliable; do git checkout -q $base -- crates/velark-native/src/$f.rs; done
+          build old
+          cmp old new && exit 1 || true
+      - run: |
+          run() { for v in old new; do env SIM_ONLY="$2" ./$v $1 --ignored --nocapture 2>&1 | grep -E "^\||panicked" | sed "s/^/$v $1: /"; done; }
+          case ${{ matrix.part }} in
+            twins) export SIM_SEEDS=16; run report_beside_bulk_and_others "Twin(";;
+            swings) export SIM_SEEDS=40; run report_beside_bulk "Swing(1000)";;
+          esac
+  tests:
+    name: part tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          git rm -q --cached crates/velark-native/examples/queue_cost.rs; rm crates/velark-native/examples/queue_cost.rs
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          cargo +stable fmt --all --check | sed "s/^/new fmt: /"
+          cargo +stable clippy -p velark-native -p velark-kit --all-targets --all-features -- -D warnings 2>&1 | grep -A12 "^error\|^warning" | sed "s/^/new clippy: /"
+          cargo +stable test -p velark-native -p velark-kit --all-features --no-fail-fast 2>&1 | grep "FAILED\|panicked\|test result\|^error" | sed "s/^/new suite: /"
