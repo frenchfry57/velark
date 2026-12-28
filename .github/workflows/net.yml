@@ -7,6 +7,7 @@ permissions:
   actions: read
 jobs:
   serve:
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3, 4] } }
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -14,17 +15,17 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/download-artifact@v4
         with: { name: here, run-id: '52365540904', github-token: '${{ github.token }}' }
-      - env: { PHONE: '${{ secrets.NET_PHONE }}', CLIENT: '${{ secrets.NET_CLIENT }}' }
+      - env: { PHONE: '${{ secrets.NET_PHONES }}', CLIENT: '${{ secrets.NET_CLIENT }}' }
         run: |
           rustc --edition 2024 -O net/meet2.rs -o meet2; chmod +x velark-probe; umask 077
-          printf '%s\n' "$PHONE" > theirs; printf '%s\n' "$CLIENT" > client
+          printf '%s\n' "$PHONE" | sed -n '${{ matrix.n }}p' > theirs; printf '%s\n' "$CLIENT" > client
           [ $(wc -w < theirs) = 2 ] || { echo "no address of the phone"; exit 1; }
           ./velark-probe key --identity server > server.pub; ./velark-probe key --identity client > client.pub
-          ./meet2 7370 7371 ours theirs 150 > meet.log 2>&1 &
+          ./meet2 7370 7371 ours theirs 100 > meet.log 2>&1 &
           for i in $(seq 40); do [ -s ours ] && break; sleep 0.5; done
           mkdir public; cat ours server.pub > public/at
       - uses: actions/upload-artifact@v4
-        with: { name: at, path: public }
+        with: { name: 'at${{ matrix.n }}', path: public }
       - run: |
           for i in $(seq 700); do grep -qE '^(both ways|no way|the other never|our public address changed)' meet.log && break; sleep 0.25; done
           cat meet.log
