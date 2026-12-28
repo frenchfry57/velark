@@ -43,7 +43,7 @@ jobs:
             for i in 1 2 3 4; do
               for v in main new new main; do echo "$i pipe $v $(../test-$v report_calls_beside --ignored --nocapture 2>&1 | grep MB/s)"; done
               load
-              for v in main new; do run $v joined half 256; run $v joined half-2M 256 2097152; run $v joined half 64; run $v single half 256; done
+              for v in main new; do run $v joined half 256; run $v joined half-2M 256 2097152; run $v joined half 64; run $v 200000 half 256; done
               kill $busy
             done
           else
