@@ -5,19 +5,21 @@ on:
 permissions:
   contents: read
 jobs:
-  flood:
+  measure:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, copy: 1 }
-          - { os: ubuntu-latest, copy: 2 }
-          - { os: ubuntu-latest, copy: 3 }
-          - { os: ubuntu-latest, copy: 4 }
-          - { os: ubuntu-24.04-arm, copy: 1 }
-    name: flood ${{ matrix.os }} ${{ matrix.copy }}
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        part: [flood, quiet]
+        copy: [1, 2, 3]
+        exclude:
+          - { os: ubuntu-24.04-arm, copy: 2 }
+          - { os: ubuntu-24.04-arm, copy: 3 }
+    name: ${{ matrix.part }} ${{ matrix.os }} ${{ matrix.copy }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,11 +28,13 @@ jobs:
       - run: |
           rustup toolchain install stable --profile minimal
           cp -r bench ../bench
-          git checkout -qf --detach dcb1329076f543f61d6ccb78c53f39ccc177cb8e
-          for v in main a b; do
-            [ $v = main ] || git apply ../bench/$v.patch
-            cargo +stable test --locked --release -p velark-kit --lib --no-run 2>&1 | tee ../out
-            cp "$(grep -o 'target/release/deps/velark_kit-[0-9a-f]*' ../out | head -1)" ../test-$v
+          for v in main a b before; do
+            git checkout -qf --detach 4126098f1bea46d5df08aa436449cebdd0784b09
+            case $v in a|b) git apply ../bench/$v.patch;; before) git checkout -qf --detach 7f8f0b7af9488db600d235a3b3c0349162292731;; esac
+            if [ $v != before ]; then
+              cargo +stable test --locked --release -p velark-kit --lib --no-run 2>&1 | tee ../out
+              cp "$(sed -n 's/.*Executable unittests src.lib.rs (\(.*\)).*/\1/p' ../out | head -1)" ../test-$v
+            fi
             sh ../bench/count.sh
             cargo +stable build --locked --release -p velark-kit --example load
             cp target/release/examples/load ../load-$v
@@ -38,17 +42,27 @@ jobs:
           done
       - run: |
           lscpu | grep 'Model name'; nproc; uname -r
-          run() { # version, flood, what, clients
-            LOAD_FLOOD=$2 LOAD_CORES=1 taskset -c 2,3 ../load-$1 $4 2>&1 | grep -v '^|--\|clients | lost' | sed "s/^/$i | $2 | $1-$3 /"
+          sudo sysctl -w net.core.rmem_max=4194304
+          run() { # version, flood, what, clients, buffer
+            LOAD_FLOOD=$2 LOAD_BUFFER=${5:-212992} LOAD_CORES=1 taskset -c 2,3 ../load-$1 $4 2>&1 | grep -v '^|--\|clients | lost' | sed "s/^/$i | $2 | $1-$3 /"
           }
-          for i in 1 2 3; do
-            for v in main a b; do run $v none full "64 128 512"; done
-            for v in main a b a b main; do
-              echo "$i pipe $v $(../test-$v report_calls_beside --ignored --nocapture 2>&1 | grep MB/s)"
+          load() { taskset -c 0 sh -c 'while :; do :; done' & busy=$!; }
+          if [ $PART = flood ]; then
+            for i in 1 2 3; do
+              for v in main a b a b main; do
+                echo "$i pipe $v $(../test-$v report_calls_beside --ignored --nocapture 2>&1 | grep MB/s)"
+              done
+              load
+              for v in main a b; do run $v joined half 256; run $v joined half-2M 256 2097152; run $v joined half 64; done
+              kill $busy
             done
-            taskset -c 0 sh -c 'while :; do :; done' & busy=$!
-            for v in main a b; do run $v none half 256; done
-            for v in main a b; do run $v joined half 256; done
-            for v in main a b; do run $v joined half 64; done
-            kill $busy
-          done
+          else
+            for i in 1 2 3 4 5 6 7 8; do
+              load
+              for v in before main a b; do run $v none half 256; done
+              kill $busy
+              [ $i -gt 4 ] || for v in main a b; do
+                run $v none full "64 256 512"; run $v none full-2M "256 512" 2097152
+              done
+            done
+          fi
