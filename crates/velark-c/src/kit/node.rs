@@ -2,11 +2,10 @@
 use super::{RawKitEvent, constants::*};
 use crate::{Failure, Outcome, constants::*};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     net::SocketAddr,
     pin::{Pin, pin},
-    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -17,9 +16,10 @@ use tokio::{
     time::timeout,
 };
 use velark_kit::{
-    Call, CallError, Error, Event, FrameKind, Grade, Hear, Identity, JoinError, JoinRequest,
-    Limits, MemberId, PeerId, PublicKey, Reason, Room, RoomError, StateError, Stream, StreamError,
-    StreamKind,
+    Call, CallError, Error, Event, FrameKind, Grade, Hear, Identity, IntroduceError, Introduction,
+    JoinError, JoinRequest, Limits, MeetError, MemberId, PeerId, PipeError, PipeOffer, PipeReader,
+    PipeWriter, PublicKey, Reason, Room, RoomError, Route, StateError, Stream, StreamError,
+    StreamId, StreamKind,
 };
 
 /// How long a function that asks the thread of the node waits for it, and how long the peers
@@ -27,6 +27,8 @@ use velark_kit::{
 const PATIENCE: Duration = Duration::from_secs(1);
 /// Things to do that may wait for the thread.
 const JOBS: usize = 1024;
+/// As many introductions as one client can be part of at once. Older ones are of no use.
+const INTRODUCTIONS: usize = 8;
 
 /// `velark_node_config`
 #[derive(Clone)]
@@ -37,6 +39,8 @@ pub struct NodeConfig {
 }
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Why a node ended, and why its session did if that is what it was.
+type End = (Failure, Option<Reason>);
 
 /// The end of something that was asked for earlier.
 enum Done {
@@ -45,8 +49,51 @@ enum Done {
     Failed(u64, Failure),
 }
 
+/// Offers of one peer that wait for an answer. Further ones are refused, or a peer could fill the
+/// memory of a program that does not answer. The kit holds four at once, and the others are
+/// those that were taken back and of which the program has not heard.
+const UNANSWERED: usize = 16;
+/// What the caller knows as a pipe.
+enum Pipe {
+    Offered(PipeOffer),
+    Reading(PipeReader),
+    /// `short` if the caller had more than there was room for.
+    Writing {
+        writer: PipeWriter,
+        short: bool,
+    },
+    Finishing(Pin<Box<dyn Future<Output = Result<(), PipeError>> + Send>>),
+}
+enum News {
+    Data(Vec<u8>),
+    Writable,
+    Ended(Result<(), PipeError>),
+}
+impl Pipe {
+    /// Losing this future loses nothing.
+    async fn news(&mut self) -> News {
+        match self {
+            Self::Offered(offer) => News::Ended(Err(offer.withdrawn().await)),
+            Self::Reading(reader) => match reader.read().await {
+                Ok(Some(data)) => News::Data(data),
+                Ok(None) => News::Ended(Ok(())),
+                Err(e) => News::Ended(Err(e)),
+            },
+            Self::Writing {
+                writer,
+                short: true,
+            } => match writer.writable().await {
+                Ok(()) => News::Writable,
+                Err(e) => News::Ended(Err(e)),
+            },
+            Self::Writing { writer, .. } => News::Ended(Err(writer.stopped().await)),
+            Self::Finishing(end) => News::Ended(end.await),
+        }
+    }
+}
+
 enum State {
-    Dialing(JoinHandle<Result<velark_kit::Node, Error>>),
+    Dialing(JoinHandle<Result<velark_kit::Node, End>>),
     Up(Box<velark_kit::Node>),
     Over,
 }
@@ -54,12 +101,20 @@ enum State {
 /// `velark_node`
 pub struct Node {
     state: State,
+    limits: Limits,
     jobs: mpsc::Sender<Job>,
     done: mpsc::UnboundedSender<Done>,
     finished: mpsc::UnboundedReceiver<Done>,
     asks: HashMap<u32, JoinRequest>,
     calls: HashMap<u32, Call>,
+    introductions: BTreeMap<u32, Introduction>,
     streams: HashMap<u32, (u64, Stream)>,
+    /// With the peer at the other end.
+    pipes: BTreeMap<u32, (u64, Pipe)>,
+    /// The pipe that had news last. The one after it is looked at first.
+    turn: u32,
+    /// Why the node ended. Said after the end of every pipe, which may still hold data.
+    ended: Option<End>,
     /// The rooms of a client, by the id that they have in this session.
     rooms: HashMap<u16, u64>,
     /// Those of a session that was lost.
@@ -106,16 +161,21 @@ impl Node {
         });
         Ok((runtime, jobs))
     }
-    fn new(runtime: Runtime, jobs: mpsc::Sender<Job>, state: State) -> Self {
+    fn new(runtime: Runtime, jobs: mpsc::Sender<Job>, state: State, limits: Limits) -> Self {
         let (done, finished) = mpsc::unbounded_channel();
         Self {
             state,
+            limits,
             jobs,
             done,
             finished,
             asks: HashMap::new(),
             calls: HashMap::new(),
+            introductions: BTreeMap::new(),
             streams: HashMap::new(),
+            pipes: BTreeMap::new(),
+            turn: 0,
+            ended: None,
             rooms: HashMap::new(),
             parked: HashSet::new(),
             joins: 0,
@@ -134,18 +194,44 @@ impl Node {
         } = config;
         let node = runtime.block_on(velark_kit::Node::listen(local, identity, allowed, limits));
         let node = node.map_err(|e| ending(&e).0)?;
-        Ok(Self::new(runtime, jobs, State::Up(Box::new(node))))
+        Ok(Self::new(runtime, jobs, State::Up(Box::new(node)), limits))
     }
     pub(super) fn connect(remote: SocketAddr, key: PublicKey, config: NodeConfig) -> Outcome<Self> {
         let (runtime, jobs) = Self::start()?;
         let dial = velark_kit::Node::connect(remote, key, config.identity, config.limits);
-        let dialing = runtime.spawn(dial);
-        Ok(Self::new(runtime, jobs, State::Dialing(dialing)))
+        let dialing = runtime.spawn(async move { dial.await.map_err(|e| ending(&e)) });
+        let state = State::Dialing(dialing);
+        Ok(Self::new(runtime, jobs, state, config.limits))
+    }
+    /// A node for the other client of an introduction, or one that says why there is none.
+    pub(super) fn meet(&mut self, request: u32, limits: Option<Limits>) -> Outcome<Self> {
+        let limits = limits.unwrap_or(self.limits);
+        let (runtime, jobs) = Self::start()?;
+        let introduction = self.introductions.remove(&request);
+        let introduction = introduction.ok_or(VELARK_ERROR_GONE)?;
+        let meeting = self.up()?.meet(introduction, limits);
+        let meeting = runtime.spawn(async move { meeting.await.map_err(meet_error) });
+        Ok(Self::new(runtime, jobs, State::Dialing(meeting), limits))
+    }
+    pub(super) fn decline(&mut self, request: u32) -> Outcome {
+        let introduction = self.introductions.remove(&request);
+        introduction.ok_or(VELARK_ERROR_GONE)?.refuse();
+        Ok(())
+    }
+    pub(super) fn introduce(&self, host: u64, guest: u64) -> Outcome {
+        let node = self.up()?;
+        let introduced =
+            async { timeout(PATIENCE, node.introduce(host.into(), guest.into())).await };
+        let introduced = self.runtime.block_on(introduced);
+        introduced
+            .map_err(|_| VELARK_ERROR_FULL)?
+            .map_err(introduce_error)
     }
     /// End all sessions and tell the peers.
     pub(super) fn close(mut self) {
-        // Streams first: they need the node for their goodbye.
+        // These first: they need the node for their goodbye.
         self.streams.clear();
+        self.pipes.clear();
         let State::Up(node) = std::mem::replace(&mut self.state, State::Over) else {
             return self.runtime.shutdown_background();
         };
@@ -239,16 +325,31 @@ impl Node {
                     None => continue,
                 }
             }
+            if let Some(e) = self.ended.take_if(|_| self.pipes.is_empty()) {
+                return Some(over(e));
+            }
             let held = self.held.is_some();
             // Timers and sockets are the business of the other thread, so without waiting a
             // single look is enough.
             let next = match wait.is_zero() {
                 true => {
                     let _inside = self.runtime.enter();
-                    now(wake(&mut self.state, &mut self.finished, held))
+                    now(wake(
+                        &mut self.state,
+                        &mut self.finished,
+                        &mut self.pipes,
+                        self.turn,
+                        held,
+                    ))
                 }
                 false => {
-                    let next = wake(&mut self.state, &mut self.finished, held);
+                    let next = wake(
+                        &mut self.state,
+                        &mut self.finished,
+                        &mut self.pipes,
+                        self.turn,
+                        held,
+                    );
                     let within = async { timeout(wait, next).await.ok() };
                     self.runtime.block_on(within)
                 }
@@ -267,8 +368,12 @@ impl Node {
                 Next::Over(e) => {
                     self.state = State::Over;
                     self.streams.clear();
-                    Some(over(&e))
+                    self.pipes
+                        .retain(|_, (_, p)| !matches!(p, Pipe::Offered(_)));
+                    self.ended = Some(e);
+                    None
                 }
+                Next::Pipe(number, news) => Some(self.pipe_news(number, news)),
             };
             if shown.is_some() {
                 return shown;
@@ -325,6 +430,33 @@ impl Node {
             },
         }
     }
+    fn pipe_news(&mut self, number: u32, news: News) -> RawKitEvent {
+        self.turn = number;
+        let peer = self.pipes.get(&number).map_or(0, |(peer, _)| *peer);
+        let event = match news {
+            News::Data(data) => self.lend(VELARK_KIT_PIPE_DATA, data),
+            News::Writable => {
+                if let Some((_, Pipe::Writing { short, .. })) = self.pipes.get_mut(&number) {
+                    *short = false;
+                }
+                RawKitEvent::new(VELARK_KIT_PIPE_WRITABLE)
+            }
+            News::Ended(how) => {
+                self.pipes.remove(&number);
+                let (error, code) = how.map_or_else(pipe_error, |()| (0, 0));
+                RawKitEvent {
+                    error,
+                    code,
+                    ..RawKitEvent::new(VELARK_KIT_PIPE_ENDED)
+                }
+            }
+        };
+        RawKitEvent {
+            request: number,
+            peer,
+            ..event
+        }
+    }
     /// An event with data that stays until the next one.
     fn lend(&mut self, kind: u32, data: Vec<u8>) -> RawKitEvent {
         self.lent.data = data;
@@ -349,6 +481,9 @@ impl Node {
             } => {
                 self.asks.retain(|_, a| a.peer() != peer);
                 self.calls.retain(|_, c| c.peer() != peer);
+                self.introductions.clear();
+                let gone = |p: &Pipe| matches!(p, Pipe::Offered(o) if o.peer() == peer);
+                self.pipes.retain(|_, (_, p)| !gone(p));
                 self.parked.extend(self.rooms.drain().map(|(_, room)| room));
                 self.streams.clear();
                 let (reason, code) = reason_code(reason);
@@ -502,7 +637,38 @@ impl Node {
                 value: micros(quality.round_trip),
                 ..new(VELARK_KIT_QUALITY)
             },
-            // Dropping an offer of a pipe refuses it. Neither exists here yet.
+            Event::Pipe(offer) => {
+                let peer = offer.peer().get();
+                let open =
+                    |(p, pipe): &&(u64, Pipe)| *p == peer && matches!(pipe, Pipe::Offered(_));
+                if self.pipes.values().filter(open).count() >= UNANSWERED {
+                    offer.refuse(0);
+                    return None;
+                }
+                let request = self.number();
+                let label = offer.label().to_vec();
+                self.pipes.insert(request, (peer, Pipe::Offered(offer)));
+                RawKitEvent {
+                    request,
+                    peer,
+                    ..self.lend(VELARK_KIT_PIPE_OFFERED, label)
+                }
+            }
+            Event::Introduced(introduction) => {
+                let request = self.number();
+                let (key, hosts) = (introduction.key(), introduction.hosts());
+                self.introductions.insert(request, introduction);
+                if self.introductions.len() > INTRODUCTIONS {
+                    self.introductions.pop_first();
+                }
+                RawKitEvent {
+                    request,
+                    key,
+                    value: hosts.into(),
+                    ..new(VELARK_KIT_INTRODUCED)
+                }
+            }
+            // One that the header has no number for yet.
             _ => return None,
         })
     }
@@ -537,6 +703,18 @@ impl Node {
         self.queue(0, async move { ended.await.map_err(|e| ending(&e).0) })
     }
 
+    pub(super) fn open_room(&self, name: &[u8]) -> Outcome<u64> {
+        let name = str::from_utf8(name).map_err(|_| VELARK_ERROR_ARGUMENT)?;
+        let opening = self.up()?.open_room(name);
+        let room = self.ask(async move { opening.await.map_err(room_error) })?;
+        Ok(room.number())
+    }
+    pub(super) fn close_room(&mut self, room: u64, code: u8) -> Outcome {
+        let at = self.room(room)?;
+        self.ask(async move { at.close(code).await.map_err(room_error) })?;
+        self.forget(room);
+        Ok(())
+    }
     pub(super) fn join(&mut self, name: &[u8], ticket: &[u8]) -> Outcome<u32> {
         let name = str::from_utf8(name).map_err(|_| VELARK_ERROR_ARGUMENT)?;
         let joining = self.up()?.join(name, ticket);
@@ -695,6 +873,40 @@ impl Node {
         let at = self.room(room)?;
         self.ask(async move { at.hear(kind, hear).await.map_err(stream_error) })
     }
+    pub(super) fn route(
+        &self,
+        room: u64,
+        member: u32,
+        stream: Option<u32>,
+        route: u32,
+        listeners: &[u32],
+    ) -> Outcome {
+        let route = match route {
+            VELARK_ROUTE_EVERYONE => Route::Everyone,
+            VELARK_ROUTE_ONLY => Route::Only(listeners.iter().map(|&m| m.into()).collect()),
+            _ => return Err(VELARK_ERROR_ARGUMENT),
+        };
+        let member = MemberId::from(member);
+        let stream = match stream {
+            // The caller knows its own by another number than the members do.
+            Some(own) if member == MemberId::SERVER => match self.streams.get(&own) {
+                Some((at, stream)) if *at == room => Some(stream.id()),
+                _ => return Err(VELARK_ERROR_GONE),
+            },
+            Some(id) => Some(StreamId::from(
+                u16::try_from(id).map_err(|_| VELARK_ERROR_ARGUMENT)?,
+            )),
+            None => None,
+        };
+        let at = self.room(room)?;
+        self.queue(room, async move {
+            let routed = match stream {
+                Some(stream) => at.route_stream(member, stream, route).await,
+                None => at.route(member, route).await,
+            };
+            routed.map_err(stream_error)
+        })
+    }
     pub(super) fn push_frame(
         &self,
         stream: u32,
@@ -716,13 +928,85 @@ impl Node {
         let closed = self.streams.remove(&stream);
         closed.map(drop).ok_or(VELARK_ERROR_GONE)
     }
+
+    pub(super) fn open_pipe(&mut self, peer: u64, label: &[u8]) -> Outcome<u32> {
+        let node = self.up()?;
+        let error = |e| pipe_error(e).0;
+        let writer = match peer {
+            0 => {
+                let opening = node.open_pipe(label);
+                self.ask(async move { opening.await.map_err(error) })
+            }
+            _ => {
+                let opening = node.open_pipe_to(peer.into(), label);
+                self.ask(async move { opening.await.map_err(error) })
+            }
+        }?;
+        let number = self.number();
+        let short = false;
+        let pipe = Pipe::Writing { writer, short };
+        self.pipes.insert(number, (peer, pipe));
+        Ok(number)
+    }
+    #[cfg(test)]
+    pub(super) fn pipes(&self) -> usize {
+        self.pipes.len()
+    }
+    pub(super) fn accept_pipe(&mut self, number: u32) -> Outcome {
+        let Some((_, pipe @ Pipe::Offered(_))) = self.pipes.get_mut(&number) else {
+            return Err(VELARK_ERROR_GONE);
+        };
+        let Pipe::Offered(offer) = &*pipe else {
+            return Err(VELARK_ERROR_GONE);
+        };
+        *pipe = Pipe::Reading(offer.clone().accept().ok_or(VELARK_ERROR_GONE)?);
+        Ok(())
+    }
+    /// How much of it was taken.
+    pub(super) fn write_pipe(&mut self, number: u32, data: &[u8]) -> Outcome<usize> {
+        let Some((_, Pipe::Writing { writer, short })) = self.pipes.get_mut(&number) else {
+            return Err(VELARK_ERROR_GONE);
+        };
+        let taken = writer.try_write(data).map_err(|e| pipe_error(e).0)?;
+        *short = taken < data.len();
+        Ok(taken)
+    }
+    pub(super) fn finish_pipe(&mut self, number: u32) -> Outcome {
+        match self.pipes.remove(&number) {
+            Some((peer, Pipe::Writing { writer, .. })) => {
+                let mut end: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(writer.finish());
+                // It says so when it is first looked at, which must not wait for `next`.
+                let _inside = self.runtime.enter();
+                if let Some(ended) = now(end.as_mut()) {
+                    end = Box::pin(std::future::ready(ended));
+                }
+                self.pipes.insert(number, (peer, Pipe::Finishing(end)));
+                Ok(())
+            }
+            Some(other) => {
+                self.pipes.insert(number, other);
+                Err(VELARK_ERROR_ARGUMENT)
+            }
+            None => Err(VELARK_ERROR_GONE),
+        }
+    }
+    pub(super) fn stop_pipe(&mut self, number: u32, code: u16) -> Outcome {
+        match self.pipes.remove(&number).ok_or(VELARK_ERROR_GONE)?.1 {
+            Pipe::Offered(offer) => offer.refuse(code),
+            Pipe::Reading(reader) => reader.stop(code),
+            // Dropping it says that the rest will not come.
+            Pipe::Writing { .. } | Pipe::Finishing(_) => {}
+        }
+        Ok(())
+    }
 }
 
 enum Next {
     Done(Done),
     Up(Box<velark_kit::Node>),
     Event(Event),
-    Over(Arc<Error>),
+    Over(End),
+    Pipe(u32, News),
 }
 /// Whether an event has to wait for the answer to a join: the caller does not know its room yet,
 /// or would hear of a lost session before it hears that it is in a room.
@@ -743,26 +1027,50 @@ fn waits(event: &Event, joins: usize, rooms: &HashMap<u16, u64>) -> bool {
     rooms.get(&room.id().get()) != Some(&room.number())
 }
 /// What comes next. Losing this future loses nothing.
-async fn wake(state: &mut State, finished: &mut mpsc::UnboundedReceiver<Done>, held: bool) -> Next {
+async fn wake(
+    state: &mut State,
+    finished: &mut mpsc::UnboundedReceiver<Done>,
+    pipes: &mut BTreeMap<u32, (u64, Pipe)>,
+    turn: u32,
+    held: bool,
+) -> Next {
     let network = async {
         match state {
             _ if held => std::future::pending().await,
             State::Dialing(dialing) => match dialing.await {
                 Ok(Ok(node)) => Next::Up(Box::new(node)),
-                Ok(Err(e)) => Next::Over(Arc::new(e)),
-                Err(_) => Next::Over(Arc::new(Error::Closed)),
+                Ok(Err(e)) => Next::Over(e),
+                Err(_) => Next::Over(ending(&Error::Closed)),
             },
             State::Up(node) => match node.next().await {
                 Ok(event) => Next::Event(event),
-                Err(e) => Next::Over(Arc::new(e)),
+                Err(e) => Next::Over(ending(&e)),
             },
             State::Over => std::future::pending().await,
         }
+    };
+    // Last, so that a large file never holds up anything else.
+    let piped = async {
+        let mut all: Vec<_> = (pipes.iter_mut())
+            .map(|(&number, (_, pipe))| (number, Box::pin(pipe.news())))
+            .collect();
+        let first = all.partition_point(|(number, _)| *number <= turn);
+        all.rotate_left(first);
+        std::future::poll_fn(|context| {
+            for (number, news) in &mut all {
+                if let Poll::Ready(news) = news.as_mut().poll(context) {
+                    return Poll::Ready(Next::Pipe(*number, news));
+                }
+            }
+            Poll::Pending
+        })
+        .await
     };
     tokio::select! {
         biased;
         Some(done) = finished.recv() => Next::Done(done),
         next = network => next,
+        next = piped => next,
     }
 }
 
@@ -804,8 +1112,7 @@ fn reason_code(reason: Reason) -> (u32, u32) {
     };
     (reason, code)
 }
-/// An error of the whole node, and why the session ended if that is what it was.
-fn ending(e: &Error) -> (Failure, Option<Reason>) {
+fn ending(e: &Error) -> End {
     match e {
         Error::Io(_) => (VELARK_ERROR_SYSTEM, None),
         Error::Refused(reason) => (VELARK_ERROR_REFUSED, Some(*reason)),
@@ -813,8 +1120,24 @@ fn ending(e: &Error) -> (Failure, Option<Reason>) {
         _ => (VELARK_ERROR_GONE, None),
     }
 }
-fn over(e: &Error) -> RawKitEvent {
-    let (error, reason) = ending(e);
+fn meet_error(e: MeetError) -> End {
+    let error = match e {
+        MeetError::Declined => VELARK_ERROR_REFUSED,
+        MeetError::NotAClient => VELARK_ERROR_WRONG_ROLE,
+        MeetError::Io(_) => VELARK_ERROR_SYSTEM,
+        // `NoWay`
+        _ => VELARK_ERROR_NOT_CONNECTED,
+    };
+    (error, None)
+}
+fn introduce_error(e: IntroduceError) -> Failure {
+    match e {
+        IntroduceError::Unsupported => VELARK_ERROR_UNSUPPORTED,
+        IntroduceError::Busy => VELARK_ERROR_FULL,
+        _ => VELARK_ERROR_GONE,
+    }
+}
+fn over((error, reason): End) -> RawKitEvent {
     let (reason, code) = reason.map_or((0, 0), reason_code);
     RawKitEvent {
         error,
@@ -836,10 +1159,23 @@ fn join_error(e: JoinError) -> (Failure, u32) {
     };
     (error, 0)
 }
+fn pipe_error(e: PipeError) -> (Failure, u32) {
+    let error = match e {
+        PipeError::Stopped(code) => return (VELARK_ERROR_REFUSED, code.into()),
+        PipeError::NotConnected | PipeError::Lost => VELARK_ERROR_NOT_CONNECTED,
+        PipeError::Unsupported => VELARK_ERROR_UNSUPPORTED,
+        PipeError::TooMany => VELARK_ERROR_FULL,
+        PipeError::TooLong => VELARK_ERROR_TOO_LARGE,
+        // `Cut`
+        _ => VELARK_ERROR_GONE,
+    };
+    (error, 0)
+}
 fn room_error(e: RoomError) -> Failure {
     match e {
         RoomError::TooLarge => VELARK_ERROR_TOO_LARGE,
         RoomError::Full => VELARK_ERROR_FULL,
+        RoomError::BadName => VELARK_ERROR_ARGUMENT,
         RoomError::WrongRole => VELARK_ERROR_WRONG_ROLE,
         _ => VELARK_ERROR_GONE,
     }

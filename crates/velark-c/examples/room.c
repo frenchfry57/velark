@@ -21,7 +21,6 @@ static void serve(velark_node *server, const velark_kit_event *event) {
     case VELARK_KIT_JOIN_REQUEST:
         /* Look at event->key and the ticket in event->data here. */
         check(velark_node_admit(server, event->request, &room, &member));
-        check(velark_room_set(server, room, 1, "round 1", 7));
         break;
     case VELARK_KIT_MESSAGE:
         printf("member %u says %.*s\n", (unsigned)event->member, (int)event->len, event->data);
@@ -56,7 +55,7 @@ int main(void) {
     velark_node *server, *client;
     velark_kit_event event;
     char address[64];
-    uint64_t room;
+    uint64_t lobby, room;
     uint32_t request;
 
     check(velark_key_generate(server_secret, server_key));
@@ -67,6 +66,10 @@ int main(void) {
     check(velark_node_listen(config, "127.0.0.1:0", &server));
     velark_node_config_free(config);
     check(velark_node_local_address(server, address, sizeof address));
+    /* It stays when nobody is there. Without this the first member makes the room, and the last
+     * one ends it. */
+    check(velark_node_open_room(server, "lobby", 5, &lobby));
+    check(velark_room_set(server, lobby, 1, "round 1", 7));
 
     config = velark_node_config_new(client_secret);
     check(velark_node_connect(config, address, server_key, &client));
@@ -87,6 +90,10 @@ int main(void) {
     if (event.request != request || event.len != 4 || memcmp(event.data, "ping", 4) != 0)
         return 1;
     printf("the call was answered\n");
+
+    check(velark_room_close(server, lobby, 3));
+    event = until(server, client, VELARK_KIT_REMOVED);
+    printf("the room was closed with code %u\n", (unsigned)event.code);
 
     velark_node_free(client);
     velark_node_free(server);

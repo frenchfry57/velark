@@ -7,6 +7,7 @@ use crate::{Endpoint, MAX_DATAGRAM, time::Instant};
 use std::{
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::{self, Duration},
 };
 use tokio::{io::Interest, net::UdpSocket};
 use velark_sys::udp::{self, MOST_MESSAGES, Part, Received};
@@ -24,6 +25,10 @@ const NO_PART: Part = Part {
 };
 /// Datagrams sent in a row that make a burst.
 const BURST: usize = 4;
+/// About how long to send before looking again at what has arrived. A server that sent all it
+/// could to everybody kept each call waiting behind the downloads of all others, for 20 to 30 ms
+/// with 16 of them. With three times this it still took that long on Linux.
+const SHARE: Duration = Duration::from_micros(100);
 /// Look for a second datagram waiting behind the first when this many were there
 /// without a wait. A look that finds none costs a system call.
 const LOOK_AFTER: u8 = 64;
@@ -50,6 +55,10 @@ pub(crate) struct Batch {
     /// Position, length and destination of a datagram in `tx` that starts the next
     /// batch. Being cancelled while sending must not lose track of it.
     carried: Option<(usize, usize, SocketAddr)>,
+    /// The last `flush` stopped, or was cancelled, before everything was sent.
+    pub more: bool,
+    /// `SHARE`, except in tests, which must not depend on how fast the machine is.
+    pub share: Duration,
 }
 impl Batch {
     pub fn new() -> Self {
@@ -61,6 +70,8 @@ impl Batch {
             expected: 1,
             tx: vec![0; SEND + MAX_DATAGRAM].into(),
             carried: None,
+            more: false,
+            share: SHARE,
         }
     }
     /// The socket was replaced.
@@ -83,16 +94,24 @@ impl Batch {
         }
     }
 
-    /// Send everything `endpoint` has ready.
+    /// Send what `endpoint` has ready: `all` of it, or for about as long as a share. If
+    /// something is left, `more` is true.
     pub async fn flush(
         &mut self,
         now: Instant,
         endpoint: &mut Endpoint,
         socket: &UdpSocket,
         connected: bool,
+        all: bool,
     ) {
         let mut row = 0;
+        let since = time::Instant::now();
+        self.more = true;
         loop {
+            if !all && row >= SEGMENTS && since.elapsed() >= self.share {
+                self.more = self.carried.is_some() || endpoint.has_due();
+                return;
+            }
             if row >= BURST {
                 self.enable(socket);
             }
@@ -162,7 +181,10 @@ impl Batch {
             row += count;
             // Whatever goes wrong counts as packet loss.
             match parts[..used] {
-                [] => return,
+                [] => {
+                    self.more = false;
+                    return;
+                }
                 [p] if count == 1 => transmit(socket, &self.tx[..len], p.to, connected).await,
                 ref parts => self.send_batch(socket, parts).await,
             }

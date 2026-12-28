@@ -119,6 +119,8 @@ impl std::error::Error for PipeError {}
 struct Shared<T> {
     state: Mutex<T>,
     changed: Notify,
+    /// The part let go of it. Wakes all who wait, as an offer may have clones.
+    over: Notify,
 }
 impl<T> Shared<T> {
     fn lock(&self) -> MutexGuard<'_, T> {
@@ -185,6 +187,45 @@ impl PipeWriter {
             self.touch().await?;
             if bytes.is_empty() {
                 return Ok(());
+            }
+            self.shared.changed.notified().await;
+        }
+    }
+    /// As much of the beginning of `bytes` as there is room for right now, and how much that
+    /// was. Never waits, for programs with a loop of their own. After less than all of it, wait
+    /// for `writable`.
+    pub fn try_write(&mut self, bytes: &[u8]) -> Result<usize, PipeError> {
+        let mut s = self.shared.lock();
+        if let Some(outcome) = s.outcome {
+            return Err(outcome.err().unwrap_or(PipeError::Lost));
+        }
+        let taken = bytes.len().min(STAGED - s.staged.len());
+        s.staged.extend(&bytes[..taken]);
+        drop(s);
+        nudge(&self.handle, self.peer);
+        Ok(taken)
+    }
+    /// Waits until there is room for 64 KiB. Cancelling it loses nothing.
+    pub async fn writable(&mut self) -> Result<(), PipeError> {
+        loop {
+            {
+                let s = self.shared.lock();
+                if let Some(outcome) = s.outcome {
+                    return Err(outcome.err().unwrap_or(PipeError::Lost));
+                }
+                if s.staged.len() <= STAGED / 2 {
+                    return Ok(());
+                }
+            }
+            self.shared.changed.notified().await;
+        }
+    }
+    /// Waits until the pipe takes no more, and says why. So a program that has nothing to write
+    /// at the moment also hears of it. Cancelling it loses nothing.
+    pub async fn stopped(&mut self) -> PipeError {
+        loop {
+            if let Some(outcome) = self.shared.lock().outcome {
+                return outcome.err().unwrap_or(PipeError::Lost);
             }
             self.shared.changed.notified().await;
         }
@@ -294,6 +335,19 @@ impl PipeOffer {
         drop(s);
         if let Some(handle) = &self.back.0 {
             nudge(handle, self.inner.peer);
+        }
+    }
+    /// Waits until the writer took this back or the session ended, and says which. Accepting it
+    /// then gives no bytes any more. For a program that keeps offers while it decides: the peer may make
+    /// and take back any number of them. Cancelling it loses nothing.
+    pub async fn withdrawn(&self) -> PipeError {
+        loop {
+            // Made before the look, so that it hears of what happens after that.
+            let over = self.inner.shared.over.notified();
+            if let Some(error) = self.inner.shared.lock().failed {
+                return error;
+            }
+            over.await;
         }
     }
     pub(crate) fn attach(&mut self, handle: &Handle) {
@@ -531,6 +585,7 @@ impl Drop for Incoming {
         s.failed.get_or_insert(PipeError::Lost);
         drop(s);
         self.shared.changed.notify_one();
+        self.shared.over.notify_waiters();
     }
 }
 

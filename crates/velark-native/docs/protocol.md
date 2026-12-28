@@ -62,8 +62,8 @@ this holds, and otherwise asks:
 
 * The INIT is an ordinary one. One with room for an early message always needs a cookie
   or a token.
-* It is one of the first `quick_handshakes_per_second` requests of this second, 50 by
-  default. They also count towards `handshakes_per_second`, so the total work has the
+* It is within `quick_handshakes_per_second`, 50 by default: so many at once after a quiet
+  second, and then one for every 20 ms. They also count towards `handshakes_per_second`, so the total work has the
   same bound as before. 0 turns this off.
 * Fewer than a quarter of `max_half_open` sessions, and of `max_sessions`, wait for
   clients that were answered this way.
@@ -186,6 +186,13 @@ sender also jumps to the next epoch boundary after 120 seconds of key use. No
 negotiation is involved. A receiver tries the next epoch's key when a packet
 number calls for it, and moves on only if that packet authenticates. It keeps the
 previous key for 3 seconds for reordered packets.
+
+Every change costs a receiver several times what a packet does, so it takes only 64 in a
+row, and one more for each 10 ms that has passed. It drops a packet that would change
+keys sooner, before it derives anything. As after a loss, a later packet under the same keys
+does it, unless the peer has gone on to yet other keys meanwhile. Senders that keep to the
+rules above stay far below that: 64 changes by time are more than two hours of packets that
+all waited for the receiver, and nobody sends 2^20 packets in 10 ms.
 
 A jump leaves the replay window behind, so packets that it overtakes are dropped
 whatever their key. Repairs replace what is reliable or repaired. The acknowledgement
@@ -535,6 +542,7 @@ packet. Long-term private keys, the OS random source and both hosts are trusted.
 | Memory exhaustion | Caps on sessions, half-open sessions, channels, windows, queues and reassembly, listed above |
 | Misuse of repair | Parity rows, counts and lengths are checked before use. A finished message ignores further frames. Sums are limited in number, span and size, and only messages come out of them. Forged loss reports only make a sender spend its own bounded redundancy |
 | CPU exhaustion by handshake | A global rate limit, of which requests without a cookie get a part |
+| CPU exhaustion by changes of keys | A limit on how often a peer may change them |
 | Optimistic ACKs | Random skipped packet numbers |
 | Redirecting a session with copied packets | A new address must return a token before it receives anything else |
 | ICMP forgeries | Ignored; only the idle timeout ends a silent session |

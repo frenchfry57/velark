@@ -5,24 +5,29 @@ on:
 permissions:
   contents: read
 jobs:
-  mutations:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  c:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      - name: mutations
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p velark-c --features kit --all-targets -- -D warnings
+        if: always()
+      - run: cargo test --locked --release -p velark-c --features kit
+        if: always()
+      - run: bash crates/velark-c/tests/languages.sh
+        if: always()
+      - name: thirty times
+        if: always()
         run: |
-          set +e
-          try() {
-            if git diff --quiet; then echo "@ $1: NOT CHANGED"; return; fi
-            cargo +stable test --locked --release -p velark-kit --lib -- rooms:: state:: > t.txt 2>&1
-            echo "@ $1: $(grep '^test result\|^error' t.txt | head -1)"; grep "FAILED$" t.txt | sed 's/^/@    /'; git checkout -q crates
-          }
-          R=crates/velark-kit/src/rooms.rs; S=crates/velark-kit/src/state.rs
-          sed -i '0,/^            kept: false,/s//            kept: true,/' $R; try "every room is kept"
-          sed -i 's/^            kept: false,/            kept: true,/' $R; git diff --stat; try "every room is kept"
-          sed -i 's/^        room.kept = false;$//' $R; try "close does not end it"
-      - run: rustup component add rustfmt && cargo +stable fmt --all --check
+          for i in $(seq 30); do cargo test -q --locked --release -p velark-c --features kit --lib a_room_stays > t.txt 2>&1 || { echo "@ round $i failed"; cat t.txt; exit 1; }; done; echo "@ 30 rounds passed"

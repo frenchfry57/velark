@@ -213,6 +213,28 @@ pub enum Event<'a> {
     },
 }
 
+/// So many per second, with as many at once after a quiet second. What was used comes back
+/// bit by bit. If all of it came back at once, whoever is there at that moment would take
+/// it, and those who wait between two tries might never get any.
+#[derive(Clone, Copy)]
+struct Allowance(
+    /// When all of it is there again.
+    Instant,
+);
+impl Allowance {
+    fn left(self, now: Instant, per_second: u32) -> bool {
+        const SECOND: Duration = Duration::from_secs(1);
+        per_second > 0 && self.0.saturating_duration_since(now) + SECOND / per_second <= SECOND
+    }
+    fn take(&mut self, now: Instant, per_second: u32) -> bool {
+        let left = self.left(now, per_second);
+        if left {
+            self.0 = self.0.max(now) + Duration::from_secs(1) / per_second;
+        }
+        left
+    }
+}
+
 /// When something left, if it did so only once.
 #[derive(Clone, Copy)]
 enum Once {
@@ -326,11 +348,12 @@ pub struct Endpoint {
     /// Like `wake`, each minimum may be early but never late. Moving or
     /// cancelling a timer need not scan its block to update the minimum.
     block_due: Vec<Instant>,
-    handshake_credit: u32,
-    quick_credit: u32,
-    credit_at: Instant,
-    /// Handshakes of this second by host, so that none uses up the credit of all.
-    by_host: HashMap<u64, u32>,
+    handshakes: Allowance,
+    quick_handshakes: Allowance,
+    /// By host, so that none uses up what is there for all.
+    by_host: HashMap<u64, Allowance>,
+    /// When hosts that have been quiet were last forgotten.
+    swept: Instant,
     /// Makes ids and seeds repeatable in the fuzzer.
     #[cfg(test)]
     dice: std::cell::Cell<Option<u64>>,
@@ -366,10 +389,10 @@ impl Endpoint {
             wake: Instant::FAR,
             due: Vec::new(),
             block_due: Vec::new(),
-            handshake_credit: config.handshakes_per_second,
-            quick_credit: config.quick_handshakes_per_second,
-            credit_at: now,
+            handshakes: Allowance(now),
+            quick_handshakes: Allowance(now),
             by_host: HashMap::new(),
+            swept: now,
             config,
             #[cfg(test)]
             dice: Default::default(),
@@ -1193,17 +1216,20 @@ impl Endpoint {
     /// Whether to answer a client that has not proved its address. Such requests may be
     /// forged, so they get only a part of everything they use up.
     fn quick(&mut self, now: Instant, init: &Init<'_>) -> bool {
-        self.refill(now);
         let (sessions, half_open) = (self.config.max_sessions, self.config.max_half_open);
-        if self.quick_credit == 0
-            || self.handshake_credit == 0
+        let config = &self.config;
+        if !self
+            .quick_handshakes
+            .left(now, config.quick_handshakes_per_second)
+            || !self.handshakes.left(now, config.handshakes_per_second)
             || self.attempts.len() >= half_open
             || self.sessions() >= sessions - sessions / 4
         {
             return false;
         }
         // Looking has a price, so it is limited as well.
-        self.quick_credit -= 1;
+        self.quick_handshakes
+            .take(now, config.quick_handshakes_per_second);
         let waiting = self.attempts.values().filter(|id| {
             matches!(self.entry(**id).map(|e| &e.kind), Some(Kind::Open(s))
                 if s.half_open.as_ref().is_some_and(|h| h.quick))
@@ -1212,30 +1238,28 @@ impl Endpoint {
         let repeated = (self.attempts.keys()).any(|a| (a.1, a.2) == (init.cid, init.nonce));
         !repeated && waiting.count() < half_open.min(sessions) / 4
     }
-    fn refill(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.credit_at) >= Duration::from_secs(1) {
-            self.credit_at = now;
-            self.by_host.clear();
-            self.handshake_credit = self.config.handshakes_per_second;
-            self.quick_credit = self.config.quick_handshakes_per_second;
+    /// Those that have all of their allowance again.
+    fn forget_hosts(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.swept) >= Duration::from_secs(1) {
+            self.swept = now;
+            self.by_host.retain(|_, a| a.0 > now);
         }
     }
     /// `proven` is the address of the client if it receives there. A forged request must not
     /// count against the address it names.
     fn handshake_allowed(&mut self, now: Instant, proven: Option<IpAddr>) -> bool {
-        self.refill(now);
-        if self.handshake_credit == 0 {
+        let most = self.config.handshakes_per_second;
+        if !self.handshakes.left(now, most) {
             return false;
         }
         if let Some(ip) = proven {
-            let used = self.by_host.entry(host(ip)).or_default();
-            if *used >= self.config.handshakes_per_second.div_ceil(4) {
+            self.forget_hosts(now);
+            let its = self.by_host.entry(host(ip)).or_insert(Allowance(now));
+            if !its.take(now, most.div_ceil(4)) {
                 return false;
             }
-            *used += 1;
         }
-        self.handshake_credit -= 1;
-        true
+        self.handshakes.take(now, most)
     }
 
     /// A newly confirmed session replaces the oldest ones above the per-peer cap.
@@ -1359,6 +1383,11 @@ impl Endpoint {
     pub(crate) fn at_rest(&self, now: Instant) -> bool {
         self.active.is_empty() && self.next_timeout_at() > now
     }
+    /// Something may be left to transmit.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn has_due(&self) -> bool {
+        !self.active.is_empty()
+    }
     pub(crate) fn clock(&self) -> Clock {
         self.clock
     }
@@ -1464,6 +1493,37 @@ mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// All of it used to come back once a second, so whoever just missed it waited that long.
+    #[test]
+    fn handshakes_come_back_bit_by_bit() {
+        let start = time::Instant::now();
+        let identity = Identity::generate().unwrap();
+        let mut e = Endpoint::new(start, Config::new(identity, vec![])).unwrap();
+        let ip = |last| Some(IpAddr::from([192, 0, 2, last]));
+        let begin = e.clock.read(start);
+        let mut taken = |ms, last| {
+            let now = begin + Duration::from_millis(ms);
+            (0..1000)
+                .filter(|_| e.handshake_allowed(now, ip(last)))
+                .count()
+        };
+        // A quarter of the 200 for one address, and what is left for the others.
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(|last| taken(0, last)),
+            [50, 50, 50, 50, 0]
+        );
+        assert_eq!(taken(4, 5), 0);
+        assert_eq!(taken(100, 5), 20);
+        assert_eq!(taken(200, 1), 10);
+        assert_eq!(taken(5000, 1), 50);
+        assert_eq!(e.by_host.len(), 1, "quiet hosts are forgotten");
+
+        let now = begin + Duration::from_secs(9);
+        assert!(!Allowance(begin).take(now, 0));
+        let mut endless = Allowance(begin);
+        assert!((0..100_000).all(|_| endless.take(now, u32::MAX)));
+    }
 
     /// How long client and server wait before they send their first message again if it is lost,
     /// on a path of 10 ms. With `again` the handshake needed a second try.

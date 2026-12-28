@@ -67,7 +67,7 @@ velark_send(socket, session, 1, &position, sizeof position);
   one round trip and not two: 102 ms where it was 204, at a round trip of 100 ms. Such a message has weaker protection, so read
   [the header](include/velark.h) before you use it.
 
-## Rooms, shared state, calls and streams
+## Rooms, shared state, calls, streams and files
 
 [velark-kit](../velark-kit/README.md) has the same kind of interface,
 [velark_kit.h](include/velark_kit.h), in a library built with
@@ -88,12 +88,27 @@ cargo build --release -p velark-c --features kit
 * The way through that thread costs little: a call and its answer take 74 µs (median, 163 µs p99)
   between two nodes on one Windows PC over loopback, and `velark_node_next` without an event 0.2 µs.
 
+A room ends when its last member leaves. One that `velark_node_open_room` made stays with its state
+until `velark_room_close`.
+
 A server that decides what happens calls `velark_room_hear` to get what clients send in streams,
 and `velark_room_open_stream_to` to tell each of them something else. Both are explained in
 [the kit](../velark-kit/README.md#a-server-that-decides).
 
-Missing in it: pipes for files, routes that limit who hears a stream, and direct connections
-between clients.
+A file, or anything else that is large, goes through a pipe. [examples/file.c](examples/file.c)
+sends one and makes calls meanwhile:
+
+* `velark_node_open_pipe` starts it, and the other side takes or refuses the offer.
+* `velark_pipe_write` takes as much as there is room for and says how much that was. Go on at the
+  next `VELARK_KIT_PIPE_WRITABLE`, so a file of any size needs little memory on both sides.
+* `VELARK_KIT_PIPE_ENDED` without an error means that the other side has taken every byte.
+
+`velark_room_route` limits who hears a member, for example to the players near it.
+
+Two clients can also go past the server. It calls `velark_node_introduce`, both get
+`VELARK_KIT_INTRODUCED`, and `velark_node_meet` gives each a node of its own for the other. If their
+routers let nothing through, that node says so and both carry on through the server. See
+[the kit](../velark-kit/README.md#straight-to-another-client).
 
 ## Safety
 

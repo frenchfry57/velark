@@ -268,7 +268,7 @@ fn thousands_of_sessions_leave_nothing_behind() {
     let later = server.clock.read(now + time::Duration::from_secs(2 * 3600));
     server.decided.room(later);
     server.tokens.spent.room(later);
-    server.refill(later);
+    server.forget_hosts(later);
     assert_eq!(server.decided.len(), 0);
     assert_eq!(server.tokens.spent.len(), 0);
 }
