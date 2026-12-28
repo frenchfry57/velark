@@ -59,26 +59,26 @@ The line holds the address of the server and its public key, so that nobody else
 
 ```console
 $ velark-demo bots 8 127.0.0.1:7777/5d1c... --loss 20 --delay 40 --jitter 10 --rate 20 --file
-positions  19414 of 19664 arrived (98.7 %)
-           later than the fastest by 10.3 ms (half), 64.1 ms (99 of 100)
+positions  19866 of 19914 arrived (99.8 %)
+           later than the fastest by 9.9 ms (half), 44.7 ms (99 of 100)
 chat       79 lines said, 553 heard by the others
-calls      103 answered, 0 not, in 94.0 ms (half), 148.2 ms (99 of 100)
-coins      17 taken, 0 calls without an answer
-file       1.0 MB sent meanwhile
+calls      103 answered, 0 not, in 92.1 ms (half), 116.0 ms (99 of 100)
+coins      13 taken, 0 refused as too far away, 0 calls without an answer
+file       4.5 MB sent meanwhile
 sessions   0 lost
 at the end all heard everything and agree on the state
 ```
 
-With `--file` one of the bots sends big files meanwhile. What it cost in one run of each on a Linux machine of GitHub, with 8 bots on lines of 20 Mbit/s:
+With `--file` one of the bots sends big files meanwhile. What it cost on a Linux machine of GitHub, the middle of three runs of ten seconds in each column, with 8 bots on lines of 20 Mbit/s:
 
 | Line | File | Positions that arrived | Later than the fastest, 99 of 100 | Calls, half / 99 of 100 |
 | --- | --- | --: | --: | --: |
-| 20 ms | – | 100.0 % | 2.9 ms | 42.2 / 43.8 ms |
-| 20 ms | 23.8 MB | 100.0 % | 12.8 ms | 42.3 / 53.1 ms |
-| 40 to 50 ms, 20 % lost | – | 99.2 % | 72.5 ms | 93.4 / 115.9 ms |
-| 40 to 50 ms, 20 % lost | 1.0 MB | 98.7 % | 64.1 ms | 94.0 / 148.2 ms |
+| 20 ms | – | 100.0 % | 2.7 ms | 42.1 / 43.2 ms |
+| 20 ms | 24.1 MB | 100.0 % | 11.7 ms | 42.2 / 53.0 ms |
+| 40 to 50 ms, 20 % lost | – | 99.9 % | 39.1 ms | 93.4 / 116.1 ms |
+| 40 to 50 ms, 20 % lost | 4.5 MB | 99.8 % | 49.5 ms | 93.3 / 123.6 ms |
 
-A position goes over two such lines, from one bot to the server and on to the next. Only one bot of the eight shares its line with the file. The file itself suffers from the loss: it gets less than 1 of the 20 Mbit/s.
+A position goes over two such lines, from one bot to the server and on to the next. Only one bot of the eight shares its line with the file. The file itself suffers from the loss: 1.7 to 5.8 MB in ten seconds are 1 to 5 of the 20 Mbit/s.
 
 ## What is in it
 
@@ -86,7 +86,8 @@ A position goes over two such lines, from one bot to the server and on to the ne
 | --- | --- | --- |
 | Movement | A stream of `StreamKind::Data` with 30 positions a second. Only the newest counts, and `Track` moves evenly between the last two | `player.rs`, `track.rs` |
 | Chat | `room.send`, which the server passes on with `send_to_others` | `player.rs`, `host.rs` |
-| Coins, names and scores | The state of the room, which only the server sets | `host.rs` |
+| Where players may be | The server hears the positions as well, with `room.hear`, and follows them as far as one can walk | `host.rs` |
+| Coins, names and scores | The state of the room, which only the server sets. It made the room with `node.open_room`, so the coins stay when nobody is there | `host.rs` |
 | Taking a coin, the dice | `node.call`. It runs at most once, so no coin counts twice | `player.rs`, `host.rs` |
 | The big file | `node.open_pipe` | `player.rs`, `host.rs` |
 | Coming back | The kit dials and joins again. Only the stream has to be opened again | `Event::Rejoined` in `player.rs` |
@@ -97,7 +98,7 @@ To start something of your own, copy `player.rs` and `host.rs` and replace `aren
 
 What it leaves out:
 
-* **The server believes where players say they are.** It passes streams on, and its application does not see them. So a changed program could take every coin.
+* **The server knows where players are, but tells the others what players say.** It follows the positions no faster than one can walk, and gives a coin only to somebody who can be there. A changed program that jumps gains the few cells of leeway that lost positions make necessary, and no more, but the others still see it jump. For more, let only the server hear the positions, with `Hear::Alone`, and send its own to everybody.
 * **Everybody with the line gets in.** To admit only some, give `Node::listen` their keys.
 * A player has a new key each time, so points last through a lost connection but not through a new start. `stored_identity` would keep the key.
 

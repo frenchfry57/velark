@@ -1,12 +1,14 @@
 //! What host and players agree on: the arena, and what their messages look like.
-use std::{fmt, net::SocketAddr, str::FromStr};
-use velark_kit::{MemberId, PublicKey, key_from_text, key_to_text};
+
+use velark_kit::MemberId;
 
 /// The only room of the server.
 pub const ROOM: &str = "arena";
 pub const WIDTH: u8 = 42;
 pub const HEIGHT: u8 = 28;
 pub const COINS: u32 = 4;
+/// Cells a second that somebody at the keyboard makes. Bots are slower.
+pub const SPEED: f32 = 14.0;
 pub const MAX_NAME: usize = 12;
 pub const MAX_CHAT: usize = 200;
 
@@ -22,6 +24,8 @@ pub const PING: u16 = 3;
 /// Somebody else had the coin first.
 pub const TOO_LATE: u16 = 1;
 pub const NOT_UNDERSTOOD: u16 = 2;
+/// The server does not believe that the player is at that coin.
+pub const TOO_FAR: u16 = 3;
 /// To a join without a usable name, or to another room.
 pub const NOT_WELCOME: u8 = 1;
 
@@ -93,8 +97,22 @@ impl Spot {
             y: self.y.clamp(0.0, f32::from(HEIGHT) - 0.01),
         }
     }
-    pub fn touches(self, (x, y): (u8, u8)) -> bool {
-        (self.x - f32::from(x) - 0.5).abs() < 1.2 && (self.y - f32::from(y) - 0.5).abs() < 1.7
+    /// On the way to `to`, but at most `far` from here.
+    pub fn towards(self, to: Self, far: f32) -> Self {
+        let (x, y) = (to.x - self.x, to.y - self.y);
+        let part = (far / x.hypot(y)).min(1.0);
+        Self {
+            x: self.x + x * part,
+            y: self.y + y * part,
+        }
+    }
+    pub fn touches(self, place: (u8, u8)) -> bool {
+        self.near(place, 0.0)
+    }
+    /// Whether it would touch that place if it were up to `more` closer.
+    pub fn near(self, (x, y): (u8, u8), more: f32) -> bool {
+        (self.x - f32::from(x) - 0.5).abs() < 1.2 + more
+            && (self.y - f32::from(y) - 0.5).abs() < 1.7 + more
     }
 }
 
@@ -105,28 +123,6 @@ impl Spot {
 pub fn clean(text: &str, most: usize) -> String {
     let visible = text.chars().filter(|c| !c.is_control());
     visible.take(most).collect::<String>().trim().to_owned()
-}
-
-/// Where the server is and how to recognise it, in one word: `192.0.2.1:7777/<64 digits>`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Invite {
-    pub addr: SocketAddr,
-    pub key: PublicKey,
-}
-impl fmt::Display for Invite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.addr, key_to_text(&self.key))
-    }
-}
-impl FromStr for Invite {
-    type Err = &'static str;
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (addr, key) = text.trim().split_once('/').ok_or("no / in the line")?;
-        Ok(Self {
-            addr: addr.parse().map_err(|_| "bad address in the line")?,
-            key: key_from_text(key).ok_or("the key after the / has 64 hex digits")?,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -156,17 +152,23 @@ mod tests {
         assert!((corner.x - read.x).abs() < 0.01 && read.y == 27.5);
         assert_eq!(Spot::read(b"abc"), None);
 
-        for addr in ["127.0.0.1:7777", "[::1]:7777"] {
-            let addr = addr.parse().unwrap();
-            let invite = Invite { addr, key: [9; 32] };
-            assert_eq!(invite.to_string().parse(), Ok(invite));
-        }
-        assert!("127.0.0.1:7777".parse::<Invite>().is_err());
     }
 
     #[test]
     fn nobody_controls_the_terminal_of_others() {
         assert_eq!(clean(" \x1b[2JAnn\r\n\u{9b}5m ", 20), "[2JAnn5m");
         assert_eq!(clean("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn nobody_gets_further_than_they_may() {
+        let start = Spot { x: 1.0, y: 1.0 };
+        let goal = Spot { x: 4.0, y: 5.0 };
+        assert_eq!(start.towards(goal, 2.5), Spot { x: 2.5, y: 3.0 });
+        assert_eq!(start.towards(goal, 9.0), goal);
+        // Standing still is no division by zero.
+        assert_eq!(goal.towards(goal, 0.0), goal);
+        assert!(goal.touches((3, 4)) && !goal.touches((8, 4)));
+        assert!(goal.near((8, 4), 4.0) && !goal.near((9, 4), 4.0));
     }
 }

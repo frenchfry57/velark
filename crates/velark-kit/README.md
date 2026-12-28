@@ -42,7 +42,7 @@ guest.close().await;
 | You have | Use | Why |
 | --- | --- | --- |
 | Chat, commands, anything under 64 kB that must arrive | `room.send` | In order, once |
-| A question with an answer | `node.call` | Runs at most once |
+| A question with an answer | `node.call` | Runs at most once. Calls made at the same time may arrive in any order |
 | Values that everybody should agree on: scores, doors, settings | `room.set` on the server | Everybody ends up with the newest |
 | The same for some of them: cards in a hand, who is near | `room.set_for` on the server | Nobody else learns of it |
 | Positions, pointers, input, sensors | a stream of `StreamKind::Data` | At once or not at all |
@@ -202,7 +202,7 @@ if let Event::Pipe(offer) = server.next().await? {
 
 * **All or an error.** `read` returns `None` only after the last byte. If the writer goes away before `finish`, it is an error, so half a file never looks like a whole one.
 * **Everything else goes first.** Voice, calls, messages and state do not wait behind a pipe in the sender. What a slow line has already taken, they do wait for, so a pipe has less on the way when it takes longer to arrive than losses explain.
-* **A slow reader holds up only its own pipe**, and the peer makes us hold at most 640 KiB for each. Four run at once between two peers in each direction, and up to 60 more wait for their turn.
+* **A slow reader holds up only its own pipe**, and the peer makes us hold at most 640 KiB for each, or 1920 KiB on a client that receives from its server. Four run at once between two peers in each direction, and up to 60 more wait for their turn.
 * **To another client** it goes through the server, which opens a second pipe with `open_pipe_to` and writes what it reads. It then goes as fast as the slower of the two.
 * A pipe ends with its session. To go on after a lost connection, open a new one and say in the label where to start.
 * `open_pipe` fails with `Unsupported` if the peer is older than pipes.

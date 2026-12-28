@@ -212,7 +212,10 @@ impl Game {
         let mut current_again = vec![];
         for event in std::mem::take(&mut self.w.nodes[i].events) {
             let current = |rooms: &[Known], id| rooms.iter().position(|r| !r.old && r.id == id);
-            let old = |rooms: &[Known], id| rooms.iter().position(|r| r.old && r.id == id);
+            let old = |rooms: &[Known], was| {
+                let mut all = rooms.iter();
+                all.position(|r| r.old && number(r.id, r.era) == was)
+            };
             match event {
                 Event::State { room, key, value } => {
                     let room = room.id();

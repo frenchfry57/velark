@@ -75,6 +75,9 @@ pub struct ChannelConfig {
     /// Repair a lost unordered message at once and not only in time for `max_age`. See
     /// [`ChannelConfig::prompt`]. Off by default.
     pub prompt: bool,
+    /// How many packets in a row may leave without this channel while it waits, or 0 for any
+    /// number. See [`ChannelConfig::patience`]. 0 by default.
+    pub patience: u8,
 }
 impl ChannelConfig {
     fn new(id: u8, mode: Mode) -> Self {
@@ -91,6 +94,7 @@ impl ChannelConfig {
             early: false,
             repair: true,
             prompt: false,
+            patience: 0,
         }
     }
     /// A channel with [`Mode::Unordered`] and the default settings.
@@ -163,6 +167,17 @@ impl ChannelConfig {
     /// trip. Only affects the sender. No effect on other channels.
     pub fn prompt(mut self, on: bool) -> Self {
         self.prompt = on;
+        self
+    }
+
+    /// Without this, channels of a lower [`priority`](#structfield.priority) value that always
+    /// have something to send keep this one waiting for as long as they do. With it, once
+    /// `packets` packets in a row had nothing of this channel although it was waiting, it goes
+    /// first in the next one. So it always gets at least about one packet in `packets + 1`,
+    /// and nothing changes for the others while the line has room for all. For what has to
+    /// arrive even if voice or video is more than the line can carry. Only affects the sender.
+    pub fn patience(mut self, packets: u8) -> Self {
+        self.patience = packets;
         self
     }
 

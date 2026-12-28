@@ -2,7 +2,7 @@
 use super::{RawKitEvent, constants::*};
 use crate::{Failure, Outcome, constants::*};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::SocketAddr,
     pin::{Pin, pin},
@@ -60,10 +60,10 @@ pub struct Node {
     asks: HashMap<u32, JoinRequest>,
     calls: HashMap<u32, Call>,
     streams: HashMap<u32, (u64, Stream)>,
-    /// The rooms of a client, by the id that `Rejoined` names them with.
+    /// The rooms of a client, by the id that they have in this session.
     rooms: HashMap<u16, u64>,
     /// Those of a session that was lost.
-    parked: HashMap<u16, u64>,
+    parked: HashSet<u64>,
     /// Joins without an answer.
     joins: usize,
     /// What the caller must not see before the answer to a join.
@@ -117,7 +117,7 @@ impl Node {
             calls: HashMap::new(),
             streams: HashMap::new(),
             rooms: HashMap::new(),
-            parked: HashMap::new(),
+            parked: HashSet::new(),
             joins: 0,
             held: None,
             last_number: 0,
@@ -349,7 +349,7 @@ impl Node {
             } => {
                 self.asks.retain(|_, a| a.peer() != peer);
                 self.calls.retain(|_, c| c.peer() != peer);
-                self.parked.extend(self.rooms.drain());
+                self.parked.extend(self.rooms.drain().map(|(_, room)| room));
                 self.streams.clear();
                 let (reason, code) = reason_code(reason);
                 RawKitEvent {
@@ -402,7 +402,7 @@ impl Node {
                 }
             }
             Event::Rejoined { room, was } => {
-                let old = self.parked.remove(&was.get()).unwrap_or(0);
+                let old = self.parked.take(&was).unwrap_or(0);
                 self.rooms.insert(room.id().get(), room.number());
                 RawKitEvent {
                     room: room.number(),
@@ -413,7 +413,7 @@ impl Node {
             Event::RejoinFailed { was, error } => {
                 let (error, code) = join_error(error);
                 RawKitEvent {
-                    value: self.parked.remove(&was.get()).unwrap_or(0),
+                    value: self.parked.take(&was).unwrap_or(0),
                     error,
                     code,
                     ..new(VELARK_KIT_REJOIN_FAILED)
@@ -515,7 +515,7 @@ impl Node {
     }
     fn forget(&mut self, room: u64) {
         self.rooms.retain(|_, r| *r != room);
-        self.parked.retain(|_, r| *r != room);
+        self.parked.remove(&room);
         self.streams.retain(|_, (r, _)| *r != room);
     }
 

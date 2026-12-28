@@ -21,7 +21,7 @@ use std::{
 use velark_sys::{Zeroizing, random};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
+const HANDSHAKE_RETRY: Duration = Duration::from_millis(150);
 /// The longest pause between two tries. If it kept doubling, five would be all.
 const HANDSHAKE_SLOWEST: Duration = Duration::from_millis(500);
 /// Seconds after a dial's message arrived in which another INIT of it may be valid: the
@@ -213,6 +213,28 @@ pub enum Event<'a> {
     },
 }
 
+/// When something left, if it did so only once.
+#[derive(Clone, Copy)]
+enum Once {
+    Never,
+    At(Instant),
+    Repeated,
+}
+impl Once {
+    fn again(&mut self, now: Instant) {
+        *self = match self {
+            Self::Never => Self::At(now),
+            _ => Self::Repeated,
+        };
+    }
+    fn since(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::At(at) => Some(now.saturating_duration_since(at)),
+            _ => None,
+        }
+    }
+}
+
 struct Dialing {
     initiator: Initiator,
     peer: PublicKey,
@@ -221,6 +243,9 @@ struct Dialing {
     retry: Duration,
     cookies: u8,
     due: bool,
+    /// When the packet left, as long as it did so once. Of several nobody knows which one was
+    /// answered.
+    sent: Once,
 }
 struct Session {
     conn: Connection,
@@ -246,6 +271,8 @@ struct HalfOpen {
     quick: bool,
     /// The application knows of the session because an early message came with it.
     announced: bool,
+    /// When the response left.
+    sent: Once,
 }
 impl Session {
     /// Ready for the application, even if the client has yet to confirm the keys.
@@ -572,6 +599,7 @@ impl Endpoint {
                 retry: HANDSHAKE_RETRY,
                 cookies: 0,
                 due: true,
+                sent: Once::Never,
             })),
         });
         self.touch(id);
@@ -799,6 +827,9 @@ impl Endpoint {
         let s = self.session_mut(id)?;
         let h = s.half_open.take()?;
         s.opened = now;
+        if let Some(took) = h.sent.since(now) {
+            s.conn.recovery.expect(took);
+        }
         let peer = s.peer;
         self.attempts.remove(&h.attempt);
         if !h.announced {
@@ -841,6 +872,10 @@ impl Endpoint {
         {
             d.cookies += 1;
             d.due = true;
+            // The packet with the cookie is another one.
+            if let Once::At(_) = d.sent {
+                d.sent = Once::Never;
+            }
             self.touch(id);
         } else if kind == PKT_RESPONSE && d.initiator.response(datagram) {
             let peer = d.peer;
@@ -942,9 +977,9 @@ impl Endpoint {
         let Some(entry) = self.entries[id.index()].take() else {
             return;
         };
-        let keys = match entry.kind {
-            Kind::Dialing(d) => d.initiator.finish(),
-            Kind::Open(_) => None,
+        let (took, keys) = match entry.kind {
+            Kind::Dialing(d) => (d.sent.since(now), d.initiator.finish()),
+            Kind::Open(_) => (None, None),
         };
         let (Some((keys, granted)), Some(seed)) = (keys, seed) else {
             self.release(id);
@@ -960,6 +995,9 @@ impl Endpoint {
         );
         if self.large {
             conn.allow_large();
+        }
+        if let Some(took) = took {
+            conn.recovery.expect(took);
         }
         conn.ping();
         if let Some((channel, data)) = &granted.refused {
@@ -1020,6 +1058,7 @@ impl Endpoint {
                 && let Some(h) = &mut s.half_open
             {
                 h.quick &= !proven;
+                h.sent.again(now);
                 return Some(h.response.copy_to(out));
             }
             return None;
@@ -1108,6 +1147,7 @@ impl Endpoint {
                     response,
                     quick,
                     announced: taken.is_some(),
+                    sent: Once::At(now),
                 }),
                 inbound: true,
                 probe: None,
@@ -1261,6 +1301,7 @@ impl Endpoint {
             let sent = match &mut e.kind {
                 Kind::Dialing(d) if d.due => {
                     d.due = false;
+                    d.sent.again(now);
                     out[..BASE_DATAGRAM].copy_from_slice(&d.initiator.packet[..]);
                     Some(BASE_DATAGRAM)
                 }
@@ -1423,6 +1464,65 @@ mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long client and server wait before they send their first message again if it is lost,
+    /// on a path of 10 ms. With `again` the handshake needed a second try.
+    fn first_repairs(again: bool) -> [time::Duration; 2] {
+        let ms = time::Duration::from_millis;
+        let channels = || vec![crate::ChannelConfig::reliable(1)];
+        let (c, s) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (client, key) = (c.public(), s.public());
+        let mut now = time::Instant::now();
+        let mut server = Endpoint::new(now, Config::new(s, channels()).allow(client)).unwrap();
+        let mut client = Endpoint::new(now, Config::new(c, channels())).unwrap();
+        let mut out = [0; MAX_DATAGRAM];
+        let id = client.connect(now, addr(1), key).unwrap();
+        let (mut n, _) = client.poll_transmit(now, &mut out).unwrap();
+        if again {
+            assert!(client.poll_transmit(now, &mut [0; MAX_DATAGRAM]).is_none());
+            now = client.next_timeout().unwrap();
+            client.on_timeout(now, |_| panic!());
+            (n, _) = client.poll_transmit(now, &mut out).unwrap();
+        }
+        now += ms(5);
+        let mut init = out;
+        let n = server.receive(now, addr(2), &mut init[..n], &mut out, |_| {});
+        now += ms(5);
+        let mut response = out;
+        client.receive(now, addr(1), &mut response[..n.unwrap()], &mut out, |_| {});
+        // This tells the server that the client has the keys.
+        let (n, _) = client.poll_transmit(now, &mut out).unwrap();
+        let (mut confirm, mut met) = (out, None);
+        let arrival = now + ms(5);
+        server.receive(arrival, addr(2), &mut confirm[..n], &mut out, |e| {
+            if let Event::Connected { conn, .. } = e {
+                met = Some(conn);
+            }
+        });
+        let ends = [(&mut client, id, now), (&mut server, met.unwrap(), arrival)];
+        ends.map(|(end, id, now)| {
+            // All that leaves now is lost.
+            end.send(now, id, 1, b"first", &mut out).unwrap();
+            while end.poll_transmit(now, &mut out).is_some() {}
+            let mut at = now;
+            loop {
+                at = end.next_timeout().unwrap().max(at);
+                end.on_timeout(at, |_| panic!());
+                if end.poll_transmit(at, &mut out).is_some() {
+                    return at - now;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_loss_right_after_the_handshake_does_not_wait_as_on_a_long_path() {
+        let quick = first_repairs(false);
+        assert!(quick.iter().all(|t| t.as_millis() < 90), "{quick:?}");
+        // Nobody knows which of two tries was answered, so the client expects a long path.
+        let careful = first_repairs(true)[0];
+        assert!(careful.as_millis() >= 300, "{careful:?}");
+    }
 
     #[test]
     fn sparse_retries_cross_blocks_and_survive_slot_reuse() {

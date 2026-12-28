@@ -337,6 +337,9 @@ struct Turns {
     equals: Vec<(u8, u8)>,
     /// The slot to begin with, kept where its priority begins.
     begin: Vec<u8>,
+    /// The slots with a `patience`, and for each slot how many more packets it lets pass.
+    limited: Backlog,
+    patience: Vec<(u8, u8)>,
 }
 
 impl Turns {
@@ -349,7 +352,36 @@ impl Turns {
             equals.resize(start + run.len(), (start as u8, (start + run.len()) as u8));
         }
         let begin = equals.iter().map(|(start, _)| *start).collect();
-        Self { equals, begin }
+        let patience: Vec<_> = channels.iter().map(|c| c.cfg.patience).collect();
+        let mut limited = Backlog::default();
+        let with = |i: &usize| patience[*i] > 0;
+        (0..channels.len())
+            .filter(with)
+            .for_each(|i| limited.mark(i));
+        Self {
+            equals,
+            begin,
+            limited,
+            patience: patience.into_iter().map(|p| (p, p)).collect(),
+        }
+    }
+
+    /// The first slot of those `waiting` that has let enough packets pass. Counts this packet
+    /// for the others, and `served` starts anew.
+    #[inline]
+    fn overdue(&mut self, waiting: &Backlog) -> Option<usize> {
+        let mut limited = self.limited;
+        let mut overdue = None;
+        while let Some(i) = limited.first() {
+            limited.clear(i);
+            let (full, left) = &mut self.patience[i];
+            match (waiting.has(i), *left) {
+                (false, _) => *left = *full,
+                (true, 0) => overdue = overdue.or(Some(i)),
+                (true, _) => *left -= 1,
+            }
+        }
+        overdue
     }
 
     /// Take the slot that comes next out of those `left` for this packet.
@@ -370,6 +402,7 @@ impl Turns {
         let (start, end) = self.equals[i];
         let next = i as u8 + 1;
         self.begin[start as usize] = if next == end { start } else { next };
+        self.patience[i].1 = self.patience[i].0;
     }
 }
 
@@ -936,7 +969,9 @@ impl Connection {
             self.shield.begin();
             lazy = true;
             let mut left = self.backlog;
-            'fill: while let Some(i) = self.turns.next(&mut left) {
+            let mut overdue = self.turns.overdue(&left);
+            overdue.iter().for_each(|i| left.clear(*i));
+            'fill: while let Some(i) = overdue.take().or_else(|| self.turns.next(&mut left)) {
                 let c = &mut self.channels[i];
                 // A reliable segment loses nothing by sharing its fate with others.
                 w.end = match c.cfg.mode {

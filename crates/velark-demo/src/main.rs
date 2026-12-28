@@ -9,14 +9,14 @@ use std::{
 };
 use velark_demo::{
     Failure,
-    arena::{Invite, MAX_NAME, clean},
+    arena::{MAX_NAME, clean},
     bots::{self, Plan},
     host::Host,
     line::{Line, Weather},
     play,
     player::Player,
 };
-use velark_kit::{Identity, stored_identity};
+use velark_kit::{Identity, Invite, stored_identity};
 
 const USAGE: &str = "\
 Usage:

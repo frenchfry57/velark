@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     event::Reason,
     handle::Command,
+    hub::Parts,
     sim::{Link, Pipe, World},
 };
 use std::{
@@ -488,6 +489,99 @@ fn losses_on_a_long_way_do_not_slow_a_pipe_down() {
         println!("{delay} ms, jitter {jitter} ms: {speed:.0} kB/s");
         assert!(speed > least, "{speed:.0} kB/s at {delay} ms");
     }
+}
+
+/// A client takes more at once from its server than a server from a client. If one of them is
+/// from before that, both keep to what it knows.
+#[test]
+fn a_download_fills_a_fast_line_over_a_long_way() {
+    let speed = |from: usize, old: Option<usize>| {
+        let link = Link {
+            delay: Duration::from_millis(50),
+            ..Link::good()
+        };
+        let mut rig = Rig::unmet(12, link);
+        if let Some(old) = old {
+            rig.w.nodes[old].hub.without(FAR_PIPES);
+        }
+        assert!(rig.run(LONG, |r| r.apps.iter().all(|a| a.peer.is_some())));
+        rig.w.nodes[1].up = Some(Pipe::new(20_000_000, 2_000_000));
+        rig.w.nodes[1].down = Some(Pipe::new(20_000_000, 2_000_000));
+        let (start, data) = (rig.w.now, bytes(1, 40_000_000));
+        let sent = rig.send(from, b"", data.clone());
+        let reader = rig.offer(1 - from).accept().unwrap();
+        let read = rig.start(reader.read_to_end(data.len()));
+        assert!(rig.run(LONG, |_| got(&sent).is_some()));
+        assert_eq!(got(&sent), Some(Ok(())));
+        assert!(rig.alive() && got(&read) == Some(Ok(data)));
+        40.0 / (rig.w.now - start).as_secs_f64()
+    };
+    let (down, up) = (speed(0, None), speed(1, None));
+    let old = [0, 1].map(|old| speed(0, Some(old)));
+    println!("{down:.1} MB/s down, {up:.1} up, {old:.1?} down if one is old");
+    assert!(down > 12.0, "{down:.1} MB/s");
+    assert!(old.into_iter().chain([up]).all(|s| s > 4.0 && s < 7.0));
+}
+
+/// However much a pipe has on the way, a call beside it takes no more than the round trip.
+#[test]
+fn a_far_download_leaves_room_for_calls() {
+    let link = Link {
+        delay: Duration::from_millis(50),
+        ..Link::good()
+    };
+    let mut rig = Rig::new(12, link);
+    rig.w.nodes[1].down = Some(Pipe::new(60_000_000, 6_000_000));
+    let peer = rig.apps[0].peer;
+    let _sent = rig.send(0, b"", bytes(1, 80_000_000));
+    let reader = rig.offer(1).accept().unwrap();
+    rig.start(reader.read_to_end(80_000_000));
+    let (mut call, mut took) = (None, vec![]);
+    rig.run(Duration::from_secs(4), |r| {
+        let now = r.w.now;
+        let (at, answer) = call.get_or_insert_with(|| {
+            let hub = &mut r.w.nodes[0].hub;
+            let start = |p: &mut Parts, now, out: &mut Out| {
+                p.calls.start(now, peer, 1, b"", now + LONG, out)
+            };
+            (now, hub.with(now, start).unwrap())
+        });
+        if answer.try_recv().is_ok() {
+            took.push(now - *at);
+            call = None;
+        }
+        for event in std::mem::take(&mut r.apps[1].others) {
+            if let Event::Call(call) = event {
+                r.start(async move { call.answer(b"").await });
+            }
+        }
+        false
+    });
+    took.sort();
+    let half = took[took.len() / 2];
+    println!(
+        "{} calls beside a download, half within {half:?}",
+        took.len()
+    );
+    assert!(
+        took.len() > 30 && half < Duration::from_millis(110),
+        "{half:?}"
+    );
+}
+
+/// What a client does not read is bounded as well.
+#[test]
+fn a_client_that_does_not_read_holds_only_so_much() {
+    let mut rig = Rig::new(4, Link::good());
+    let _stuck = rig.send(0, b"stuck", bytes(1, 6_000_000));
+    let _reader = rig.offer(1).accept().unwrap();
+    rig.run(Duration::from_secs(5), |_| false);
+    let held = rig.w.nodes[1].hub.with(Instant::now(), |p, _, _| {
+        let pipes = p.pipes.peers.values().flat_map(|p| p.r#in.values());
+        pipes.map(|p| p.arrived).sum::<u64>()
+    });
+    assert_eq!(held, FAR_WINDOW as u64);
+    assert!(rig.alive());
 }
 
 #[test]

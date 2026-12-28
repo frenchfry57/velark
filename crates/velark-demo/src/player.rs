@@ -2,7 +2,7 @@
 //! as well as the one at the keyboard.
 use crate::{
     Failure,
-    arena::{Fact, GRAB, Invite, MAX_CHAT, PING, ROLL, ROOM, Spot, clean, read_state},
+    arena::{Fact, GRAB, MAX_CHAT, PING, ROLL, ROOM, Spot, TOO_FAR, clean, read_state},
     track::Track,
 };
 use std::{
@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{sync::watch, task::JoinHandle};
 use velark_kit::{
-    CallError, Error, Event, Identity, Limits, MemberId, Node, PipeError, PipeWriter, Quality,
+    CallError, Error, Event, Identity, Invite, Limits, MemberId, Node, PipeError, PipeWriter, Quality,
     Reason, Room, Stats, Stream, StreamKind,
 };
 
@@ -66,6 +66,8 @@ pub struct Player {
     /// Coins that the server gave us, and calls of which nobody knows whether it did.
     pub won: u32,
     pub unsure: u32,
+    /// Coins that the server refused because it does not believe that we were there.
+    pub doubted: u32,
 }
 impl Player {
     /// `via` is dialed in place of the address in the invite, for a relay.
@@ -92,6 +94,7 @@ impl Player {
             claim: None,
             won: 0,
             unsure: 0,
+            doubted: 0,
         })
     }
 
@@ -168,6 +171,7 @@ impl Player {
         if let Some(claim) = self.claim.take_if(|c| c.is_finished()) {
             match claim.await {
                 Ok(Ok(_)) => self.won += 1,
+                Ok(Err(CallError::Refused(TOO_FAR))) => self.doubted += 1,
                 Ok(Err(CallError::Refused(_))) => {}
                 _ => self.unsure += 1,
             }

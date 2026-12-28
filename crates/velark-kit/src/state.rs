@@ -3,11 +3,14 @@
 //! The server is the only writer. Every change gets a version from one counter for all rooms,
 //! so a version is never used again, not even by a later room with the same id.
 //!
-//! An update holds the changes after a base that the client acknowledged, oldest first, and
-//! the version it reaches. One that does not fit in a message is cut there, not numbered in
-//! pieces. This converges: after applying up to `v`, a client has the newest value of every
-//! key that last changed at or before `v`, whatever was lost before, so the next update
-//! starts at `v`. The application may see a mix of old and new values until it has caught up.
+//! An update holds all changes after a base that the client acknowledged, and the version it
+//! reaches. After applying up to `v`, a client has the newest value of every key that last
+//! changed at or before `v`, whatever was lost before, so the next update starts at `v`.
+//!
+//! What is too much for that goes in pieces. For these the server keeps a list of the keys that
+//! it owes the member, gives every piece a version of its own, and knows what each one held. A
+//! key that changes again keeps its place in the list, so all get their turn, also on a line
+//! that never catches up. The application may see a mix of old and new values until it has.
 //!
 //! A snapshot is the same idea over the keys. It holds the keys that have not changed since
 //! the version at which it began, and names the others so that the client keeps what it has.
@@ -29,7 +32,7 @@ use crate::{
     wire::{Channel, MAX_ROOM_MESSAGE, Reader},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -50,8 +53,15 @@ const LAST: u8 = 2;
 const ASK: Duration = Duration::from_millis(200);
 /// The most that the state channel carries in one message.
 const MAX_UPDATE: usize = 16 * 1024;
-/// Updates that one member gets per tick while it has much to catch up.
-const BURST: usize = 3;
+/// The most and the least of updates that may be on the way to one member. The least is one
+/// packet, which holds any value.
+const MOST: usize = 3 * MAX_UPDATE;
+const LEAST: usize = 1100;
+/// Without an acknowledgement for this long, updates do not get through. Those that wait in the
+/// sender are dropped earlier than that.
+const PATIENCE: Duration = Duration::from_millis(300);
+/// How long a piece may wait on the way before no more are sent at once than there are.
+const QUEUE: Duration = Duration::from_millis(60);
 /// Size of a part of a snapshot, and how many may be on the way to one peer. Together they
 /// stay below the queue of the reliable channel, which would end the session if it were full.
 const PART: usize = 32 * 1024;
@@ -180,6 +190,8 @@ struct Table {
     members: BTreeMap<PeerId, Member>,
     /// The numbers of those.
     ids: BTreeSet<u32>,
+    /// There may be members that get pieces.
+    slow: bool,
     /// A member waits for something. Only to be believed while `settled`.
     waits: bool,
     /// The room stays without members.
@@ -203,6 +215,124 @@ struct Member {
     /// Nothing after `acked` and up to this version is of its concern.
     quiet: u64,
     turned: Turned,
+    pace: Pace,
+}
+
+/// How updates go to a member.
+///
+/// What fits well is sent again with every tick until it is acknowledged, all changes in one,
+/// so that a loss costs no more than a tick. More than that would crowd itself out: each update
+/// would still wait for the line when the next one comes, and be dropped before it is complete.
+/// So it goes in pieces that follow each other, like the segments of a TCP connection.
+struct Pace {
+    /// How many bytes of pieces may be on the way.
+    window: usize,
+    /// The last time that something was acknowledged, or `None` if there is nothing to be.
+    since: Option<Instant>,
+    /// How long an acknowledgement takes.
+    trip: Duration,
+    /// The shortest of those.
+    quickest: Duration,
+    /// Something was acknowledged since it was last too much.
+    flows: bool,
+    /// Set while it goes in pieces.
+    owed: Option<Owed>,
+}
+
+/// Keys that a member needs, by who waits longest.
+#[derive(Default)]
+struct Owed {
+    line: VecDeque<u32>,
+    /// The same, to find them.
+    keys: BTreeSet<u32>,
+    /// On the way, each after the one before it.
+    pieces: VecDeque<Piece>,
+}
+struct Piece {
+    version: u64,
+    bytes: usize,
+    at: Instant,
+    keys: Vec<u32>,
+}
+impl Owed {
+    fn add(&mut self, key: u32) {
+        if self.keys.insert(key) {
+            self.line.push_back(key);
+        }
+    }
+    /// Note a piece that is to be sent, and give it its version.
+    fn piece(
+        &mut self,
+        at: Instant,
+        version: u64,
+        mut message: Vec<u8>,
+        keys: Vec<u32>,
+    ) -> Vec<u8> {
+        reaches(&mut message, version);
+        self.pieces.push_back(Piece {
+            version,
+            bytes: message.len(),
+            at,
+            keys,
+        });
+        message
+    }
+    /// What was on the way did not arrive, or nobody knows.
+    fn back(&mut self) {
+        while let Some(piece) = self.pieces.pop_back() {
+            for key in piece.keys.into_iter().rev() {
+                if self.keys.insert(key) {
+                    self.line.push_front(key);
+                }
+            }
+        }
+    }
+}
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            window: MOST,
+            since: None,
+            trip: Duration::from_millis(100),
+            quickest: Duration::MAX / 2,
+            flows: false,
+            owed: None,
+        }
+    }
+}
+impl Pace {
+    /// The member has all pieces up to this one.
+    fn acked(&mut self, now: Instant, upto: u64) {
+        self.since = Some(now);
+        let Some(owed) = &mut self.owed else {
+            return;
+        };
+        while owed.pieces.front().is_some_and(|p| p.version <= upto)
+            && let Some(piece) = owed.pieces.pop_front()
+        {
+            let took = now - piece.at;
+            self.quickest = self.quickest.min(took);
+            // Otherwise it waits in line already, and more would only wait longer.
+            if took < self.quickest + QUEUE {
+                self.window = (self.window + piece.bytes).min(MOST);
+            }
+            self.trip = (self.trip * 3 + took) / 4;
+        }
+        self.flows = true;
+        if owed.pieces.is_empty() && owed.line.is_empty() {
+            self.owed = None;
+        }
+    }
+    /// Begin again after what is acknowledged, with less.
+    fn back(&mut self, now: Instant) {
+        let part = if self.flows { 2 } else { 4 };
+        self.flows = false;
+        self.window = (self.window / part).max(LEAST);
+        self.since = Some(now);
+        if let Some(owed) = &mut self.owed {
+            owed.back();
+        }
+    }
 }
 
 /// When keys turned up for a member or away from it other than by a change of their value.
@@ -263,6 +393,12 @@ impl Table {
                 .filter(|m| ids.binary_search(&m.id).is_ok())
                 .for_each(|m| m.own = version),
         }
+        if self.slow {
+            let sees = |m: &&mut Member| includes(&audience, m.id);
+            let owed = self.members.values_mut().filter(sees);
+            owed.filter_map(|m| m.pace.owed.as_mut())
+                .for_each(|owed| owed.add(key));
+        }
         self.bytes += value.as_ref().map_or(0, Vec::len);
         if value.is_none() {
             self.graves.insert(version);
@@ -296,8 +432,11 @@ impl Table {
             );
             let away = before && !after && (slot.value.is_some() || member.acked < slot.version);
             if away || (after && !before && !changed) {
-                member.turned.put(key, version, most);
                 member.own = version;
+                match &mut member.pace.owed {
+                    Some(owed) => owed.add(key),
+                    None => member.turned.put(key, version, most),
+                }
             }
         }
     }
@@ -320,8 +459,12 @@ impl Table {
             return;
         }
         for member in self.members.values_mut() {
-            if member.acked != 0 && member.acked >= self.common.max(member.own) {
+            if member.acked != 0
+                && member.pace.owed.is_none()
+                && member.acked >= self.common.max(member.own)
+            {
                 member.quiet = self.head;
+                member.pace.since = None;
             }
         }
         self.waits = self.anybody_waits();
@@ -335,12 +478,15 @@ impl Table {
 
 impl Member {
     fn needs_snapshot(&self, floor: u64) -> bool {
-        self.acked == 0 || self.acked.max(self.quiet) < floor.max(self.turned.floor)
+        // Of the keys on its list, it needs none that is forgotten.
+        self.acked == 0
+            || self.pace.owed.is_none() && self.acked.max(self.quiet) < floor.max(self.turned.floor)
     }
     fn waiting(&self, common: u64, floor: u64) -> bool {
         self.nonce != 0
             && (self.snapshot.is_some()
                 || self.needs_snapshot(floor)
+                || self.pace.owed.is_some()
                 || self.acked < common.max(self.own))
     }
     /// The version of a key and its value, as this member shall see them.
@@ -366,52 +512,144 @@ fn entry(message: &mut Vec<u8>, key: u32, length: u16, value: &[u8]) {
     message.extend(value);
 }
 
-/// The changes after `base` that fit in one message, and the version they reach.
-fn update(table: &Table, room: RoomId, member: &Member, base: u64) -> (Vec<u8>, u64) {
+/// The keys that changed for a member after what it acknowledged, in that order, as it shall see
+/// them now.
+fn changes<'a>(
+    table: &'a Table,
+    member: &'a Member,
+) -> impl Iterator<Item = (u32, Option<&'a [u8]>)> {
+    let after = |version: u64| version.saturating_add(1)..;
+    let mut all = table.log.range(after(member.acked.max(member.quiet)));
+    let mut own = member.turned.log.range(after(member.acked));
+    let (mut next, mut turn) = (all.next(), own.next());
+    let mut last = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let first = match (next, turn) {
+                (Some(n), Some(t)) if n.0 <= t.0 => std::mem::replace(&mut next, all.next()),
+                (Some(_), None) => std::mem::replace(&mut next, all.next()),
+                _ => std::mem::replace(&mut turn, own.next()),
+            };
+            let (&version, &key) = first?;
+            let (newest, value) = member.sees(key, table.slots.get(&key));
+            // Where a key comes twice, the later one counts.
+            if newest == version && version > last {
+                last = version;
+                return Some((key, value));
+            }
+        }
+    })
+}
+
+fn put_entry(message: &mut Vec<u8>, key: u32, value: Option<&[u8]>) {
+    match value {
+        Some(v) => entry(message, key, v.len() as u16, v),
+        None => entry(message, key, REMOVED, &[]),
+    }
+}
+
+/// The start of an update, which then needs its version and entries.
+fn onto(room: RoomId, member: &Member, base: u64) -> Vec<u8> {
     let mut message = header(UPDATE, room, member.nonce);
     message.extend(base.to_be_bytes());
-    let at = message.len();
     message.extend([0; 8]);
-    let mut upto = base;
-    let mut all = true;
-    let mut changes = table.log.range(base.max(member.quiet).saturating_add(1)..);
-    let mut turns = member.turned.log.range(base.saturating_add(1)..);
-    let (mut change, mut turn) = (changes.next(), turns.next());
-    // Both in the order of their versions. Where a key is in both, its later one counts.
-    loop {
-        let first = match (change, turn) {
-            (Some(c), Some(t)) if t.0 < c.0 => &mut turn,
-            (None, Some(_)) => &mut turn,
-            _ => &mut change,
-        };
-        let Some((&version, &key)) = first.take() else {
-            break;
-        };
-        if change.is_none() {
-            change = changes.next();
+    message
+}
+fn reaches(message: &mut [u8], version: u64) {
+    message[15..23].copy_from_slice(&version.to_be_bytes());
+}
+
+/// Send all that a member lacks, or as many pieces of it as there is room for. In one go, since
+/// this is what most of the work of a server is.
+fn begin(
+    now: Instant,
+    table: &Table,
+    room: RoomId,
+    peer: PeerId,
+    member: &mut Member,
+    version: &mut u64,
+    out: &mut Out,
+) {
+    let window = member.pace.window;
+    let most = (window / 2).clamp(LEAST, MAX_UPDATE);
+    let mut owed = Owed::default();
+    let mut message = onto(room, member, member.acked);
+    let (mut keys, mut going, mut full) = (vec![], 0, false);
+    for (key, value) in changes(table, member) {
+        if !full && message.len() + 6 + value.map_or(0, <[u8]>::len) > most {
+            *version += 1;
+            going += message.len();
+            let next = onto(room, member, *version);
+            let piece = std::mem::replace(&mut message, next);
+            let keys = std::mem::take(&mut keys);
+            out.send(peer, Channel::State, owed.piece(now, *version, piece, keys));
+            full = going + most > window;
         }
-        if turn.is_none() {
-            turn = turns.next();
-        }
-        let (newest, value) = member.sees(key, table.slots.get(&key));
-        if newest != version || version <= upto {
+        if full {
+            owed.add(key);
             continue;
         }
-        if message.len() + 6 + value.map_or(0, <[u8]>::len) > MAX_UPDATE {
-            all = false;
-            break;
-        }
-        match value {
-            Some(v) => entry(&mut message, key, v.len() as u16, v),
-            None => entry(&mut message, key, REMOVED, &[]),
-        }
-        upto = version;
+        put_entry(&mut message, key, value);
+        keys.push(key);
     }
-    if all {
-        upto = upto.max(table.head);
+    if owed.pieces.is_empty() && message.len() <= (window / 3).max(LEAST) {
+        reaches(&mut message, table.head);
+        out.send(peer, Channel::State, message);
+        member.sent = member.sent.max(table.head);
+        return;
     }
-    message[at..at + 8].copy_from_slice(&upto.to_be_bytes());
-    (message, upto)
+    if !full {
+        *version += 1;
+        out.send(
+            peer,
+            Channel::State,
+            owed.piece(now, *version, message, keys),
+        );
+    }
+    member.sent = member.sent.max(*version);
+    member.pace.owed = Some(owed);
+}
+
+/// Send pieces while there is room for them.
+fn follow(
+    now: Instant,
+    table: &Table,
+    room: RoomId,
+    peer: PeerId,
+    member: &mut Member,
+    version: &mut u64,
+    out: &mut Out,
+) {
+    let Some(mut owed) = member.pace.owed.take() else {
+        return;
+    };
+    let mut base = owed.pieces.back().map_or(member.acked, |p| p.version);
+    let mut going: usize = owed.pieces.iter().map(|p| p.bytes).sum();
+    let most = (member.pace.window / 2).clamp(LEAST, MAX_UPDATE);
+    while !owed.line.is_empty() && (going == 0 || going + most <= member.pace.window) {
+        *version += 1;
+        let mut message = onto(room, member, base);
+        let mut keys = vec![];
+        while let Some(&key) = owed.line.front() {
+            let (_, value) = member.sees(key, table.slots.get(&key));
+            if message.len() + 6 + value.map_or(0, <[u8]>::len) > most {
+                break;
+            }
+            put_entry(&mut message, key, value);
+            owed.line.pop_front();
+            owed.keys.remove(&key);
+            keys.push(key);
+        }
+        going += message.len();
+        out.send(
+            peer,
+            Channel::State,
+            owed.piece(now, *version, message, keys),
+        );
+        base = *version;
+    }
+    member.sent = member.sent.max(base);
+    member.pace.owed = Some(owed);
 }
 
 /// An update without changes. It asks what the client has.
@@ -576,7 +814,13 @@ impl Server {
         }
     }
 
-    fn ack(&mut self, from: PeerId, body: &[u8], out: &mut Out) -> Result<(), Violation> {
+    fn ack(
+        &mut self,
+        now: Instant,
+        from: PeerId,
+        body: &[u8],
+        out: &mut Out,
+    ) -> Result<(), Violation> {
         let mut r = Reader(body);
         let room = RoomId(r.u16().ok_or(Violation)?);
         let nonce = r.u32().ok_or(Violation)?;
@@ -605,6 +849,15 @@ impl Server {
         if nonce != member.nonce {
             return Ok(());
         }
+        if version > member.acked && version <= member.sent {
+            member.pace.acked(now, version);
+        } else if let Some(owed) = &member.pace.owed
+            && let Some(first) = owed.pieces.front()
+            && now >= first.at + member.pace.trip
+        {
+            // It got a later piece than the one that it needs.
+            member.pace.back(now);
+        }
         if version <= member.sent {
             member.acked = member.acked.max(version);
             member.turned.done(member.acked);
@@ -619,6 +872,9 @@ impl Server {
         // The window may have room again. Waiting for the tick would slow this down.
         let mut taken = std::mem::take(member);
         pump(table, room, from, &mut taken, flight, out);
+        if taken.snapshot.is_none() {
+            follow(now, table, room, from, &mut taken, &mut self.version, out);
+        }
         table.members.insert(from, taken);
         Ok(())
     }
@@ -657,17 +913,29 @@ impl Server {
                     out.send(peer, Channel::State, probe(room, member.nonce, at));
                     continue;
                 }
-                let mut base = member.acked;
-                for _ in 0..BURST {
-                    let (message, upto) = update(table, room, member, base);
-                    out.send(peer, Channel::State, message);
-                    member.sent = member.sent.max(upto);
-                    base = upto;
-                    if base >= table.head {
-                        break;
-                    }
+                // Pieces are timed, and one that is lost holds up those after it.
+                let patience = match &member.pace.owed {
+                    Some(_) => member.pace.trip * 2 + self.interval,
+                    None => PATIENCE,
+                };
+                if now >= *member.pace.since.get_or_insert(now) + patience {
+                    member.pace.back(now);
                 }
+                if member.pace.owed.is_none() {
+                    begin(now, table, room, peer, member, &mut self.version, out);
+                    continue;
+                }
+                let most = self.caps.keys.saturating_add(self.caps.removals);
+                if (member.pace.owed.as_ref()).is_some_and(|o| o.line.len() > most) {
+                    // More than a snapshot would be. It begins with the next tick.
+                    self.version += 1;
+                    member.turned.floor = self.version;
+                    member.pace.owed = None;
+                    continue;
+                }
+                follow(now, table, room, peer, member, &mut self.version, out);
             }
+            table.slow = members.values().any(|m| m.pace.owed.is_some());
             table.members = members;
         }
         // From when it was due, so that a timer that fires late does not stretch every
@@ -1109,6 +1377,17 @@ impl State {
         }
     }
 
+    /// Whether anybody still needs something.
+    #[cfg(test)]
+    fn busy(&self) -> bool {
+        match &self.0 {
+            Side::Server(s) => {
+                (s.rooms.values()).any(|t| t.members.values().any(|m| m.waiting(t.common, t.floor)))
+            }
+            Side::Client(c) => c.rooms.values().any(|r| r.applied == 0),
+        }
+    }
+
     #[cfg(test)]
     pub fn parked(&self) -> usize {
         match &self.0 {
@@ -1128,14 +1407,14 @@ impl State {
 impl Part for State {
     fn receive(
         &mut self,
-        _now: Instant,
+        now: Instant,
         from: PeerId,
         kind: u8,
         body: &[u8],
         out: &mut Out,
     ) -> Result<(), Violation> {
         match (&mut self.0, kind) {
-            (Side::Server(s), ACK) => s.ack(from, body, out),
+            (Side::Server(s), ACK) => s.ack(now, from, body, out),
             (Side::Client(c), UPDATE) => c.update(body, out),
             (Side::Client(c), SNAPSHOT) => c.snapshot(body, out),
             _ => Err(Violation),
@@ -1346,7 +1625,14 @@ mod tests {
         }
         /// Once all are up to date, no part has anything left to say.
         fn assert_idle(&mut self) {
-            self.w.run(Duration::from_secs(2), |_| false);
+            // How long the last acknowledgement takes depends on the line.
+            let silent = self.w.run(LONG, |w| {
+                let now = node_time(w.now);
+                let mut nodes = w.nodes.iter_mut();
+                nodes.all(|n| n.hub.with(now, |p, _, _| !p.state.busy()))
+            });
+            assert!(silent, "somebody never has all");
+            self.w.run(Duration::from_millis(300), |_| false);
             for node in &mut self.w.nodes {
                 let now = node_time(self.w.now);
                 node.hub.with(now, |p, now, out| {
@@ -1555,11 +1841,26 @@ mod tests {
             };
             let loss = [0, 10, 30][seed as usize % 3];
             let mut g = Game::new(seed, 3, Link::bad(loss), limits);
-            let mut told = Told::default();
+            if seed % 2 == 0 {
+                // So slow that even little has to go in pieces.
+                for i in 1..=3 {
+                    let rate = [8_000, 20_000, 60_000][g.roll(3) as usize];
+                    g.w.nodes[i].down = Some(crate::sim::Pipe::new(rate, rate / 4));
+                }
+                (100..130).for_each(|key| g.set(key, &big(key, 0)));
+            }
+            let keys = g.truth().into_iter().map(|(k, v)| (k, (v, None)));
+            let mut told = Told {
+                keys: keys.collect(),
+                ..Told::default()
+            };
             let mut kept = false;
             for _ in 0..80 {
                 let i = 1 + g.roll(3) as usize;
-                let key = g.roll(20) as u32;
+                let mut key = g.roll(20) as u32;
+                if g.roll(3) == 0 {
+                    key += 100;
+                }
                 let alone = g.members[i].is_some() && g.members.iter().flatten().count() == 1;
                 match g.roll(24) {
                     // The last one to leave takes the state along, also to come back, unless the
@@ -1630,6 +1931,126 @@ mod tests {
                 assert_eq!(g.seen[i], right, "events of client {i}");
             }
             g.assert_idle();
+        }
+    }
+
+    #[test]
+    fn a_change_larger_than_a_slow_line_takes_at_once_still_arrives() {
+        for (rate, keys, most) in [(25_000, 15, 3), (25_000, 60, 6), (50_000, 60, 3)] {
+            let mut g = Game::new(1, 1, Link::good(), Limits::default());
+            g.w.nodes[1].down = Some(crate::sim::Pipe::new(rate, rate / 4));
+            g.join(1);
+            g.set(1000, b"x");
+            g.converge();
+            (0..keys).for_each(|k| g.set(k, &big(k, 1)));
+            let begun = g.w.now;
+            g.converge();
+            let took = g.w.now - begun;
+            assert!(took < Duration::from_secs(most), "{keys} kB: {took:?}");
+            g.assert_idle();
+        }
+    }
+
+    /// The oldest value that a client had while the server changed 200 of them, 100 bytes
+    /// each, 20 times a second, and the bytes that this took.
+    fn oldest(rate: u64, loss: u64) -> (u32, u64) {
+        let link = Link {
+            loss,
+            ..Link::good()
+        };
+        let mut g = Game::new(2, 1, link, Limits::default());
+        g.w.nodes[1].down = Some(crate::sim::Pipe::new(rate, rate / 4));
+        g.join(1);
+        let (mut worst, before) = (0, g.w.posted);
+        for round in 1..=600u32 {
+            for key in 0..200 {
+                let mut value = [0; 100];
+                value[..4].copy_from_slice(&round.to_be_bytes());
+                g.set(key, &value);
+            }
+            g.w.run(Duration::from_millis(50), |_| false);
+            if round > 200 {
+                let held = Game::held(&mut g.w, 1);
+                let round_of = |v: &Vec<u8>| u32::from_be_bytes(v[..4].try_into().unwrap());
+                let first = held.values().map(round_of).min().unwrap_or(0);
+                worst = worst.max(round - first);
+            }
+        }
+        (worst * 50, g.w.posted - before)
+    }
+
+    #[test]
+    fn a_line_that_cannot_carry_every_change_still_gets_new_ones() {
+        for (rate, loss) in [(50_000, 0), (50_000, 5), (200_000, 0), (200_000, 5)] {
+            let (age, bytes) = oldest(rate, loss);
+            println!(
+                "{} kB/s, {loss} %: {age} ms, {} kB/s sent",
+                rate / 1000,
+                bytes / 30_000
+            );
+            assert!(age < 8000 * 50_000 / rate as u32, "{age} ms");
+        }
+    }
+
+    #[test]
+    #[ignore = "prints a table"]
+    fn report_slow() {
+        let from = std::env::var("ONLY").unwrap_or_default();
+        println!("| line | loss | changed | median | 95 % | longest | never | kB sent |");
+        println!("| --: | --: | --: | --: | --: | --: | --: | --: |");
+        let ways = [
+            (1000, 0),
+            (100, 0),
+            (50, 0),
+            (25, 0),
+            (0, 5),
+            (0, 10),
+            (0, 20),
+            (0, 30),
+            (50, 5),
+        ];
+        for (rate, loss) in ways {
+            for keys in [1u32, 5, 15, 60] {
+                let (mut took, mut never, mut bytes) = (vec![], 0, 0);
+                let count = if rate > 0 && loss == 0 { 5 } else { 200 };
+                for seed in 1..=count {
+                    let link = Link {
+                        loss,
+                        ..Link::good()
+                    };
+                    let mut g = Game::new(seed, 1, link, Limits::default());
+                    if rate > 0 {
+                        g.w.nodes[1].down = Some(crate::sim::Pipe::new(rate * 1000, rate * 250));
+                    }
+                    g.join(1);
+                    g.set(1000, b"x");
+                    g.converge();
+                    g.w.run(Duration::from_secs(2), |_| false);
+                    (0..keys).for_each(|k| g.set(k, &big(k, 1)));
+                    let (truth, begun) = (g.truth(), g.w.now);
+                    let before = g.w.posted;
+                    match g.w.run(LONG / 4, |w| Game::held(w, 1) == truth) {
+                        true => took.push((g.w.now - begun).as_millis()),
+                        false => never += 1,
+                    }
+                    bytes += g.w.posted - before;
+                }
+                took.sort();
+                let line = match rate {
+                    0 => "free".into(),
+                    _ => format!("{rate} kB/s"),
+                };
+                let at = |part: usize| match took.len() {
+                    0 => "-".into(),
+                    n => format!("{} ms", took[(n * part / 100).min(n - 1)]),
+                };
+                let (half, most, all) = (at(50), at(95), at(100));
+                let never = never * 100 / count;
+                let sent = bytes / count / 1000;
+                println!(
+                    "|{from} {line} | {loss} % | {keys} kB | {half} | {most} | {all} | {never} % | {sent} |"
+                );
+            }
         }
     }
 
@@ -1863,6 +2284,7 @@ mod tests {
                         *x = (*x + (roll() - 0.5) * 0.01).clamp(0.0, 1.0);
                         *y = (*y + (roll() - 0.5) * 0.01).clamp(0.0, 1.0);
                     }
+                    let now = now + tick * Duration::from_millis(50);
                     let begun = Instant::now();
                     for (key, &(x, y)) in at.iter().enumerate() {
                         let mut value = [0; 20];
@@ -1886,7 +2308,7 @@ mod tests {
                         server.set_for(ROOM, key, &value, &close).unwrap();
                     }
                     let mut out = Out::default();
-                    server.tick(now + tick * Duration::from_millis(50), &mut out);
+                    server.tick(now, &mut out);
                     // Everything arrives at once.
                     let mut upto = BTreeMap::new();
                     for (to, channel, message) in out.sends {
@@ -1969,6 +2391,70 @@ mod tests {
         };
         let turned = &s.rooms[&ROOM].members[&CLIENT].turned;
         assert!(turned.log.is_empty() && turned.keys.is_empty());
+    }
+
+    #[test]
+    fn a_key_that_turns_away_from_a_slow_member_goes_and_does_not_leak() {
+        let mut p = Pair::new(Limits::default());
+        let me = [MemberId(1)];
+        let asked = p.join(1);
+        p.settle(asked);
+        let to = |p: &mut Pair, key: u32, value: &[u8], who: &[MemberId]| {
+            p.server.set_for(ROOM, key, value, who).unwrap();
+        };
+        to(&mut p, 1, b"seen", &me);
+        to(&mut p, 2, b"none", &[]);
+        p.settle(vec![]);
+        // Far more than goes at once, so the rest waits in line.
+        (100..200).for_each(|k| p.set(k, &big(k, 0)));
+        to(&mut p, 3, b"soon hidden", &me);
+        let first = p.tick();
+        to(&mut p, 1, b"seen", &[]);
+        to(&mut p, 2, b"none", &me);
+        to(&mut p, 3, b"soon hidden", &[]);
+        let (all, _) = p.settle(first);
+        assert_eq!(p.client.get(ROOM, 1), None);
+        assert_eq!(p.client.get(ROOM, 2), Some(&b"none"[..]));
+        assert_eq!(p.client.get(ROOM, 3), None);
+        assert_eq!(p.client.get(ROOM, 199), Some(&big(199, 0)[..]));
+        assert!(all.iter().all(|s| !s.2.windows(4).any(|w| w == b"soon")));
+    }
+
+    #[test]
+    fn what_a_silent_member_is_owed_stays_within_limits() {
+        let mut p = Pair::new(Limits {
+            state_keys: 100,
+            state_removals: 10,
+            ..Limits::default()
+        });
+        let asked = p.join(1);
+        p.settle(asked);
+        let owed = |p: &Pair| {
+            let Side::Server(s) = &p.server.0 else {
+                panic!()
+            };
+            let member = &s.rooms[&ROOM].members[&CLIENT];
+            member.pace.owed.as_ref().map_or(0, |o| o.keys.len())
+        };
+        (0..60).for_each(|k| p.set(k, &big(k, 0)));
+        p.tick();
+        assert!(owed(&p) > 0, "too much for one message");
+        // What is reliable comes in the end, and nothing else.
+        let mut late = vec![];
+        for key in 100..5000 {
+            p.set(key, b"x");
+            p.server.remove(ROOM, key).unwrap();
+            if key % 50 == 0 {
+                late.extend(p.tick().into_iter().filter(|s| s.1 == Channel::Bulk));
+                assert!(owed(&p) <= 110 + 50, "{}", owed(&p));
+            }
+        }
+        p.set(7, b"last");
+        p.settle(late);
+        assert_eq!(p.client.get(ROOM, 7), Some(&b"last"[..]));
+        assert_eq!(p.client.get(ROOM, 59), Some(&big(59, 0)[..]));
+        assert_eq!(p.client.get(ROOM, 4999), None);
+        assert_eq!(owed(&p), 0);
     }
 
     #[test]

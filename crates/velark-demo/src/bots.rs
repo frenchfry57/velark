@@ -1,7 +1,7 @@
 //! Players without a keyboard, for company, for load and for the tests.
 use crate::{
     Failure,
-    arena::{Invite, Spot},
+    arena::Spot,
     host::below,
     line::{Line, Weather},
     player::{Facts, News, Player, STEP, Transfer, send_file},
@@ -16,7 +16,7 @@ use tokio::{
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep},
 };
-use velark_kit::MemberId;
+use velark_kit::{Invite, MemberId};
 
 const NAMES: [&str; 8] = ["Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gwen", "Hugo"];
 const LINES: [&str; 6] = [
@@ -60,6 +60,8 @@ pub struct Report {
     pub told: Vec<String>,
     pub won: u32,
     pub unsure: u32,
+    /// Coins that the server refused because it did not believe the bot to be there.
+    pub doubted: u32,
     /// Positions of others that came, and that did not.
     pub arrived: u64,
     pub missing: u64,
@@ -174,10 +176,7 @@ async fn play(
     let file = watch::channel(None).0;
     // Dropping this stops the file.
     let mut files = JoinSet::new();
-    let mut at = Spot {
-        x: below(40).into(),
-        y: below(26).into(),
-    };
+    let mut at = player.at;
     let mut goal = at;
     loop {
         tokio::select! {
@@ -247,15 +246,9 @@ async fn play(
 
 /// Towards a coin or, now and then, anywhere. Not the nearest coin, or all would run to one.
 fn step(at: Spot, goal: Spot, player: &Player) -> (Spot, Spot) {
-    let (x, y) = (goal.x - at.x, goal.y - at.y);
-    let far = x.hypot(y);
-    let step = SPEED * STEP.as_secs_f32();
-    if far > step && below(60) > 0 {
-        let to = Spot {
-            x: at.x + x / far * step,
-            y: at.y + y / far * step,
-        };
-        return (to.inside(), goal);
+    let near = SPEED * STEP.as_secs_f32();
+    if (goal.x - at.x).hypot(goal.y - at.y) > near && below(60) > 0 {
+        return (at.towards(goal, near).inside(), goal);
     }
     let coins = player.facts.coins.values();
     let goal = match coins.cloned().nth(below(6).into()) {
@@ -288,6 +281,7 @@ fn publish(report: &mut Report, player: &mut Player, idle: bool, tell: &watch::S
     report.missing = player.tracks.values().map(|t| t.missing).sum();
     report.delays.append(&mut player.delays);
     (report.won, report.unsure) = (player.won, player.unsure);
+    report.doubted = player.doubted;
     tell.send_replace(report.clone());
 }
 
@@ -339,8 +333,9 @@ impl fmt::Display for Reports {
         )?;
         writeln!(
             f,
-            "coins      {} taken, {} calls without an answer",
+            "coins      {} taken, {} refused as too far away, {} calls without an answer",
             sum(|b| b.won.into()),
+            sum(|b| b.doubted.into()),
             sum(|b| b.unsure.into())
         )?;
         let filed = sum(|b| b.filed as u64);

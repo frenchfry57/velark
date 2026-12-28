@@ -723,3 +723,80 @@ fn many_calls_on_a_fast_line_with_loss_do_not_end_the_session() {
     }
     assert!(answered > 1000, "{answered}");
 }
+
+/// Each call that is on the way counts, and none comes twice, whatever the order.
+#[test]
+fn ids_may_come_in_any_order_but_only_once() {
+    let mut p = Peer::default();
+    // Of four at once.
+    assert!(p.fresh(2, 4));
+    assert_eq!(p.missing, [0, 1].into());
+    assert!(!p.fresh(2, 4), "a repeat");
+    assert!(p.fresh(3, 4));
+    // Nobody waits for 2 and 3 any more, but 0, 1, 4, 5 and 6 would be five at once.
+    assert!(!p.fresh(6, 4));
+    assert!(p.fresh(0, 4));
+    assert!(!p.fresh(0, 4), "a repeat of one that was late");
+    assert!(p.fresh(1, 4));
+    assert!(p.missing.is_empty());
+    assert!(!p.fresh(u32::MAX, 4), "far ahead");
+    assert!(p.fresh(4, 4));
+}
+
+/// The time that small calls beside some larger ones take on a lossy way, shortest first.
+fn beside_large_ones(old: Option<usize>) -> Vec<Duration> {
+    let mut times = vec![];
+    for seed in 1..4 {
+        let link = Link {
+            delay: Duration::from_millis(50),
+            loss: 3,
+            ..Link::good()
+        };
+        let mut w = World::new(seed, 1, link);
+        if let Some(old) = old {
+            w.nodes[old].hub.without(LOOSE_CALLS);
+        }
+        w.dial(1);
+        assert!(w.run(LONG, |w| w.nodes.iter().all(|n| !n.events.is_empty())));
+        let (mut waiting, mut answered) = (vec![], 0);
+        for n in 0..4000 {
+            if n % 4 == 0 {
+                let large = n % 20 == 0;
+                let body = vec![1; if large { 20_000 } else { 50 }];
+                waiting.push((w.now, start(&mut w, &body, LONG).unwrap(), large));
+            }
+            pass(&mut w, STEP);
+            for call in arrived(&mut w, 0) {
+                assert!(call.take(w.now));
+                reply(&mut w, &call, ANSWERED, call.body()).unwrap();
+            }
+            waiting.retain_mut(|(at, answer, large)| {
+                let Some(result) = outcome(answer) else {
+                    return true;
+                };
+                let size = if *large { 20_000 } else { 50 };
+                assert_eq!(result.unwrap().len(), size);
+                answered += 1;
+                if !*large {
+                    times.push(w.now - *at);
+                }
+                false
+            });
+        }
+        assert!(answered > 900, "{answered}");
+        assert!(!disconnected(&w, 1));
+    }
+    times.sort();
+    times
+}
+
+#[test]
+fn a_lost_call_does_not_hold_up_the_others() {
+    let late = |times: Vec<Duration>| times[times.len() * 95 / 100];
+    let new = late(beside_large_ones(None));
+    // With one from before, all still arrive, but in order.
+    let old = [0, 1].map(|old| late(beside_large_ones(Some(old))));
+    println!("95 % of the calls within {new:?}, and {old:?} if one side is old");
+    assert!(new < Duration::from_millis(130), "{new:?}");
+    assert!(old.iter().all(|o| *o > new), "{old:?}");
+}
