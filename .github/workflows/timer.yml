@@ -1,0 +1,33 @@
+name: Soak timer
+on:
+  push:
+    branches: [bench/soak-timer]
+permissions:
+  contents: read
+jobs:
+  bisect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          set +e
+          export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+          git fetch -q https://github.com/YVL113/velark main; main=$(git rev-parse FETCH_HEAD)
+          last=
+          for c in $(git rev-list --first-parent -30 $main); do
+            tree=$(git rev-parse $c:crates/velark-native/src)
+            [ "$tree" = "$last" ] && continue; last=$tree
+            git checkout -q -f $c
+            cargo test --locked --release -p velark-native --lib --no-run 2> build || { tail -3 build; continue; }
+            path=$(sed -n 's/.*Executable.*(\(.*\))$/\1/p' build)
+            r=
+            for s in 700006014 800044265; do FUZZ_SEED=$s FUZZ_COUNT=1 $path fuzz_endpoints > log 2>&1; r="$r $s:$?"; done
+            for s in 10000000 20000000 30000000 40000000; do FUZZ_SEED=$s FUZZ_SECS=45 $path fuzz_endpoints --nocapture > log.$s 2>&1 & done; wait
+            for s in 10000000 20000000 30000000 40000000; do r="$r / $(grep -a 'late on\|Repeat it' log.$s | tr '\n' ' ' | cut -c1-110)"; done
+            echo "== $(git log -1 --format='%h %s' $c | cut -c1-60) |$r"
+          done
