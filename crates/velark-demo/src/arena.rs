@@ -151,7 +151,6 @@ mod tests {
         let read = Spot::read(&corner.write()).unwrap();
         assert!((corner.x - read.x).abs() < 0.01 && read.y == 27.5);
         assert_eq!(Spot::read(b"abc"), None);
-
     }
 
     #[test]

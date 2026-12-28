@@ -2,8 +2,8 @@
 use crate::{
     Failure,
     arena::{
-        COINS, GRAB, HEIGHT, MAX_CHAT, MAX_NAME, NOT_UNDERSTOOD, NOT_WELCOME, PING, ROLL,
-        ROOM, SPEED, Spot, TOO_FAR, TOO_LATE, WIDTH, clean, coin_value, player_key, player_value,
+        COINS, GRAB, HEIGHT, MAX_CHAT, MAX_NAME, NOT_UNDERSTOOD, NOT_WELCOME, PING, ROLL, ROOM,
+        SPEED, Spot, TOO_FAR, TOO_LATE, WIDTH, clean, coin_value, player_key, player_value,
     },
 };
 use std::{
@@ -13,8 +13,8 @@ use std::{
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 use velark_kit::{
-    Call, Error, Event, Hear, Identity, Invite, JoinRequest, Limits, MemberId, Node, PeerId, PipeOffer,
-    PublicKey, Room, StreamKind,
+    Call, Error, Event, Hear, Identity, Invite, JoinRequest, Limits, MemberId, Node, PeerId,
+    PipeOffer, PublicKey, Room, StreamKind,
 };
 
 /// Players at the same time. Anybody with the invite gets in, so this is the only bound.

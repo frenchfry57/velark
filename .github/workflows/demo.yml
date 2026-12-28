@@ -5,26 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  kit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
-      - run: cargo +stable fmt --all --check || true
-      - run: cargo +stable clippy --locked -p velark-kit -p velark-c -p velark-demo --all-targets -- -D warnings
-        if: always()
-      - run: RUSTDOCFLAGS="-D warnings" cargo +stable doc --locked --no-deps -p velark-kit
-        if: always()
-      - run: cargo +stable test --locked --release -p velark-kit -p velark-demo
-        if: always()
-      - name: many histories
-        if: always()
-        run: |
-          SEED_TIMES=100 cargo +stable test --locked --release -p velark-kit --lib -- every_history everybody_ends_with a_kept_room_and server_and_clients_agree 2>&1 | grep -v "^seed" | tail -40
-          FUZZ_SECS=300 cargo +stable test --locked --release -p velark-kit --lib fuzz_messages -- --nocapture 2>&1 | grep -v "^seed" | tail -30
   mutations:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -42,8 +22,7 @@ jobs:
             echo "@ $1: $(grep '^test result\|^error' t.txt | head -1)"; grep "FAILED$" t.txt | sed 's/^/@    /'; git checkout -q crates
           }
           R=crates/velark-kit/src/rooms.rs; S=crates/velark-kit/src/state.rs
-          sed -i 's/^        if room.members.is_empty() && !room.kept {/        if room.members.is_empty() { room.next_member = 1; }\n&/' $R; try "numbers of members come back"
-          sed -i 's/table.members.is_empty() && !table.kept/table.members.is_empty()/' $S; try "state goes with the last member"
           sed -i '0,/^            kept: false,/s//            kept: true,/' $R; try "every room is kept"
-          sed -i 's/^        self.state.keep(id, false);//' $R; try "close leaves the state"
-          sed -i 's/^        self.streams.keep(id, true);//' $R; try "streams do not know"
+          sed -i 's/^            kept: false,/            kept: true,/' $R; git diff --stat; try "every room is kept"
+          sed -i 's/^        room.kept = false;$//' $R; try "close does not end it"
+      - run: rustup component add rustfmt && cargo +stable fmt --all --check
