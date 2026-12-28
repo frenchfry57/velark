@@ -1,0 +1,91 @@
+diff --git a/crates/velark-kit/src/node.rs b/crates/velark-kit/src/node.rs
+index fff1eb5..b8f9b05 100644
+--- a/crates/velark-kit/src/node.rs
++++ b/crates/velark-kit/src/node.rs
+@@ -853,6 +853,8 @@ struct Driver {
+     behind: bool,
+     /// Whether the last turns followed each other without a pause.
+     restless: bool,
++    /// Datagrams that `load` knows of.
++    counted: u64,
+     /// How often to read the next time, `AT_ONCE` or `BEHIND`.
+     reads: usize,
+     /// When it last stopped reading.
+@@ -872,6 +874,7 @@ impl Driver {
+             load: Load::new(Instant::now()),
+             behind: false,
+             restless: false,
++            counted: 0,
+             reads: AT_ONCE,
+             read_at: Instant::now(),
+         }
+@@ -1086,7 +1089,8 @@ impl Driver {
+         if self.role != Role::Server {
+             return Ok(());
+         }
+-        if !self.load.busy(Instant::now(), 1) {
++        let new = self.newly_taken();
++        if !self.load.busy(Instant::now(), new) {
+             return self.catch_up();
+         }
+         let Self {
+@@ -1116,10 +1120,18 @@ impl Driver {
+         #[cfg(test)]
+         tests::GATHERED.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
+         self.unflushed |= taken > 0;
+-        self.load.busy(Instant::now(), taken as u32);
++        let new = self.newly_taken();
++        self.load.busy(Instant::now(), new);
+         Ok(())
+     }
+ 
++    /// Datagrams since the last call. One read can bring many.
++    fn newly_taken(&mut self) -> u32 {
++        let all = self.socket.as_ref().map_or(0, |s| s.datagrams_taken());
++        let new = all.saturating_sub(std::mem::replace(&mut self.counted, all));
++        u32::try_from(new).unwrap_or(u32::MAX)
++    }
++
+     /// Read a little more on a server that works without a pause but is not busy with reading. It
+     /// may send so much a turn that what arrives waits ever longer in the kernel.
+     fn catch_up(&mut self) -> io::Result<()> {
+diff --git a/crates/velark-native/src/net.rs b/crates/velark-native/src/net.rs
+index a311169..d8bb0e5 100644
+--- a/crates/velark-native/src/net.rs
++++ b/crates/velark-native/src/net.rs
+@@ -100,6 +100,8 @@ struct Core {
+     /// When to look whether silence has lasted too long. Only worked out once a
+     /// wait has ended with nothing, which happens well before that time.
+     rebind_by: Instant,
++    /// Datagrams that came, garbage as well.
++    taken: u64,
+     /// One byte larger than any valid datagram so oversize input is noticed.
+     rx: Box<[u8; MAX_DATAGRAM + 1]>,
+     tx: Box<[u8; MAX_DATAGRAM]>,
+@@ -114,6 +116,7 @@ impl Core {
+             recent: None,
+             remote: None,
+             session: None,
++            taken: 0,
+             local,
+             rebind: Rebind::new(local),
+             rebind_by: Instant::FAR,
+@@ -646,6 +649,10 @@ mod with_tokio {
+         pub fn local_addr(&self) -> io::Result<SocketAddr> {
+             self.socket.local_addr()
+         }
++        /// Datagrams taken from the kernel so far, garbage as well.
++        pub fn datagrams_taken(&self) -> u64 {
++            self.core.taken
++        }
+         /// The protocol behind the socket, for its settings, keys and counters.
+         pub fn endpoint(&mut self) -> &mut Endpoint {
+             &mut self.core.endpoint
+@@ -852,6 +859,7 @@ mod with_tokio {
+                 ..
+             } = self;
+             batch.receive(socket, |from, datagram| {
++                core.taken += 1;
+                 let now = *now.get_or_insert_with(|| core.clock.now());
+                 // The peer may be dialed by an address it does not answer from, such
+                 // as the wildcard. The kernel already checked the source.

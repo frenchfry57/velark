@@ -13,6 +13,7 @@ jobs:
           - { os: ubuntu-latest, copy: 1 }
           - { os: ubuntu-latest, copy: 2 }
           - { os: ubuntu-latest, copy: 3 }
+          - { os: ubuntu-latest, copy: 4 }
           - { os: ubuntu-24.04-arm, copy: 1 }
     name: flood ${{ matrix.os }} ${{ matrix.copy }}
     runs-on: ${{ matrix.os }}
@@ -25,22 +26,29 @@ jobs:
       - run: |
           rustup toolchain install stable --profile minimal
           cp -r bench ../bench
-          for v in old:a26cbd5e main:7f8f0b7af9488db600d235a3b3c0349162292731 297:727f6f050d561493d532b3d8aa1d907b95d71a60; do
-            git checkout -qf --detach ${v#*:}
+          git checkout -qf --detach dcb1329076f543f61d6ccb78c53f39ccc177cb8e
+          for v in main a b; do
+            [ $v = main ] || git apply ../bench/$v.patch
+            cargo +stable test --locked --release -p velark-kit --lib --no-run 2>&1 | tee ../out
+            cp "$(grep -o 'target/release/deps/velark_kit-[0-9a-f]*' ../out | head -1)" ../test-$v
             sh ../bench/count.sh
             cargo +stable build --locked --release -p velark-kit --example load
-            cp target/release/examples/load ../load-${v%%:*}
+            cp target/release/examples/load ../load-$v
             git checkout -qf .
           done
       - run: |
           lscpu | grep 'Model name'; nproc; uname -r
-          sudo sysctl -w net.core.rmem_max=16777216
-          taskset -c 0 sh -c 'while :; do :; done' &
-          run() { # name, version, flood, buffer
-            LOAD_FLOOD=$3 LOAD_BUFFER=$4 LOAD_CORES=1 taskset -c 2,3 ../load-$2 256 2>&1 | grep -v '^|--' | sed "s/^/$i | $3 | $1 /"
+          run() { # version, flood, what, clients
+            LOAD_FLOOD=$2 LOAD_CORES=1 taskset -c 2,3 ../load-$1 $4 2>&1 | grep -v '^|--\|clients | lost' | sed "s/^/$i | $2 | $1-$3 /"
           }
           for i in 1 2 3; do
-            run old old none 212992; run main main none 212992; run 297 297 none 212992
-            run old old joined 212992; run main main joined 212992; run 297 297 joined 212992
-            run 297-2M 297 joined 2097152; run 297-8M 297 joined 8388608; run 297-64k 297 joined 65536
+            for v in main a b; do run $v none full "64 128 512"; done
+            for v in main a b a b main; do
+              echo "$i pipe $v $(../test-$v report_calls_beside --ignored --nocapture 2>&1 | grep MB/s)"
+            done
+            taskset -c 0 sh -c 'while :; do :; done' & busy=$!
+            for v in main a b; do run $v none half 256; done
+            for v in main a b; do run $v joined half 256; done
+            for v in main a b; do run $v joined half 64; done
+            kill $busy
           done
