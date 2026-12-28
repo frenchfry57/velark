@@ -1,0 +1,24 @@
+name: Mac
+on:
+  push:
+    branches: [bench/mac]
+permissions:
+  contents: read
+jobs:
+  steady:
+    strategy: { fail-fast: false, matrix: { os: [macos-15-intel, macos-15] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0, ref: bench/mac-src }
+      - run: |
+          build() { git checkout -qf $2; cargo test --locked -p velark-kit --lib --no-run 2>&1 | tail -1 | tee line; cp "$(sed -E 's/.*\((.*)\).*/\1/' line)" ../$1; }
+          build old f4e9c22e8d175cf4528d8518e5cd949b380def3f; build new 8cdb4eeeb287c581991fb0e845f16222e9b426c0
+      - run: |
+          sysctl -n hw.ncpu; cd ..
+          try() { local end=$((SECONDS+60)) ok=0 bad=0; while [ $SECONDS -lt $end ]; do if ./$1 "$2" > $1.$3 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); grep -A2 panicked $1.$3 >> $1.why; fi; done; echo "$1 $2 passed $ok failed $bad"; }
+          for t in uses_up_its_few_reads cancelling_room_streams_next; do for k in 1 2 3 4; do try old $t $k & try new $t $k & done; wait; done
+          for w in old new; do echo "why $w"; sed -E 's/\([0-9]+\)//' $w.why 2>/dev/null | sort | uniq -c | head; done
+      - run: |
+          cd ..; for i in 1 2 3 4 5 6; do ./new > all.$i 2>&1; echo "all tests, round $i: $(grep 'test result' all.$i)"; grep -E 'FAILED|panicked at' all.$i; done; true
