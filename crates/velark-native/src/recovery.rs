@@ -393,6 +393,24 @@ enum Verdict {
     Unknown,
 }
 
+/// TEMPORARY: a number from the environment, to try variants.
+pub(crate) fn x(name: &str) -> f64 {
+    thread_local!(static X: std::cell::RefCell<std::collections::HashMap<String, f64>> = Default::default());
+    X.with(|m| *m.borrow_mut().entry(name.into()).or_insert_with(|| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(0.0)))
+}
+/// What a silence changed, until it is clear whether anything got lost in it.
+#[derive(Clone, Copy)]
+struct Before {
+    window: u64,
+    threshold: u64,
+    drain: Option<u64>,
+    climb: Option<Cubic>,
+    cubic: Option<Cubic>,
+    congested_at: Option<Instant>,
+    /// Packets called lost that may still come.
+    open: u32,
+}
+
 pub(crate) struct Recovery {
     /// Grows on demand up to its bound. A small ring stays in the CPU cache.
     sent: VecDeque<Packet>,
@@ -497,6 +515,14 @@ pub(crate) struct Recovery {
     /// Packets allowed out regardless of the congestion window.
     pub probes: u8,
     pub lost: u64,
+    pub why: [u64; 10],
+    before: Option<Before>,
+    /// Arrivals close together: when the last came, the wait before the first, and when the oldest
+    /// and the newest packet of them left.
+    bunch: (Instant, Duration, Instant, Instant),
+    /// How long the line usually keeps packets back to hand them on together.
+    pub held: Duration,
+    pub trace: Option<Instant>,
 }
 
 impl Recovery {
@@ -568,6 +594,11 @@ impl Recovery {
             excused: false,
             probes: 0,
             lost: 0,
+            why: [0; 10],
+            before: None,
+            bunch: (now, Duration::ZERO, now, now),
+            held: Duration::ZERO,
+            trace: None,
         }
     }
     /// The handshake took this long, so what is lost before the first acknowledgement need not
@@ -764,8 +795,9 @@ impl Recovery {
             return Err(BogusAck);
         }
         let limited = self.in_flight * 2 >= self.window;
+        self.why[7] += u64::from(!limited);
         let already = self.largest_acked;
-        let (mut bytes, mut newest, mut late) = (0, None, false);
+        let (mut bytes, mut newest, mut late, mut first) = (0, None, 0, None);
         // It says nothing of older ones, and there can be many of those.
         let oldest = largest.saturating_sub(64 * ACK_WORDS as u64 - 1);
         let start = self.sent.partition_point(|p| p.pn < oldest);
@@ -786,7 +818,7 @@ impl Recovery {
             } else {
                 // It was only late.
                 self.lost -= 1;
-                late = true;
+                late += 1;
             }
             if already.is_some_and(|a| p.pn < a) {
                 // A later packet was acknowledged first, so the path reorders.
@@ -801,12 +833,33 @@ impl Recovery {
                 self.larger.arrived(p.pn);
             }
             newest = Some((p.pn, p.at, p.lazy));
+            if first.is_none() && !p.lazy && already.is_none_or(|a| p.pn > a) {
+                first = Some(p.at);
+            }
             p.segments.iter().for_each(|s| fate(s, Fate::Acked));
         }
         let Some((pn, at, lazy)) = newest else {
             return Ok(());
         };
-        if late && let Some((window, threshold)) = self.undo.take() {
+        if late > 0 && let Some(s) = self.trace { eprintln!("{:.3} was only late, undo {:?}", (now - s).as_secs_f64(), self.undo); }
+        if late > 0 && let Some(b) = &mut self.before {
+            b.open = b.open.saturating_sub(late);
+            if b.open == 0 {
+                let b = *b;
+                self.before = None;
+                self.window = self.window.max(b.window);
+                self.threshold = self.threshold.max(b.threshold);
+                (self.climb, self.cubic, self.congested_at) = (b.climb, b.cubic, b.congested_at);
+                if let Some((d, window)) = self.drain.as_mut().zip(b.drain) {
+                    d.window = d.window.max(window);
+                }
+            }
+        }
+        if let Some(first) = first {
+            let last = newest.map_or(first, |n| n.1);
+            self.gather(now, first, last);
+        }
+        if late > 0 && let Some((window, threshold)) = self.undo.take() {
             self.window = self.window.max(window);
             self.threshold = self.threshold.max(threshold);
         }
@@ -869,7 +922,26 @@ impl Recovery {
         Ok(())
     }
 
+    /// Packets arrive, the oldest and the newest of which left at `first` and `last`.
+    fn gather(&mut self, now: Instant, first: Instant, last: Instant) {
+        let (at, wait, from, to) = self.bunch;
+        let since = now.saturating_duration_since(at);
+        if since < GRANULARITY {
+            self.bunch = (now, wait, from, last.max(to));
+            return;
+        }
+        // A queue lets packets out as far apart as they went in, or further. Together after a
+        // wait come those that were kept back. The peer does so as well, but only for so long.
+        let held = to.saturating_duration_since(from).min(wait).saturating_sub(MAX_ACK_DELAY);
+        self.held = (self.held * 15 + held) / 16;
+        self.bunch = (now, since, first, last);
+    }
+    /// Half of what the delay varies by without a queue.
+    fn slack(&self) -> Duration {
+        (self.reorder / 2).max(Duration::from_secs_f64(self.held.as_secs_f64() * x("HELD")))
+    }
     fn end_round(&mut self, now: Instant, next_pn: u64) {
+        self.why[0] += 1;
         self.round_end = next_pn;
         self.round_due = now + MIN_ROUND;
         self.path_moved = true;
@@ -931,7 +1003,7 @@ impl Recovery {
         };
         let holds = self.holds(rate, spare).max(INITIAL_WINDOW);
         if self.samples < 8
-            || least <= self.min_rtt.0 + self.reorder + queue
+            || least <= self.min_rtt.0 + self.reorder.max(self.slack()) + queue
             || !slower
             || holds as f64 * factor > self.window as f64
             || self.contended(now)
@@ -958,6 +1030,8 @@ impl Recovery {
         self.recovering_since = Some(now);
         (self.arrival, self.earlier) = (rate, rate);
         // What is under way says nothing of the new window.
+        if let Some(s) = self.trace { eprintln!("{:.3} follow: least {least:?} min {:?} window {} -> {holds}", (now - s).as_secs_f64(), self.min_rtt.0, self.window); }
+        self.why[3] += 1;
         (self.followed, self.round_end) = (next_pn, next_pn);
         self.round_rtt[0] = Duration::MAX;
         (self.round_start, self.round_bytes) = (now, 0);
@@ -969,7 +1043,7 @@ impl Recovery {
 
     fn look_for_room(&mut self, round_rtt: Duration) {
         let queue = round_rtt.saturating_sub(self.min_rtt.0);
-        self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.reorder / 2;
+        self.deep |= round_rtt != Duration::MAX && queue >= DEEP + self.slack();
         let full = self.round_peak * 4 >= self.window * 3;
         if self.deep && full && queue <= QUEUE_EVIDENCE && self.drain.is_none() {
             self.empty += 1;
@@ -990,7 +1064,7 @@ impl Recovery {
         self.latest = rtt;
         if least <= self.min_rtt.0 {
             self.min_rtt = (least, now);
-        } else if least - self.min_rtt.0 <= GRANULARITY.max(self.min_rtt.0 / 32) + self.reorder / 2
+        } else if least - self.min_rtt.0 <= GRANULARITY.max(self.min_rtt.0 / 32) + self.slack()
         {
             // Close enough to confirm it.
             self.min_rtt.1 = now;
@@ -1067,15 +1141,17 @@ impl Recovery {
         // Few packets show the jitter rather than the queue. More of them also see the least
         // delay, and with this allowance they would fill the queue.
         let noise = match self.window < 2 * MIN_WINDOW {
-            true => self.reorder / 2,
-            false => Duration::ZERO,
+            true => self.slack(),
+            false => Duration::from_secs_f64(self.held.as_secs_f64() * x("HELD")),
         };
+        self.why[if queue <= self.target(now) + noise { 5 } else { 6 }] += 1;
         if self.window < self.threshold {
             // Doubling overshoots, so leave slow start at the first sign of a queue.
             let hint = QUEUE_EVIDENCE.max(self.min_rtt.0 / 8);
             // Unless others are known to fill it.
-            if queue > hint.min(self.target(now)) + self.reorder / 2 && self.contended.is_none() {
+            if queue > hint.min(self.target(now)) + self.slack() && self.contended.is_none() {
                 self.threshold = self.window;
+                self.why[9] += 1;
                 self.slowed = Some(now);
             }
             self.window += bytes;
@@ -1166,6 +1242,7 @@ impl Recovery {
     /// Decide what new losses mean, at most once per round trip.
     fn on_loss(&mut self, now: Instant) {
         self.judged_at = Some(now);
+        self.before = None;
         let newest = self.recent[self.samples.wrapping_sub(1) % 8];
         let queue = self.fullness.overflowed(newest) || self.standing_queue() > self.evidence();
         if !queue && self.slow.rate().max(self.trend.loss()) < TOLERATED && self.fast < 0.1 {
@@ -1187,6 +1264,7 @@ impl Recovery {
             self.recovering_since = Some(now);
             return;
         }
+        if let Some(s) = self.trace { eprintln!("{:.3} loss {verdict:?} timeouts {} fuller {} standing {:?} evidence {:?} reorder {:?} slow {:.4} fast {:.3} trend {:.4} window {} srtt {:?} var {:?}", (now - s).as_secs_f64(), self.timeouts, queue, self.standing_queue(), self.evidence(), self.reorder, self.slow.rate(), self.fast, self.trend.loss(), self.window, self.srtt.unwrap(), self.rttvar); }
         let mut floor = MIN_WINDOW;
         match verdict {
             Verdict::Random => return self.restore(),
@@ -1205,6 +1283,7 @@ impl Recovery {
         }
         self.recovering_since = Some(now);
         let before = self.used();
+        self.why[4] += 1;
         self.window = (before * 7 / 10).max(floor);
         self.threshold = self.window;
         self.drain = None;
@@ -1233,7 +1312,7 @@ impl Recovery {
     /// Standing delay that proves a queue rather than jitter. A queue keeps order,
     /// so an overtaking path needs more proof.
     fn evidence(&self) -> Duration {
-        QUEUE_EVIDENCE.max(self.min_rtt.0 / 16) + self.reorder / 2
+        QUEUE_EVIDENCE.max(self.min_rtt.0 / 16) + self.slack()
     }
 
     /// Once per round trip: measure the path without our own queue now and then,
@@ -1249,6 +1328,7 @@ impl Recovery {
                 return;
             }
             let (d, queue) = (*d, d.floor.saturating_sub(self.min_rtt.0));
+            if let Some(s) = self.trace { eprintln!("{:.3} drained: queue was {:?}, now {queue:?}, refresh {}, window {} -> {}", (now - s).as_secs_f64(), d.queue, d.refresh, self.window, d.window); }
             self.drain = None;
             if d.refresh {
                 self.min_rtt = (d.floor, now);
@@ -1277,6 +1357,7 @@ impl Recovery {
                 // It is not our queue. Holding back would only starve us.
                 // Less than that may also be what a line that got slower has left of ours.
                 self.contended = Some(now);
+                self.why[8] += 1;
                 self.rival = Some(now);
                 if self.cubic.is_some() && queue + DELAY_TARGET < d.queue {
                     // But what came on top of it was. Or the path only became longer.
@@ -1309,7 +1390,7 @@ impl Recovery {
         let used = self.used();
         let target = if refresh {
             used / 2
-        } else if queue > self.target(now) + self.reorder / 2
+        } else if queue > self.target(now) + self.slack()
             && (!self.contended(now)
                 || self
                     .cubic
@@ -1320,6 +1401,7 @@ impl Recovery {
         } else {
             return;
         };
+        self.why[if refresh { 2 } else { 1 }] += 1;
         let target = target.max(MIN_WINDOW).min(self.window);
         // Half of what would be missing if it all depended on us.
         let half = (1.0 + (target as f64 / used as f64).min(1.0)) / 2.0;
@@ -1547,7 +1629,7 @@ impl Recovery {
         // Everything this old counts as lost, so that it no longer blocks newer
         // data. A late acknowledgement takes that back.
         let old = [false, true].map(|lazy| self.base_timeout(lazy));
-        let mut any = false;
+        let mut any = 0;
         for p in &mut self.sent {
             let old = old[usize::from(p.lazy)];
             if p.status != Status::Flying || now.saturating_duration_since(p.at) < old {
@@ -1559,7 +1641,7 @@ impl Recovery {
             if usize::from(p.bytes) > BASE_DATAGRAM {
                 self.larger.lost(p.pn);
             }
-            any = true;
+            any += 1;
             p.repeat(&mut lost);
         }
         self.probed_at = Some(now);
@@ -1568,8 +1650,18 @@ impl Recovery {
         }
         if self.timeouts == 1 {
             // One silent round trip is no worse than any other loss.
-            if any {
+            if any > 0 {
+                let before = Before {
+                    window: self.window,
+                    threshold: self.threshold,
+                    drain: self.drain.map(|d| d.window),
+                    climb: self.climb,
+                    cubic: self.cubic,
+                    congested_at: self.congested_at,
+                    open: any,
+                };
                 self.on_loss(now);
+                self.before = (x("UNDO") > 0.0).then_some(before);
             }
         } else if self.timeouts <= 3 {
             // Nothing gets through. Slow down, but aim for what worked before.

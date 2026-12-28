@@ -49,6 +49,9 @@ pub struct Link {
     /// Bytes per second in each direction, with a drop-tail queue.
     pub rate: Option<f64>,
     pub queue: Duration,
+    /// The line hands packets on only at certain moments, as many radio links do: the least and the
+    /// most time between two of them. Zero for a line that does not.
+    pub hold: [Duration; 2],
     /// Larger datagrams vanish.
     pub mtu: usize,
 }
@@ -61,6 +64,7 @@ impl Link {
             duplicate: 0.0,
             rate: None,
             queue: Duration::ZERO,
+            hold: [Duration::ZERO; 2],
             mtu: MAX_DATAGRAM,
         }
     }
@@ -95,6 +99,8 @@ pub struct Net {
     order: u64,
     flying: BTreeMap<(Instant, u64), (usize, Vec<u8>)>,
     busy: [Instant; 2],
+    /// When each direction hands packets on next.
+    turn: [Instant; 2],
     in_burst: [bool; 2],
     /// The outages of each direction so far, and the last one may lie ahead.
     pub outages: [Vec<(Instant, Instant)>; 2],
@@ -121,6 +127,7 @@ impl Net {
             order: 0,
             flying: BTreeMap::new(),
             busy: [now; 2],
+            turn: [now; 2],
             in_burst: [false; 2],
             outages: Default::default(),
             fates: [1, 2]
@@ -218,6 +225,18 @@ impl Net {
             }
         }
     }
+    /// When a packet that is there at `at` gets out at the other end.
+    fn handed_on(&mut self, way: usize, at: Instant) -> Instant {
+        let [least, most] = self.link.hold;
+        if most.is_zero() {
+            return at;
+        }
+        while self.turn[way] < at {
+            let more = (most - least).as_secs_f64() * self.fates[way].unit();
+            self.turn[way] += least + Duration::from_secs_f64(more);
+        }
+        self.turn[way]
+    }
     fn launch(&mut self, from: usize, packet: Vec<u8>) {
         let way = from % 2;
         self.packets[from] += 1;
@@ -247,7 +266,7 @@ impl Net {
                 0 => 0,
                 j => self.rng.next() % j,
             };
-            let at = leave + self.link.delay + Duration::from_nanos(jitter);
+            let at = self.handed_on(way, leave + self.link.delay + Duration::from_nanos(jitter));
             self.order += 1;
             self.flying
                 .insert((at, self.order), (from ^ 1, packet.clone()));

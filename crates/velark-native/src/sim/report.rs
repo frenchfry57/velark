@@ -1632,3 +1632,95 @@ fn report_outages() {
         )
     });
 }
+#[test]
+#[ignore = "trace"]
+fn trace_held_up() {
+    for hold in [[0, 0], [5, 25]] {
+        for (small, rtt) in [(true, 50), (false, 50)] {
+            let link = Link {
+                rate: Some(2.5e6),
+                queue: 50 * MS,
+                hold: hold.map(|h| h * MS),
+                ..Link::clean(rtt * MS / 2)
+            };
+            for seed in 1..=3 {
+                let channels = [
+                    ChannelConfig::reliable(1).window(2048).queue_bytes(4 << 20),
+                    ChannelConfig::reliable(2).priority(0),
+                ];
+                let mut net = Net::new(&channels, link, seed);
+                net.conn(0).recovery.trace = (hold[1] > 0 && seed == 1).then_some(net.start);
+                let (mut i, mut n) = (0, 0);
+                let (mut window, mut srtt, mut min) = (0.0, 0.0, 0.0);
+                for step in 0..2000u32 {
+                    while net.send(0, 1, &numbered(i, 1100)) {
+                        i += 1;
+                    }
+                    if small && step % 2 == 0 {
+                        net.send(0, 2, &numbered(step, 40));
+                    }
+                    net.run_for(10 * MS);
+                    if step == 200 {
+                        net.inbox[1].clear();
+                    }
+                    if step > 200 {
+                        let r = &net.conn(0).recovery;
+                        n += 1;
+                        window += r.window() as f64;
+                        srtt += r.rtt().unwrap().as_secs_f64() * 1e3;
+                        min += r.min_rtt().unwrap().as_secs_f64() * 1e3;
+                    }
+                }
+                let bytes: usize = net.inbox[1].iter().map(|m| m.len).sum();
+                let n = f64::from(n);
+                let over = net.overflowed[0];
+                let r = &net.conn(0).recovery;
+                println!(
+                    "hold {hold:?} small {small} seed {seed}: {:.1} Mbit/s, window {:.0} kB, srtt {:.1} min {:.1} ms, lost {} overflowed {over}, why {:?}",
+                    bytes as f64 * 8e-6 / 17.99,
+                    window / n / 1e3,
+                    srtt / n,
+                    min / n,
+                    r.lost,
+                    r.why
+                );
+            }
+        }
+    }
+}
+/// A transfer on lines that hand packets on only at certain moments, beside small messages and
+/// alone.
+#[test]
+#[ignore = "benchmark"]
+fn report_held_up() {
+    println!("| Mbit/s | RTT ms | held ms | queue ms | loss % | bulk Mbit/s | median ms | 99 % ms | alone Mbit/s |");
+    println!("|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+    let mut rows = vec![];
+    for (mbit, rtt) in [(5.0, 40), (20.0, 20), (20.0, 50), (50.0, 50), (100.0, 20), (20.0, 150)] {
+        for (hold, queue, loss) in [
+            ([5, 25], 50, 0.0),
+            ([5, 25], 300, 0.0),
+            ([5, 25], 50, 1.0),
+            ([10, 10], 50, 0.0),
+            ([2, 10], 50, 0.0),
+            ([20, 60], 100, 0.0),
+        ] {
+            let link = Link {
+                rate: Some(mbit / 8.0 * 1e6),
+                queue: queue * MS,
+                hold: hold.map(|h| h * MS),
+                loss: Loss::Random(loss),
+                ..Link::clean(rtt * MS / 2)
+            };
+            let name = format!("| {mbit} | {rtt} | {}-{} | {queue} | {loss} |", hold[0], hold[1]);
+            rows.push((name, link));
+        }
+    }
+    print_rows(&rows, |name, &link| {
+        let [bulk, median, worst, ..] = mean_beside_bulk(link, Rate::Steady, Other::Nobody, false);
+        let seeds = 1..=5;
+        let alone: f64 = seeds.map(|s| over_changes(link, &[1.0], 1000, s)).sum();
+        let alone = alone / 5.0 / 100.0 * link.rate.unwrap() * 8e-6;
+        format!("{name} {bulk:.1} | {median:.1} | {worst:.1} | {alone:.1} |")
+    });
+}
