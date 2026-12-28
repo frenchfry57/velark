@@ -99,13 +99,19 @@ async fn serve(clients: usize) -> Result<(), Failure> {
         }
     });
     std::thread::spawn(move || {
+        let mut last = std::time::Instant::now();
         for line in std::io::stdin().lines() {
             let Ok(line) = line else {
                 break;
             };
             match line.parse() {
                 Ok(ms) => drop(stall.send(ms)),
-                Err(_) => println!("{:?}", lock(&report)),
+                Err(_) => {
+                    let counts = velark_native::count::take();
+                    let since = std::mem::replace(&mut last, std::time::Instant::now());
+                    let ms = since.elapsed().as_millis();
+                    println!("{:?} | {ms} {counts:?}", lock(&report));
+                }
             }
         }
         // The parent is gone.
@@ -148,6 +154,7 @@ impl Server {
             .args(["-c", "0"])
             .arg(std::env::current_exe()?)
             .args(["serve", &clients.len().to_string()])
+            .env("BENCH_BUFFER", std::env::var("LOAD_BUFFER").unwrap_or("212992".into()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -494,6 +501,8 @@ async fn measure(clients: usize, seconds: u64) -> Result<(), Failure> {
     let drops = dropped(server.addr.port());
     let (server_pid, own_pid) = (server.child.id(), std::process::id());
     let before = (Usage::of(server_pid)?, Usage::of(own_pid)?);
+    server.lost()?;
+    velark_native::count::take();
     let from = now();
     counts.to.store(from + seconds * 1_000_000, Relaxed);
     counts.from.store(from, Relaxed);
@@ -503,6 +512,8 @@ async fn measure(clients: usize, seconds: u64) -> Result<(), Failure> {
     sleep(Duration::from_secs(1)).await;
     let drops = (dropped(server.addr.port()) - drops) / (seconds + 1);
     let reasons = server.lost()?;
+    let own = velark_native::count::take();
+    let reasons = format!("{reasons} | {own:?}");
     let mut flooded = 0u64;
     for f in flooders {
         flooded += String::from_utf8(f.wait_with_output()?.stdout)?.trim().parse::<u64>()?;
@@ -550,9 +561,6 @@ async fn measure(clients: usize, seconds: u64) -> Result<(), Failure> {
         100.0 * sent as f64 / due as f64,
         after.1.percent(before.1),
     );
-    if reasons != "{}" {
-        eprintln!("{clients} clients, sessions that the server saw end: {reasons}");
-    }
     Ok(())
 }
 
