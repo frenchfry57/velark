@@ -2579,6 +2579,50 @@ mod tests {
         assert!(slowest < Duration::from_secs(2), "{slowest:?}");
     }
 
+    /// Who comes into a room needs to know what is in it, however much the others show.
+    #[test]
+    fn the_first_state_does_not_wait_behind_video() {
+        for loss in [0, 5] {
+            let link = Link {
+                loss,
+                ..Link::good()
+            };
+            let mut call = Call::new(3, 2, link);
+            call.moved(2, false);
+            let now = call.w.now;
+            call.w.nodes[0].hub.with(now, |p, _, _| {
+                (0..20).for_each(|key| p.state.set(ROOM, key, &[7; 1000]).unwrap());
+            });
+            // Twice as much video as the line of the other takes.
+            call.w.nodes[2].down = Some(Pipe::new(150_000, 40_000));
+            let (id, over) = call.open(1, StreamKind::Video);
+            let mut begun = call.w.now;
+            let mut took = None;
+            for i in 0..600u32 {
+                if i == 30 {
+                    call.join(2);
+                    begun = call.w.now;
+                }
+                let captured = i * 33 * MS;
+                call.with(1, |s, now, out| {
+                    let meta = (i, captured.as_micros() as u64, None);
+                    s.send(now, id, &over, meta, &[7; 10_000], out);
+                });
+                call.run(33 * MS);
+                let now = call.w.now;
+                let all = call.w.nodes[2].hub.with(now, |p, _, _| {
+                    (0..20).all(|key| p.state.get(ROOM, key).is_some())
+                });
+                if all && i >= 30 {
+                    took = Some(now - begun);
+                    break;
+                }
+            }
+            println!("{loss} %: the first state took {took:?}");
+            assert!(took.is_some_and(|t| t < Duration::from_secs(2)), "{took:?}");
+        }
+    }
+
     /// Two legs of 20 ms each.
     const PATH: Duration = Duration::from_millis(40);
 

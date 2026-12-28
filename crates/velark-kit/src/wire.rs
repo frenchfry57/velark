@@ -111,7 +111,9 @@ pub(crate) fn channels(role: Role) -> Vec<ChannelConfig> {
             .queue_bytes(512 * KB),
         reliable(Bulk)
             .max_message(MAX_ROOM_MESSAGE)
-            .priority(160)
+            // As video, to take turns with it. Else video on a tight line would keep a new member
+            // waiting for the state.
+            .priority(96)
             .queue_bytes(SNAPSHOT_WAITING)
             .window(USUAL),
         reliable(Pipes)

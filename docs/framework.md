@@ -86,7 +86,7 @@ declares these for every session. Applications do not use the engine's channels 
 | 3 | unordered, 150 ms | 16 | Voice frames |
 | 4 | unordered, 200 ms | 48 | State updates and their acknowledgements |
 | 5 | unordered, 250 ms | 96 | Video frames |
-| 6 | reliable | 160 | Large state snapshots |
+| 6 | reliable | 96 | Large state snapshots |
 | 7 | reliable | 192 | Pipes, only with a peer that has feature bit 2 |
 | 8 | unordered, 150 ms | 40 | Frames of data, only with a peer that has feature bit 3 |
 | 9 | reliable, any order | 32 | Calls and answers, only with a peer that has feature bit 7 |
@@ -101,6 +101,8 @@ declares these for every session. Applications do not use the engine's channels 
   an order waits for the first answer.
 * **Calls and room messages take turns,** since they have the same priority. A client that keeps
   many calls going would otherwise get no message, and lose its session once too many wait.
+* **Large snapshots take turns with video.** Behind it, who comes into a room could wait for
+  seconds until the state is there, on a line that loses much or is narrow.
 
 ## Wire format
 
