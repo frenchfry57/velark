@@ -1,0 +1,15 @@
+name: Net
+on:
+  push:
+    branches: [bench/net]
+permissions:
+  contents: read
+jobs:
+  nat:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustc --edition 2024 -O net/nat.rs -o nat && ./nat 7370 && ./nat
