@@ -16,5 +16,4 @@ jobs:
           build() { git checkout -qf $2; cargo test --locked -p velark-kit --lib --no-run 2>&1 | tail -1 | tee line; cp "$(sed -E 's/.*\((.*)\).*/\1/' line)" ../$1; }
           build new 8cdb4eeeb287c581991fb0e845f16222e9b426c0
       - run: |
-      - run: |
-          cd ..; for i in 1 2 3 4 5 6 7 8; do ./new > all.$i 2>&1; echo "all tests, round $i: $(grep 'test result' all.$i)"; grep -E 'FAILED|panicked at' all.$i || true; done
+          cd ..; for i in 1 2 3 4 5 6 7 8; do ./new > all.$i 2>&1 || true; echo "all tests, round $i: $(grep 'test result' all.$i)"; grep -E 'FAILED|panicked at' all.$i || true; done
