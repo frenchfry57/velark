@@ -5,11 +5,42 @@ on:
 permissions:
   contents: read
 jobs:
-  nat:
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel] } }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: rustc --edition 2024 -O net/nat.rs -o nat && ./nat 7370 && ./nat
+      - run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          B=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC_aarch64_linux_android=$B/aarch64-linux-android24-clang AR_aarch64_linux_android=$B/llvm-ar CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$B/aarch64-linux-android24-clang
+          cargo +stable build --locked --release -p velark-probe & cargo +stable build --locked --release -p velark-probe --target aarch64-linux-android --target-dir t2; wait
+          mkdir -p phone here; cp t2/aarch64-linux-android/release/velark-probe phone/; cp target/release/velark-probe here/; rustc --edition 2024 -O net/meet.rs -o here/meet
+      - uses: actions/upload-artifact@v4
+        with: { name: phone, path: phone }
+      - uses: actions/upload-artifact@v4
+        with: { name: here, path: here }
+  serve:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: here }
+      - env: { PHONE: '${{ secrets.NET_PHONE }}', CLIENT: '${{ secrets.NET_CLIENT }}' }
+        run: |
+          chmod +x meet velark-probe; umask 077
+          printf '%s' "$PHONE" > theirs; printf '%s\n' "$CLIENT" > client
+          ./velark-probe key --identity server > server.pub; ./velark-probe key --identity client > client.pub
+          nohup setsid ./meet 7370 7371 ours theirs > meet.log 2>&1 &
+          for i in $(seq 40); do [ -s ours ] && break; sleep 0.5; done
+          mkdir public; { cat ours; echo; cat server.pub; } > public/at
+      - uses: actions/upload-artifact@v4
+        with: { name: at, path: public }
+      - run: |
+          for i in $(seq 1200); do pgrep -x meet > /dev/null || break; sleep 0.5; done
+          cat meet.log
+          grep -q 'both ways work' meet.log
+          timeout 420 ./velark-probe serve --allow $(cat client.pub) --identity server > serve.log 2>&1 || true
+          grep -E '^a client' serve.log || echo "nobody came"

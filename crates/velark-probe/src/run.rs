@@ -122,6 +122,16 @@ struct Client {
     seen: Seen,
 }
 
+/// Only for the test behind routers: ports given in the environment.
+fn told(name: &str, i: usize) -> Option<u16> {
+    std::env::var(name).ok()?.split_whitespace().nth(i)?.parse().ok()
+}
+fn own(server: SocketAddr, i: usize) -> SocketAddr {
+    let mut at = any(server);
+    at.set_port(told("PROBE_FROM", i).unwrap_or(0));
+    at
+}
+
 /// The address this device would send to `server` from, without sending anything.
 fn local_ip(server: SocketAddr) -> Option<IpAddr> {
     let socket = std::net::UdpSocket::bind(any(server)).ok()?;
@@ -142,7 +152,7 @@ impl Client {
         config.idle_timeout = IDLE;
         config.keepalive = Some(Duration::from_secs(1));
         let server = options.server;
-        let (socket, id) = AsyncSocket::connect(any(server), server, options.key, config).await?;
+        let (socket, id) = AsyncSocket::connect(own(server, 0), server, options.key, config).await?;
         let mut tick = tokio::time::interval(FRAME);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Ok(Self {
@@ -150,7 +160,7 @@ impl Client {
             id,
             server,
             // Not connected, so that each send takes whatever route there is then.
-            plain: UdpSocket::bind(any(server)).await?,
+            plain: UdpSocket::bind(own(server, 1)).await?,
             tick,
             ticks: 0,
             start: Instant::now(),
@@ -292,7 +302,7 @@ impl Client {
         plain[..TOKEN_LEN].copy_from_slice(&token);
         let stamp = self.seen.plain.next(Instant::now(), self.start, self.phase);
         stamp.write(&mut plain[TOKEN_LEN..]);
-        let to = SocketAddr::new(self.server.ip(), port);
+        let to = SocketAddr::new(self.server.ip(), told("PROBE_ECHO", 0).unwrap_or(port));
         let _ = self.plain.send_to(&plain, to).await;
 
         if self.talking {
@@ -306,7 +316,7 @@ impl Client {
         let Some((port, token)) = self.welcome else {
             return;
         };
-        if from.port() == port
+        if from.port() == told("PROBE_ECHO", 0).unwrap_or(port)
             && data.len() == PING_LEN
             && let Some(rest) = data.strip_prefix(&token)
         {
