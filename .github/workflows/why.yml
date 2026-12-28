@@ -1,0 +1,27 @@
+name: Soak timer
+on:
+  push:
+    branches: [bench/soak-timer-why]
+permissions:
+  contents: read
+jobs:
+  why:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          set +e
+          export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+          e=crates/velark-native/src/endpoint.rs; z=crates/velark-native/src/endpoint/fuzz.rs
+          sed -i '/^            s.conn.refresh_due();$/d' $e
+          sed -i 's|^        let s = self.session_mut(id)?;$|&\n        #[cfg(test)] let was = (s.conn.recovery.deadline(), s.conn.recovery.in_flight(), s.conn.due());|; s|^            s.conn.recovery.expect(took);|&\n            #[cfg(test)] if h_quiet() { eprintln!("CONFIRM {id:?} now {now:?} took {took:?} before {was:?} after {:?}", s.conn.recovery.deadline()); }|' $e
+          sed -i 's|^    fn session_mut(|    #[cfg(any())] fn unused() {}\n&|' $e; echo '#[cfg(test)] fn h_quiet() -> bool { true }' >> $e
+          sed -i 's|^            assert!(end.due\[i\] <= exact, "timer of a session is late on {n}");|            if end.due[i] > exact { if let Kind::Open(s) = \&e.kind { eprintln!("LATE {:?} due {:?} exact {:?} repair {:?} in flight {} ack_by {:?} wants {}", e.id, end.due[i], exact, s.conn.recovery.deadline(), s.conn.recovery.in_flight(), s.conn.ack_by, s.conn.wants_transmit(end.started)); } }\n&|' $z
+          sed -i 's/^    ack_by: Instant,/    pub ack_by: Instant,/' crates/velark-native/src/connection.rs
+          cargo test --locked --release -p velark-native --lib --no-run 2> build || grep -A9 '^error' build | head -60
+          path=$(sed -n 's/.*Executable.*(\(.*\))$/\1/p' build)
+          for s in 700006014 800044265; do FUZZ_SEED=$s FUZZ_COUNT=1 $path fuzz_endpoints --nocapture 2>&1 | grep -a "^CONFIRM\|^LATE\|late on" | tail -4; done
