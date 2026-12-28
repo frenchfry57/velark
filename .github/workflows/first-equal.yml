@@ -1,0 +1,34 @@
+name: Soak first state
+on:
+  push:
+    branches: [bench/soak-first-equal]
+permissions:
+  contents: read
+jobs:
+  first:
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [77, 78, 79]
+        kind: [equal]
+    name: ${{ matrix.kind }} ${{ matrix.seed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          set +e
+          f=crates/velark-kit/examples/soak.rs
+          sed -i 's|^                        let known = &mut self.state\[key as usize\];|                        if self.state.iter().all(\|v\| *v == 0) { println!("FIRST {}", (self.shared.now() - self.joined) / 1000); }\n&|' $f
+          [ ${{ matrix.kind }} = equal ] && sed -i 's|^            .priority(160)|            .priority(96)|' crates/velark-kit/src/wire.rs
+          git diff | grep '^[+-]'
+          cargo build --locked --release -p velark-kit --example soak || exit 1
+          sudo modprobe sch_netem || { sudo apt-get update -q >/dev/null; sudo apt-get install -y -q linux-modules-extra-$(uname -r) >/dev/null; sudo modprobe sch_netem; }
+          sudo tc qdisc add dev lo root netem limit 100000 delay 20ms 15ms loss 10%
+          target/release/examples/soak 10 24 5 ${{ matrix.seed }} > log 2>&1; echo "code $?"
+          lscpu | grep 'Model name'
+          grep -a '^FIRST' log | awk '{print $2}' | sort -n | awk '{v[NR]=$1} END{print "first state ms, of " NR ": p50 " v[int(NR*.5)] ", p90 " v[int(NR*.9)] ", p99 " v[int(NR*.99)] ", most " v[NR]}'
+          grep -a '^| [a-z]\|^FAILED\|^PASSED' log | tail -9
