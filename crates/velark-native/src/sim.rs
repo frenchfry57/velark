@@ -817,7 +817,7 @@ fn stats_describe_the_path() {
     let bulk = [ChannelConfig::reliable(1)];
     let describe = |link, seed| {
         let mut net = Net::new(&bulk, link, seed);
-        let (mut rates, mut losses) = (vec![], vec![]);
+        let (mut rates, mut losses, mut varied) = (vec![], vec![], vec![]);
         for i in 0..2000 {
             while net.send(0, 1, &numbered(i, 4000)) {}
             net.run_for(10 * MS);
@@ -825,10 +825,12 @@ fn stats_describe_the_path() {
             if i >= 500 {
                 rates.push(stats.send_rate as f64);
                 losses.push(f64::from(stats.loss_ppm));
+                varied.push(stats.rtt_variation.as_secs_f64());
             }
         }
         let mean = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
-        (mean(rates), mean(losses), net.conn(0).stats())
+        let stats = net.conn(0).stats();
+        (mean(rates), mean(losses), mean(varied), stats)
     };
     let link = Link {
         rate: Some(250e3),
@@ -836,11 +838,12 @@ fn stats_describe_the_path() {
         ..Link::clean(30 * MS)
     };
     let near = |x: f64, y: f64| (0.75..1.1).contains(&(x / y));
-    let (rate, loss, stats) = describe(link, 1);
+    let (rate, loss, steady, stats) = describe(link, 1);
     assert!(near(rate, 250e3) && loss < 2000.0, "{rate} {loss}");
     let (least, usual) = (stats.min_rtt.unwrap(), stats.smoothed_rtt.unwrap());
+    // A full packet takes 5 ms to pass, and an acknowledgement may wait for a second one.
     assert!(
-        (60..70).contains(&least.as_millis()) && least <= usual,
+        (60..75).contains(&least.as_millis()) && least <= usual,
         "{stats:?}"
     );
 
@@ -848,15 +851,15 @@ fn stats_describe_the_path() {
         loss: Loss::Random(5.0),
         ..link
     };
-    let (rate, loss, _) = describe(lossy, 2);
+    let (rate, loss, ..) = describe(lossy, 2);
     assert!(near(rate, 250e3) && near(loss, 5e4), "{rate} {loss}");
 
     let shaky = Link {
         jitter: 40 * MS,
         ..link
     };
-    let varied = describe(shaky, 2).2.rtt_variation;
-    assert!(varied > stats.rtt_variation * 2, "{varied:?} {stats:?}");
+    let varied = describe(shaky, 2).2;
+    assert!(varied > steady * 2.0, "{varied} {steady}");
 }
 
 #[test]

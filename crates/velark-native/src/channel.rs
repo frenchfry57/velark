@@ -303,6 +303,9 @@ fn kind(cfg: &ChannelConfig, first: bool) -> u8 {
     }
 }
 
+/// Header of a reliable segment that shares its packet, unless it is very short.
+const FRAME: usize = 6;
+
 /// The peer broke a rule that a correct implementation cannot break.
 #[derive(Debug)]
 pub(crate) struct Violation;
@@ -330,6 +333,8 @@ pub(crate) struct Channel {
     out: VecDeque<Outgoing>,
     /// Index into `out` of the first segment never sent.
     fresh: usize,
+    /// What the packet of the last segment has left, as long as that waits to be sent.
+    left: usize,
     lost: usize,
     /// No pending repair precedes this absolute segment number. Late acknowledgements
     /// may advance `base` past it or leave an acknowledged segment here.
@@ -361,6 +366,7 @@ impl Channel {
             base: 0,
             out: VecDeque::new(),
             fresh: 0,
+            left: 0,
             lost: 0,
             retry_from: 0,
             cover: Cover::default(),
@@ -502,21 +508,41 @@ impl Channel {
             return true;
         }
         let count = payload.len().div_ceil(self.segment).max(1);
+        let most = self.window.max(count) + MAX_WAITING;
         // Empty and tiny messages still cost a segment, so bound the count too.
-        if self.queued + payload.len() > self.cfg.queue_bytes
-            || self.out.len() + count > self.window.max(count) + MAX_WAITING
-        {
+        if self.queued + payload.len() > self.cfg.queue_bytes || self.out.len() + count > most {
             return false;
         }
         self.queued += payload.len();
-        for i in 0..count {
-            let end = payload.len().min((i + 1) * self.segment);
-            let data = self.store(&payload[i * self.segment..end]);
-            let more = i + 1 < count;
-            self.out
-                .push_back(Outgoing::new(State::Unsent, data, i == 0, more));
+        if self.fresh == self.out.len() {
+            self.left = 0;
         }
-        true
+        // A long message starts in the packet that the last one did not fill. Besides the space,
+        // a short packet costs more calls, because the kernel only takes equal ones at once. A
+        // message of one segment stays whole: it would be late if either packet got lost.
+        let mut take = match self.left.saturating_sub(FRAME) {
+            fits if fits > MAX_SMALL && count > 1 && self.out.len() + count < most => {
+                fits.min(self.segment)
+            }
+            _ => self.segment,
+        };
+        let (mut rest, mut first) = (payload, true);
+        loop {
+            let (piece, after) = rest.split_at(take.min(rest.len()));
+            let data = self.store(piece);
+            let more = !after.is_empty();
+            self.out
+                .push_back(Outgoing::new(State::Unsent, data, first, more));
+            let needs = FRAME + piece.len();
+            self.left = match self.left.checked_sub(needs) {
+                Some(left) => left,
+                None => (FRAME + self.segment).saturating_sub(needs),
+            };
+            if !more {
+                return true;
+            }
+            (rest, first, take) = (after, false, self.segment);
+        }
     }
     /// Datagrams of this size get through now.
     pub fn fit(&mut self, datagram: usize) {
@@ -925,6 +951,56 @@ mod tests {
             assert_eq!(c.packets_left(), n);
         }
         assert!(!c.enqueue(now, &[]));
+    }
+
+    /// Lengths of the segments that wait.
+    fn pieces(c: &Channel) -> Vec<usize> {
+        c.out.iter().map(|s| s.data.len()).collect()
+    }
+    #[test]
+    fn long_messages_leave_no_packet_half_empty() {
+        let now = Instant::now();
+        let mut c = Channel::new(ChannelConfig::reliable(1).window(64));
+        for _ in 0..8 {
+            assert!(c.enqueue(now, &[0; 16_384]));
+        }
+        let room = FRAME + c.segment;
+        let (mut packets, mut used) = (vec![], 0);
+        for n in pieces(&c) {
+            if used + FRAME + n > room {
+                packets.push(std::mem::take(&mut used));
+            }
+            used += FRAME + n;
+        }
+        // A rest that is too short to be worth a segment stays empty.
+        let least = packets.iter().min().unwrap();
+        assert!(*least >= room - FRAME - MAX_SMALL, "{packets:?}");
+        let full = packets.iter().filter(|&&n| n == room).count();
+        assert!(full * 10 >= packets.len() * 9, "{packets:?}");
+    }
+    #[test]
+    fn only_long_messages_are_cut_to_fill_a_packet() {
+        let now = Instant::now();
+        let new = || Channel::new(ChannelConfig::reliable(1).window(64));
+        let (mut c, full) = (new(), MAX_FRAGMENT);
+        // One segment stays whole although it would start in the packet before.
+        assert!(c.enqueue(now, &vec![0; full + 400]) && c.enqueue(now, &[0; 1000]));
+        assert_eq!(pieces(&c), [full, 400, 1000]);
+        // The packet that had room has left already.
+        let mut c = new();
+        assert!(c.enqueue(now, &vec![0; full + 400]));
+        c.fresh = 2;
+        assert!(c.enqueue(now, &vec![0; full + 400]));
+        assert_eq!(pieces(&c)[2..], [full, 400]);
+        // The queue takes as many as it promised.
+        let mut c = new();
+        assert!(c.enqueue(now, &vec![0; full + 400]));
+        while c.packets_left() > 2 {
+            assert!(c.enqueue(now, &[]));
+        }
+        c.left = FRAME + full - 100;
+        assert!(c.enqueue(now, &vec![0; 2 * full]));
+        assert_eq!(c.packets_left(), 0);
     }
 
     /// Frames of a segment that was cut for a larger datagram, lost and acknowledged in

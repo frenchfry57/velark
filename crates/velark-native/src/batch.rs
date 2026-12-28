@@ -14,6 +14,8 @@ use velark_sys::udp::{self, MOST_MESSAGES, Part, Received};
 
 /// Datagrams handed to the kernel at once. More would delay the first of them.
 const SEGMENTS: usize = 16;
+/// The same later in a long row, where the first of them waited for many others anyway.
+const LATER: usize = 64;
 /// The most bytes the kernel takes at once.
 const SEND: usize = 65_000;
 /// The most a single message holds after the kernel joined datagrams.
@@ -121,9 +123,10 @@ impl Batch {
             // Datagrams in a message, messages in a call, and datagrams in all.
             let (cut, most, limit) = match &self.mode {
                 Mode::Batched(system) => {
-                    let cut = SEGMENTS.min(system.segments());
+                    let limit = if row < SEGMENTS { SEGMENTS } else { LATER };
+                    let cut = limit.min(system.segments());
                     match system.sends_all() {
-                        true => (cut, MOST_MESSAGES, SEGMENTS),
+                        true => (cut, MOST_MESSAGES, limit),
                         false => (cut, 1, cut),
                     }
                 }
