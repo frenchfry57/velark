@@ -8,9 +8,11 @@ env:
   BASE: origin/bench/wakes-base
   NEW: origin/kit/fewer-wakes
 jobs:
-  ten:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -18,18 +20,17 @@ jobs:
           fetch-depth: 0
       - run: |
           rustup toolchain install stable --profile minimal
-          sudo apt-get update -q >/dev/null; sudo apt-get install -yq strace >/dev/null
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq valgrind >/dev/null
           cp bench/prepare.sh ..
           for v in base=$BASE new=$NEW; do
             bash ../prepare.sh ${v#*=}
             sed -i -e 's/^const WAYS: .*/const WAYS: [Way; 1] = [Way::One];/' -e 's/^const MEMBERS: .*/const MEMBERS: [usize; 1] = [10];/' crates/velark-kit/examples/latency.rs
             cargo +stable build --release -p velark-kit --example latency 2>&1 | grep -E '^error|Finished' -A12
-            cp target/release/examples/latency ../one-${v%%=*}
+            mkdir -p ../$v; cp target/release/examples/latency ../one-${v%%=*}
           done
-          cd ..; lscpu | grep 'Model name'
-          for i in 1 2 3; do for v in base new; do echo "## $i $v latency"; ./one-$v 20000 members | tail -n 1; done; done
+          cd ..
           for v in base new; do
-            echo "## $v traced"; strace -f -ttt -T -o q-$v ./one-$v 3000 members | tail -n 1
-            for t in $(cut -d' ' -f1 q-$v | sort -u); do echo "$t: $(grep "^$t " q-$v | sed 's/^[0-9]* *[0-9.]* //; s/(.*//' | grep -v resumed | sort | uniq -c | sort -rn | head -7 | tr '\n' ' ')"; done
-            n=$(($(wc -l < q-$v) * 2 / 3)); echo "## $v round"; sed -n "$n,$((n+130))p" q-$v | sed -E 's/^([0-9]+) +[0-9]+/\1 /; s/"[^"]*"\.*/_/g; s/\{sa_family[^}]*\}/@/g' | cut -c1-130
+            valgrind --tool=callgrind --separate-threads=yes --callgrind-out-file=cg.$v ./one-$v 24000 members 2>&1 | tail -n 4
+            for f in cg.$v-*; do echo "## $v $f"; callgrind_annotate --threshold=97 $f | cut -c1-210 | head -75; done
+            echo "## $v inclusive"; callgrind_annotate --inclusive=yes --threshold=100 cg.$v-01 | grep -E 'velark|tokio' | cut -c1-210 | head -70
           done
