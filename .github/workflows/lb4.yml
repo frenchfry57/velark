@@ -1,0 +1,35 @@
+name: Soak loopback
+on:
+  push:
+    branches: [bench/soak-loopback]
+permissions:
+  contents: read
+jobs:
+  loopback:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - shell: bash
+        run: |
+          set +e
+          t=queued_messages_do_not_leave_with_an_old_time n=crates/velark-native/src/net.rs
+          mkdir -p x; cp $n good.rs
+          cargo clippy --locked -p velark-native --all-targets --all-features -- -D warnings 2>&1 | tail -3
+          cargo test --locked -p velark-native --all-features --test loopback 2>&1 | grep "test result\|FAILED"
+          for kind in good fault; do
+            [ $kind = fault ] && sed -i.bak 's|^            self.core.recent = None;||' $n
+            touch $n; cargo test --locked --all-features -p velark-native --lib --no-run 2> build; grep -A5 '^error' build; path=$(sed -n 's/.*Executable.*(\(.*\))$/\1/p' build | tr '\\' /); cp "$path" x/$kind
+          done
+          for kind in good fault; do for copies in 1 60; do for turn in 1 2 3 4 5; do
+            rm -f out.*; for i in $(seq $copies); do x/$kind $t > out.$i 2>&1 & done; wait
+            echo "== $kind, $copies at once: $(cat out.* | grep -ac 'test result: ok. 1 passed') passed, $(cat out.* | grep -ac 'test result: FAILED') failed"
+          done; done; done
+          true
