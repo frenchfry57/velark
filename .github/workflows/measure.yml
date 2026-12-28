@@ -1,0 +1,40 @@
+name: Measure
+on:
+  push:
+    branches: [bench/wakes-2]
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm], copy: [1, 2] } }
+    name: measure ${{ matrix.os }} ${{ matrix.copy }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          rustup toolchain install stable --profile minimal
+          for v in base:9b62290bd65e52a0f3a4bd234dbf06deadd71633 new:10cb86a9c1817da99eae98ff45cfb1852f1d22af; do
+            git checkout -qf --detach ${v#*:}; v=${v%%:*}
+            cargo +stable build --locked --release -p velark-kit --example latency --example load
+            for e in latency load; do cp target/release/examples/$e ../$e-$v; done
+            cargo +stable test --locked --release -p velark-kit --lib --no-run 2>&1 | tee ../out
+            cp "$(sed -n 's/.*Executable unittests src.lib.rs (\(.*\)).*/\1/p' ../out | head -1)" ../test-$v
+          done
+      - run: |
+          cd ..; lscpu | grep 'Model name'
+          for i in 1 2 3 4 5 6; do for v in base new new base; do echo "## $i $v members"; ./latency-$v 10000 members; done; done
+          for i in 1 2 3; do for v in base new; do echo "## $i $v trips"; ./latency-$v 20000 trips; ./latency-$v 20000 quiet; done; done
+          for i in 1 2 3 4; do for v in base new new base; do echo "$i beside $v $(./test-$v report_calls_beside --ignored --nocapture 2>&1 | grep MB/s)"; done; done
+          for i in 1 2; do for v in base new; do echo "## $i $v load"; ./load-$v 8 64 256; done; done
+  check:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, windows-latest] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --locked -p velark-native -p velark-kit -p velark-c --all-targets --all-features -- -D warnings
+      - run: cargo +stable test --locked -p velark-native -p velark-kit -p velark-c -p velark-demo --all-features
