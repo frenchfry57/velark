@@ -1,0 +1,54 @@
+name: Measure
+on:
+  push:
+    branches: [bench/flood-2]
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        part: [flood, quiet]
+        copy: [1, 2]
+    name: ${{ matrix.part }} ${{ matrix.os }} ${{ matrix.copy }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - run: |
+          rustup toolchain install stable --profile minimal
+          cp -r bench ../bench
+          for v in main:272fbba new:912f23b; do
+            git checkout -qf --detach ${v#*:}; v=${v%%:*}
+            cargo +stable test --locked --release -p velark-kit --lib --no-run 2>&1 | tee ../out
+            cp "$(sed -n 's/.*Executable unittests src.lib.rs (\(.*\)).*/\1/p' ../out | head -1)" ../test-$v
+            sh ../bench/count.sh
+            cargo +stable build --locked --release -p velark-kit --example load
+            cp target/release/examples/load ../load-$v
+            git checkout -qf .; git clean -qfd crates
+          done
+      - run: |
+          lscpu | grep 'Model name'; nproc
+          sudo sysctl -w net.core.rmem_max=4194304
+          run() { # version, flood, what, clients, buffer
+            LOAD_FLOOD=$2 LOAD_BUFFER=${5:-212992} LOAD_CORES=1 taskset -c 2,3 ../load-$1 $4 2>&1 | grep -v '^|--\|clients | lost' | sed "s/^/$i | $2 | $1-$3 /"
+          }
+          load() { taskset -c 0 sh -c 'while :; do :; done' & busy=$!; }
+          if [ $PART = flood ]; then
+            for i in 1 2 3 4; do
+              for v in main new new main; do echo "$i pipe $v $(../test-$v report_calls_beside --ignored --nocapture 2>&1 | grep MB/s)"; done
+              load
+              for v in main new; do run $v joined half 256; run $v joined half-2M 256 2097152; run $v joined half 64; run $v single half 256; done
+              kill $busy
+            done
+          else
+            for i in 1 2 3 4 5 6; do
+              load; for v in main new; do run $v none half "64 256"; done; kill $busy
+              for v in main new; do run $v none full "8 64 256 512"; done
+            done
+          fi

@@ -1,0 +1,35 @@
+diff --git a/crates/velark-kit/src/node.rs b/crates/velark-kit/src/node.rs
+index fff1eb5..d15ad20 100644
+--- a/crates/velark-kit/src/node.rs
++++ b/crates/velark-kit/src/node.rs
+@@ -109,6 +109,10 @@ impl Load {
+             always: false,
+         }
+     }
++    /// It is busy for the next window, whatever was counted.
++    fn behind(&mut self, now: Instant) {
++        (self.since, self.count, self.busy) = (now, 0, true);
++    }
+     /// Count `datagrams` and tell whether there are many, judging by the last window.
+     fn busy(&mut self, now: Instant, datagrams: u32) -> bool {
+         let passed = now.saturating_duration_since(self.since);
+@@ -1127,12 +1131,18 @@ impl Driver {
+             return Ok(());
+         };
+         let (hub, last_end) = (&mut self.hub, &mut self.last_end);
+-        for _ in 0..A_FEW {
++        let mut taken = 0;
++        while taken < A_FEW {
+             if !socket.try_recv(|event| hear(hub, last_end, event))? {
+                 break;
+             }
++            taken += 1;
+             self.unflushed = true;
+         }
++        if taken == A_FEW {
++            // Still more. A flood of joined datagrams takes few reads, yet nearly all of the time.
++            self.load.behind(Instant::now());
++        }
+         Ok(())
+     }
+ 
