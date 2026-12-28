@@ -25,59 +25,12 @@ jobs:
           for v in base=$BASE new=$NEW; do
             bash ../prepare.sh ${v#*=}
             sed -i -e 's/^const WAYS: .*/const WAYS: [Way; 1] = [Way::One];/' -e 's/^const MEMBERS: .*/const MEMBERS: [usize; 1] = [10];/' crates/velark-kit/examples/latency.rs
-            echo '#[test] fn size() { println!("SIZE {} {}", size_of::<velark_native::net::AsyncSocket>(), size_of::<velark_native::Endpoint>()); }' > crates/velark-native/tests/size.rs
-            cargo +stable test -p velark-native --features tokio --test size -- --nocapture 2>&1 | grep -E 'SIZE|^error' -A5; rm crates/velark-native/tests/size.rs
             cargo +stable build --release -p velark-kit --example latency 2>&1 | grep -E '^error|Finished' -A12
             cp target/release/examples/latency ../one-${v%%=*}
           done
           cd ..
           for v in base new; do
             valgrind --tool=callgrind --separate-threads=yes --cache-sim=yes --callgrind-out-file=cg.$v ./one-$v 24000 members 2>&1 | tail -n 14
-            for f in cg.$v-01 cg.$v-02; do echo "## $v $f"; callgrind_annotate --threshold=90 $f | cut -c1-260 | head -60; done
-            echo "## $v memcpy"; callgrind_annotate --tree=caller --inclusive=yes --threshold=100 cg.$v-01 | grep -B25 -E '\* .*__memcpy_avx' | cut -c1-260
+            for f in cg.$v-01 cg.$v-02; do echo "## $v $f"; callgrind_annotate --threshold=85 $f | cut -c1-260 | head -60; done
+            echo "## $v memcpy"; callgrind_annotate --tree=caller --inclusive=yes --threshold=100 cg.$v-01 | grep -E '^ *[0-9,]+ .* [*<] ' | grep -B12 -E '[*] .*memcpy' | tail -40 | cut -c1-300 || true
           done
-  members:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    name: members ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - run: |
-          set -o pipefail; rustup toolchain install stable --profile minimal
-          cp bench/prepare.sh ..
-          for v in base=$BASE new=$NEW; do
-            bash ../prepare.sh ${v#*=}
-            cargo +stable build --release -p velark-kit --example latency --example load 2>&1 | grep -E '^error|Finished' -A12
-            for e in latency load; do cp target/release/examples/$e ../$e-${v%%=*}; done
-            cargo +stable test --release -p velark-kit --lib --no-run 2>&1 | tee ../o | grep -E '^error|Finished' -A12
-            cp "$(sed -n 's/.*(\(target[^)]*\)).*/\1/p' ../o | head -1)" ../test-${v%%=*}
-          done
-      - name: measure
-        run: |
-          cd ..; lscpu | grep 'Model name'
-          for i in 1 2 3 4 5 6 7 8 9 10; do for v in base new; do echo "## $i $v latency"; ./latency-$v 20000 members; done; done
-          for i in 1 2 3; do for v in base new; do echo "## $i $v latency"; ./latency-$v 20000 trips; ./latency-$v 20000 quiet; done; done
-          for i in 1 2 3 4 5; do for v in base new; do echo "## $i $v beside"; ./test-$v report_calls_beside --ignored --nocapture | grep MB/s; done; done
-          for i in 1 2; do for v in base new; do echo "## $i $v load"; ./load-$v 8 64 256; done; done
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - run: |
-          git checkout -qf --detach $NEW
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          cargo +stable fmt --all --check || true
-          cargo +stable clippy -p velark-native -p velark-kit --all-targets --all-features --keep-going -- -D warnings
-          RUSTDOCFLAGS="-D warnings" cargo +stable doc -p velark-native -p velark-kit --no-deps --all-features
-          cargo +stable test -p velark-native -p velark-kit --all-features --no-fail-fast
