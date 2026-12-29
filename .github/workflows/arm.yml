@@ -1,0 +1,21 @@
+name: ARM
+on:
+  push:
+    branches: [bench/arm]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-24.04-arm, macos-15], part: [debug, release, small] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal
+      - run: |
+          case ${{ matrix.part }} in
+            debug) cargo +stable test --locked --workspace --all-features --no-fail-fast;;
+            release) cargo +stable test --locked --release --workspace --all-features --no-fail-fast;;
+            small) cargo +stable test --locked -p velark-native --no-default-features --no-fail-fast;;
+          esac
