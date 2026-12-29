@@ -1,21 +1,26 @@
 name: C
 on:
   push:
-    branches: [bench/c-next]
+    branches: [bench/c-9v45]
 permissions:
   contents: read
 jobs:
   speed:
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest], n: [1, 2, 3, 4, 5, 6] } }
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest], n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: cpu
+        run: lscpu | grep "Model name"; if lscpu | grep -q 9V45; then echo "ok=1" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.cpu.outputs.ok
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
-      - run: |
+      - if: steps.cpu.outputs.ok
+        run: |
           rustup toolchain install stable --profile minimal; cp bench/speed.c ..
           for v in base=7029057572db471807d038fa8711139f78695949 new=3f397730b9007b4dca62da70bbe9b4574605530b; do git checkout -qf ${v#*=}; cargo +stable build --locked --release -p velark-c --features kit 2>&1 | tail -1; mkdir ../${v%%=*}; cp target/release/libvelark*.so ../${v%%=*}/; done
           ls ../new; l=$(basename ../new/*.so .so); cc -O2 -Icrates/velark-c/include ../speed.c -o ../speed -L../new -l${l#lib} -lpthread
-      - run: |
+      - if: steps.cpu.outputs.ok
+        run: |
           cd ..; lscpu | grep 'Model name'
           for i in 1 2 3 4; do for v in base new new base; do echo "## $i $v"; LD_LIBRARY_PATH=$PWD/$v timeout 120 ./speed; done; done
