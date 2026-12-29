@@ -50,15 +50,8 @@ int main(void) {
     until(k, VELARK_KIT_CONNECTED, &e); ck(velark_node_join(k, "a", 1, 0, 0, &rq)); until(k, VELARK_KIT_JOINED, &e); room = e.room;
     printf("| C | p50 us | p99 us | p99.9 us | switches | CPU us |\n|---|--:|--:|--:|--:|--:|\n");
     rounds("warm-up", k, room, 500, 0);
-    rounds("message", k, room, MOST, 0); rounds("call", k, 0, MOST, 0);
-    rounds("message, every 5 ms", k, room, 1000, 5000); rounds("call, every 5 ms", k, 0, 1000, 5000);
-    /* A game that draws for 16 ms and never waits for the network. */
-    n = switches(); c = us(CLOCK_PROCESS_CPUTIME_ID);
-    for (i = 0; i < 300; i++) { while (ck(velark_node_next(k, 0, &e))); usleep(16000); }
-    printf("quiet, asking every 16 ms: %.1f switches and %.0f us CPU a second\n", (switches() - n) / 4.8, (us(CLOCK_PROCESS_CPUTIME_ID) - c) / 4.8);
-    n = switches(); c = us(CLOCK_PROCESS_CPUTIME_ID); b = us(CLOCK_MONOTONIC);
-    while (us(CLOCK_MONOTONIC) - b < 10e6) ck(velark_node_next(k, 1000, &e));
-    printf("quiet, waiting: %.1f switches and %.0f us CPU a second\n", (switches() - n) / 10.0, (us(CLOCK_PROCESS_CPUTIME_ID) - c) / 10);
+    
+    rounds("message, every 5 ms", k, room, 3000, 5000); rounds("call, every 5 ms", k, 0, 3000, 5000);
     stop = 1; pthread_join(t, 0); velark_node_free(k); velark_node_free(s);
     return 0;
 }
